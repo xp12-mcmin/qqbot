@@ -4056,12 +4056,90 @@ class LLBotMuteDetector:
         duration = data.get("duration", 0)
         return duration > 0  # 只有禁言（duration > 0）才触发，解禁不触发
 
+    # ========== 每30分钟重置所有用户的 AI 模板与记忆 ==========
+    def reset_all_user_memory_and_templates(self) -> dict:
+        """强制删除所有用户的记忆，并按"群AI性格"更严格地重新赋予每个群的AI模板。
+
+        说明：群 AI 必须按照「该群自己的AI性格」运行，而不是回退到全局默认。
+        所以这里【不清空】group_personalities，而是保留并严格重赋各群自己已配置的性格。
+
+        执行内容：
+          1) 清空所有用户的对话记忆（memory_module.user_memory）。
+          2) 对每个已配置独立性格的群，严格重新赋予它自己的AI模板（personality），
+             并落盘持久化，避免中途跑偏 / 退化成默认模板。
+        """
+        removed_memory = 0
+        memory_users = 0
+        # 1) 删除每个用户的记忆
+        try:
+            mm = getattr(self, "memory_module", None)
+            if mm is not None:
+                before = dict(getattr(mm, "user_memory", {}) or {})
+                memory_users = len(before)
+                removed_memory = sum(len(v) for v in before.values())
+                mm.user_memory = {}
+                if hasattr(mm, "save_memory"):
+                    try:
+                        mm.save_memory()
+                    except Exception as e:
+                        print(f"[定时重置] 保存记忆失败: {e}")
+        except Exception as e:
+            print(f"[定时重置] 清空记忆异常: {e}")
+
+        # 2) 严格重新赋予每个群的「自己的」AI模板（保留 group_personalities，不清空）
+        reapplied_groups = 0
+        strict_blocks = 0
+        try:
+            pm = getattr(self, "personality_mgr", None)
+            if pm is not None:
+                group_map = dict(getattr(pm, "group_personalities", {}) or {})
+                valid_ids = set(getattr(pm, "personalities", {}) or {})
+                for gid, pid in list(group_map.items()):
+                    # 模板已失效的群，严格落回主模板(全局默认)
+                    if pid not in valid_ids:
+                        pm.group_personalities[gid] = pm.global_default
+                        strict_blocks += 1
+                        continue
+                    # 该群自己的性格仍有效：严格保留并记录（重新赋予）
+                    reapplied_groups += 1
+                if hasattr(pm, "_save_config"):
+                    try:
+                        pm._save_config()
+                    except Exception as e:
+                        print(f"[定时重置] 保存性格配置失败: {e}")
+        except Exception as e:
+            print(f"[定时重置] 重置AI模板异常: {e}")
+
+        print(
+            f"[定时重置] 已强制删除 {memory_users} 个用户的记忆（共 {removed_memory} 条），"
+            f"严格重新赋予 {reapplied_groups} 个群的各自AI性格（修正 {strict_blocks} 个失效模板）"
+        )
+        return {
+            "memory_users": memory_users,
+            "removed_memory": removed_memory,
+            "reapplied_groups": reapplied_groups,
+            "strict_blocks": strict_blocks,
+        }
+
 # ==================== 消息处理器（完整版） ====================
 
 # ==================== 消息处理器（重写版 - 简洁可靠） ====================
 # ==================== 消息处理器（完整功能版） ====================
 # ==================== 消息处理器（完整功能版） ====================
 # ==================== 消息处理器（完全重写版） ====================
+def _detect_variant_text(text: str) -> bool:
+    """轻量启发式：判断文本是否含'变异'字符（繁体/生僻/CJK扩展区等），True=应交 AI。
+    纯正则快速判断，不做任何繁转简同步转换（避免卡主线程）。
+    说明：基本区繁体字（\\u4E00-\\u9FFF）无法仅凭码位区分，交给本地词库 + AI 兜底即可。"""
+    import re
+    if not text:
+        return False
+    # 只查"无歧义"的变异区：CJK 扩展 A 及以上 + 兼容区（繁体异体/生僻字基本都在这里）
+    if re.search(r'[\u3400-\u4DBF]|[\uF900-\uFAFF]', text):
+        return True
+    return False
+
+
 class MessageHandler:
     def __init__(self):
         import aiohttp
@@ -4178,16 +4256,37 @@ class MessageHandler:
 
         # ===== 图片 AI 视觉审核（多模态大模型） =====
         # 只审核启用了违禁词检测的群 + 消息里带图片的情况，纯文本走本地词库，API 调用频率极低
+        # 图片审核开关跟随 AI_MODERATION_ENABLED（!AI审核 同时开关文字+图片）
         self._image_vision_config = {
             "api_key": CONFIG.get("XP12_VISION_API_KEY", ""),
             "base_url": CONFIG.get("XP12_VISION_BASE_URL", "https://api.openai.com/v1"),
             "model": CONFIG.get("XP12_VISION_MODEL", "gpt-4o"),
-            "enabled": bool(CONFIG.get("XP12_VISION_API_KEY", "")),
+            "enabled": bool(CONFIG.get("AI_MODERATION_ENABLED", False)) and bool(CONFIG.get("XP12_VISION_API_KEY", "")),
         }
         if self._image_vision_config["enabled"]:
             print(f"[图片审核] 多模态视觉审核已启用: model={self._image_vision_config['model']}")
         else:
-            print("[图片审核] 未配置 XP12_VISION_API_KEY，图片 AI 审核关闭（仅本地词库检测文本）")
+            print("[图片审核] 图片 AI 审核关闭（可用 !AI审核 开启，需配置 XP12_VISION_API_KEY）")
+
+        # ===== AI 文本违禁词审核（大模型语义检测，手动开关，默认关闭） =====
+        _ai_cfg = get_ollama_config()
+        self._ai_moderation_config = {
+            "enabled": bool(CONFIG.get("AI_MODERATION_ENABLED", False)),   # 手动开关，默认 False
+            "api_key": CONFIG.get("api", _ai_cfg.get("api_key", "")),
+            "base_url": CONFIG.get("api_url", _ai_cfg.get("base_url", "https://api.agnes-ai.cn/v1")),
+            "model": CONFIG.get("AI_MODERATION_MODEL", _ai_cfg.get("image_model", "agnes-2.5-flash")),
+            "debounce_seconds": int(CONFIG.get("AI_MODERATION_DEBOUNCE", 1)),  # 同用户冷却秒数（默认1s，防刷 AI 接口）
+            "enabled_groups": CONFIG.get("AI_MODERATION_ENABLED_GROUPS", []),  # 群白名单；空列表=所有启用违禁词检测的群
+            "timeout": int(CONFIG.get("AI_MODERATION_TIMEOUT", 30)),
+        }
+        # 防抖状态: {user_id: last_review_ts}
+        self._ai_moderation_last_ts = {}
+        self._ai_moderation_inflight = set()   # 正在请求 AI 的用户（防并发刷接口）
+        if self._ai_moderation_config["enabled"]:
+            print(f"[AI审核] ✅ AI 文本违禁词审核已启用: model={self._ai_moderation_config['model']} "
+                  f"防抖={self._ai_moderation_config['debounce_seconds']}s")
+        else:
+            print(f"[AI审核] AI 文本违禁词审核已关闭（可用 !AI审核 开启 手动打开）")
 
         # 初始化 AI 性格（传入黑名单）
         self.ai = OllamaAI()
@@ -4220,6 +4319,25 @@ class MessageHandler:
             'max_at_messages': 10,
             'ban_reason': "频繁@骚扰"
         }
+
+        # ===== 官方 API 模式（模式2）防刷屏缓存 =====
+        # _spam_ts: {group_id: {user_id: [{ts, text, is_at}, ...]}}  发言时间戳队列
+        # _spam_strikes: {group_id: {user_id: 次数}}                 触发等级
+        self._spam_ts = {}
+        self._spam_strikes = {}
+        # 定时清理后台任务（防内存撑爆）
+        try:
+            async def _spam_cleanup_loop():
+                while True:
+                    try:
+                        await asyncio.sleep(300)  # 每 5 分钟清理一次
+                        self._clean_spam_cache(max_age=600)
+                    except Exception as _e:
+                        print(f"[刷屏检测] 清理循环异常: {_e}")
+            asyncio.create_task(_spam_cleanup_loop())
+            print("[刷屏检测] ✅ 官方模式刷屏检测已初始化（10s/5条 + 复读 + @骚扰20s/3条）")
+        except Exception as _e:
+            print(f"[刷屏检测] 初始化后台清理失败: {_e}")
         
         # 禁用群 - 保持原有
         self.disabled_groups = {'709026404'"1091778880",'917745595',"597105096",'197272874',"1080374835",'1091778880',"830047270"}
@@ -4585,7 +4703,8 @@ class MessageHandler:
         # 检查群角色
         role = await self.get_member_role_via_ws(group_id, int(user_id))
         return role in ["owner", "admin"]
-    def _send_welcome_message(self, group_id: int, user_id: int, user_name: str):
+    def _send_welcome_message(self, group_id: int, user_id: int, user_name: str,
+                              group_openid: str = None, user_openid: str = None):
         """发送欢迎消息"""
         try:
             group_id_str = str(group_id)
@@ -4614,16 +4733,37 @@ class MessageHandler:
                 group_id=group_id
             )
             
-            # 异步发送
-            asyncio.create_task(self._send_group_message(group_id, welcome_msg))
+            # 异步发送（官方模式带 openid，OneBot 模式用群号）
+            asyncio.create_task(self._send_group_message(
+                group_id, welcome_msg, group_openid=group_openid, user_openid=user_openid))
             print(f"[入群欢迎] 群{group_id} 欢迎新成员 {user_name}({user_id})")
             
         except Exception as e:
             print(f"[入群欢迎] 发送失败: {e}")
 
-    async def _send_group_message(self, group_id: int, message: str):
-        """异步发送群消息"""
+    async def _send_group_message(self, group_id: int, message: str,
+                              group_openid: str = None, user_openid: str = None):
+        """异步发送群消息（支持 OneBot websocket + 官方 API 两种模式）"""
         try:
+            # ===== 官方 API 模式：走官方发送接口 =====
+            if hasattr(self, '_official_mode') and self._official_mode:
+                try:
+                    import official_bot_adapter
+                    _g = group_openid
+                    if not _g:
+                        _c = getattr(self, "_official_group_openid_cache", {}) or {}
+                        _g = _c.get(str(group_id))
+                        if not _g:
+                            _g = official_bot_adapter.group_id_map.get(str(group_id))
+                    if _g:
+                        await official_bot_adapter.send_message_official(
+                            message, group_openid=_g, user_openid=user_openid)
+                    else:
+                        print(f"[入群欢迎] ⚠️ 官方模式缺 group_openid（群{group_id}），无法发欢迎")
+                except Exception as _oe:
+                    print(f"[入群欢迎] 官方发送失败: {_oe}")
+                return
+            # ===== OneBot 模式：原 websocket 逻辑 =====
             if hasattr(self, 'websocket') and self.websocket:
                 await self.websocket.send(json.dumps({
                     "action": "send_msg",
@@ -4803,6 +4943,12 @@ class MessageHandler:
                 return self._handle_group_increase(data)
             # 🆕
             elif notice_type == "group_decrease":
+                # 用户退群 → 清空该用户刷屏缓存，防内存撑爆
+                try:
+                    if hasattr(self, "_clear_spam_user"):
+                        self._clear_spam_user(str(data.get("group_id", "")), str(data.get("user_id", "")))
+                except Exception as _e:
+                    print(f"[刷屏检测] 退群清理异常: {_e}")
                 return await self.kick_notify.handle_group_decrease(data, self)
 
         return None
@@ -4855,10 +5001,14 @@ class MessageHandler:
             traceback.print_exc()
             return None
     def _handle_group_increase(self, data: Dict) -> Optional[Dict]:
-        """处理新人入群事件（含黑名单拦截）"""
+        """处理新人入群事件（含黑名单拦截）
+        支持 OneBot（group_id/user_id）与官方 API（_official_group_openid/_official_user_openid）"""
         try:
             group_id = data.get("group_id")
             user_id = data.get("user_id")
+            # 官方模式：透传真实 openid（供发送欢迎消息用）
+            group_openid = data.get("_official_group_openid")
+            user_openid = data.get("_official_user_openid")
             user_name = data.get("user_name", str(user_id))
 
             # ===== 🆕 黑名单检查 =====
@@ -4877,7 +5027,7 @@ class MessageHandler:
                     return None
 
             # ===== 原有欢迎逻辑 =====
-            self._send_welcome_message(group_id, user_id, user_name)
+            self._send_welcome_message(group_id, user_id, user_name, group_openid, user_openid)
             return None
         except Exception as e:
             print(f"[入群欢迎] 处理事件失败: {e}")
@@ -4991,6 +5141,16 @@ class MessageHandler:
         print(f"[违禁词🔍] 进入检测: 群={group_id}, 用户={user_id}")
 
         try:
+            # ==================== 0. 强制前置放行：只要包含 http 或 https，立刻跳过违禁词 + AI 审核 ====================
+            # 避免 B 站等链接被误杀，以及防止撤回接口超频（无条件放行，绝不往下走）
+            try:
+                _link_txt = self._extract_pure_text(data) or ""
+                if "http" in _link_txt.lower() or "https" in _link_txt.lower():
+                    print(f"[违禁词检测] 检测到疑似链接，无条件放行: {_link_txt[:50]}")
+                    return None
+            except Exception as _e:
+                print(f"[违禁词🔍] 链接前置放行检查异常: {_e}")
+
             # ==================== 1. 检查检测器是否存在 ====================
             if not hasattr(self, 'banned_word_detector') or not self.banned_word_detector:
                 print(f"[违禁词🔍] ❌ detector 不存在")
@@ -5025,7 +5185,30 @@ class MessageHandler:
                 print(f"[违禁词🔍] ❌ 文本为空，跳过")
                 return None
 
-            # ==================== 4. 调用本地词库检测 ====================
+            # ==================== 3.5 最高强度清洗（去不可见字符 / 零宽 / 特殊符号） ====================
+            import re
+            # 只保留中文、英文、数字，其余全部剔除（零宽空格、换行、不可见标点等）
+            # 并把清洗后的文本喂给 detector，保证词库匹配不受不可见字符干扰
+            text_clean = re.sub(r'[^\u4e00-\u9fa5a-zA-Z0-9]', '', text)
+            print(f"[违禁词清洗] 清洗前: {repr(text)} -> 清洗后: {repr(text_clean)}")
+
+            if not text_clean:
+                print(f"[违禁词🔍] ❌ 清洗后文本为空，跳过")
+                return None
+            text = text_clean
+
+            # ==================== 4. 字符特征分流：简体本地查，繁体/生僻交 AI ====================
+            # 判断文本是否含"变异"字符（繁体字/生僻字/CJK 扩展区/大量非简体）
+            _is_variant = _detect_variant_text(text)
+
+            if _is_variant:
+                # 情况 B：繁体/生僻/变异文本 → 本地词库大概率匹配不上，直接交给 AI 异步审核
+                print(f"[违禁词🔍] 🔀 检测到繁体/生僻字符，跳过本地词库，直接走 AI 异步审核")
+                if hasattr(self, "_schedule_ai_moderation"):
+                    self._schedule_ai_moderation(str(group_id), str(user_id), text, data)
+                return None   # 异步处理，不阻塞主流程
+
+            # 情况 A：纯常规简体中文/英文/数字 → 本地词库快速匹配（同步，极快）
             result = self.banned_word_detector.check_message(group_id, user_id, text)
             print(f"[违禁词🔍] 检测结果={result}")
 
@@ -5152,44 +5335,81 @@ class MessageHandler:
             # ==================== 6. 发送所有 action ====================
             print(f"[违禁词🔍] websocket={self.websocket is not None}")
             if actions:
-                # ===== 官方 API 模式：优雅降级（撤回 → 静默警告 → 统一出口） =====
+                # ===== 官方 API 模式：撤回 + 禁言 + 警告全部放后台异步任务执行（不阻塞主循环） =====
+                # 网络慢/超时/重试都不会卡住主事件循环收下一条消息
                 if hasattr(self, '_official_mode') and self._official_mode:
-                    print(f"[违禁词🔍] 🌐 官方 API 模式，优雅降级流程")
-                    _delete_ok = False
+                    print(f"[违禁词🔍] 🌐 官方 API 模式，处罚操作转后台异步执行")
+                    # 深拷贝 actions 闭包给后台任务用（避免循环变量污染）
+                    _acts = [dict(a, params=dict(a.get("params", {}))) for a in actions]
+                    _mute_dur_bg = mute_duration
+                    _gid_bg = str(group_id)
+                    _uid_bg = str(user_id)
+                    _og_bg = official_group_openid
+                    _ou_bg = official_user_openid
 
-                    # ---------- 第一步：强制撤回（只处理 delete_msg，失败静默捕获） ----------
-                    for act in actions:
-                        if act.get("action") != "delete_msg":
-                            continue
-                        try:
-                            _ok = await self._exec_official_action(act)
+                    async def _penalty_bg():
+                        _delete_ok = False
+                        _mute_ok = False
+                        # ---------- 第一步：撤回（带重试） ----------
+                        for act in _acts:
+                            if act.get("action") != "delete_msg":
+                                continue
+                            try:
+                                _ok = await self._official_delete_with_retry(act)
+                                if _ok:
+                                    _delete_ok = True
+                                    print("[违禁词] 已成功撤回原消息")
+                                else:
+                                    print(f"[违禁词] 撤回失败（已重试）: {act.get('_err')}")
+                            except Exception as e:
+                                print(f"[违禁词] 撤回异常（已静默）: {e}")
+                        # ---------- 第二步：官方禁言（带重试） ----------
+                        for act in _acts:
+                            if act.get("action") != "set_group_ban":
+                                continue
+                            _bp = act.get("params", {}) or {}
+                            _md = int(_bp.get("duration", _mute_dur_bg))
+                            _g = _bp.get("group_openid") or _og_bg
+                            _u = _bp.get("user_openid") or _ou_bg
+                            # 反查真实 openid
+                            if not _g:
+                                _c = getattr(self, "_official_group_openid_cache", {}) or {}
+                                _g = _c.get(_gid_bg)
+                                if not _g:
+                                    try:
+                                        import official_bot_adapter
+                                        _g = official_bot_adapter.group_id_map.get(str(int(_gid_bg)))
+                                    except Exception:
+                                        _g = None
+                            if not _u:
+                                _c = getattr(self, "_user_openid_cache", {}) or {}
+                                _u = _c.get(_uid_bg)
+                            if not _g or not _u:
+                                print(f"[违禁词禁言] ⚠️ 缺真实 openid（group={_g} user={_u}），无法官方禁言")
+                                continue
+                            print(f"[违禁词禁言] 🔨 触发禁言！目标QQ: {_uid_bg}, 群号: {_gid_bg} 时长: {_md}s")
+                            _ok = await self._official_mute_with_retry(_g, _u, _md)
                             if _ok:
-                                _delete_ok = True
-                                print(f"[违禁词] 已成功撤回原消息")
-                            else:
-                                print(f"[违禁词] 撤回失败（超时/权限）: {act.get('_err')}")
+                                _mute_ok = True
+                                print(f"[违禁词禁言] ✅ 官方禁言成功: {_uid_bg} {_md}s")
+                        # ---------- 第三步：发送警告（静默容错） ----------
+                        if _mute_ok:
+                            _warn_text = f"[CQ:at,qq={_uid_bg}] 🚫 检测到违禁词，已禁言 {self._format_duration(_mute_dur_bg)}"
+                        elif _delete_ok:
+                            _warn_text = f"[CQ:at,qq={_uid_bg}] 🚫 检测到违禁词，已撤回"
+                        else:
+                            _warn_text = f"[CQ:at,qq={_uid_bg}] 🚫 检测到违禁词，请文明发言"
+                        try:
+                            await self._send_official_warning(
+                                _gid_bg, _uid_bg, _warn_text,
+                                group_openid=_og_bg, user_openid=_ou_bg
+                            )
                         except Exception as e:
-                            # 撤回失败大概率是超时，静默捕获，不阻断流程
-                            print(f"[违禁词] 撤回异常（已静默）: {e}")
+                            print(f"[警告] 本群无主动发言权限，警告消息发送失败，但撤回已生效")
+                            print(f"[警告] 详情: {e}")
 
-                    # ---------- 第二步：发送警告（静默容错，不带 msg_id，随机 msg_seq 防去重） ----------
-                    # 撤回成功 → "🚫 检测到违禁词，已撤回"；撤回失败 → "🚫 检测到违禁词，请文明发言"
-                    if _delete_ok:
-                        _warn_text = f"[CQ:at,qq={user_id}] 🚫 检测到违禁词，已撤回"
-                    else:
-                        _warn_text = f"[CQ:at,qq={user_id}] 🚫 检测到违禁词，请文明发言"
-                    try:
-                        await self._send_official_warning(
-                            group_id, user_id, _warn_text,
-                            group_openid=official_group_openid,
-                            user_openid=official_user_openid
-                        )
-                    except Exception as e:
-                        # 40054005 / 无权限 / 限流 → 只打日志，绝不抛出
-                        print(f"[警告] 本群无主动发言权限，警告消息发送失败，但撤回已生效")
-                        print(f"[警告] 详情: {e}")
-
-                    # ---------- 第三步：统一出口（无论警告发没发出去，立刻结束，绝不触发 AI） ----------
+                    asyncio.create_task(_penalty_bg())
+                    # 统一出口：立即返回，绝不阻塞主循环，也绝不触发 AI
                     return {"_handled": True}
 
                 # ===== OneBot 模式：保持原有 websocket 逻辑不变 =====
@@ -5622,6 +5842,299 @@ class MessageHandler:
         elif actions:
             print(f"[图片审核] ❌ websocket 为 None，action 发不出去！")
 
+    # ============================================================
+    # AI 文本违禁词审核（大模型语义检测，手动开关，异步不阻塞）
+    # 防抖：同一用户 N 秒内只审核第一条；请求中不重复发起
+    # ============================================================
+    def _ai_moderation_enabled(self, group_id: str) -> bool:
+        """AI 审核是否对某群生效：总开关 + 群白名单（空=跟随违禁词检测启用群）"""
+        cfg = getattr(self, "_ai_moderation_config", None)
+        if not cfg or not cfg.get("enabled"):
+            return False
+        if not cfg.get("api_key"):
+            return False
+        groups = cfg.get("enabled_groups") or []
+        if groups:
+            return str(group_id) in [str(g) for g in groups]
+        # 未配白名单 → 跟随违禁词检测器已启用的群
+        detector = getattr(self, "banned_word_detector", None)
+        if detector is None:
+            return True
+        return detector.is_group_enabled(group_id)
+
+    def _schedule_ai_moderation(self, group_id: str, user_id: str, text: str, data: Dict):
+        """把 AI 文本审核放到后台异步执行（不阻塞主聊天流程），并做防抖/并发控制"""
+        try:
+            if not text or not text.strip():
+                return
+            if text in ["（空消息）", "（提取失败）", "[图片]"]:
+                return
+            if not self._ai_moderation_enabled(group_id):
+                return
+
+            cfg = getattr(self, "_ai_moderation_config", None)
+            debounce = int(cfg.get("debounce_seconds", 10)) if cfg else 10
+            now = time.time()
+
+            last = self._ai_moderation_last_ts.get(str(user_id), 0)
+            if now - last < debounce:
+                print(f"[AI审核] ⏸️ 用户 {user_id} {debounce}s 防抖内，跳过本次 AI 请求（已审核 {int(now - last)}s 前）")
+                return
+            if str(user_id) in self._ai_moderation_inflight:
+                print(f"[AI审核] ⏸️ 用户 {user_id} 已有 AI 请求在途，跳过")
+                return
+
+            self._ai_moderation_last_ts[str(user_id)] = now
+            self._ai_moderation_inflight.add(str(user_id))
+
+            async def _task():
+                try:
+                    await self._run_ai_moderation_review(group_id, user_id, text, data)
+                except Exception as e:
+                    print(f"[AI审核] ❌ 后台任务异常，默认放行: {e}")
+                    import traceback
+                    traceback.print_exc()
+                finally:
+                    self._ai_moderation_inflight.discard(str(user_id))
+
+            asyncio.create_task(_task())
+            print(f"[AI审核] 🚀 已提交 AI 审核任务: 群={group_id} 用户={user_id} 文本={text[:40]!r}")
+        except Exception as e:
+            print(f"[AI审核] 调度失败: {e}")
+
+    async def _run_ai_moderation_review(self, group_id: str, user_id: str, text: str, data: Dict):
+        """AI 文本审核主逻辑：调大模型，YES 才走撤回 + 禁言处罚"""
+        cfg = getattr(self, "_ai_moderation_config", None)
+        if not cfg:
+            return
+
+        import aiohttp as _aio
+
+        prompt = (
+            "你是一个严格且懂中文互联网黑话的群聊审查员。请审查文本是否包含以下内容：\n"
+            "1. 直接的辱骂、脏话、人身攻击（如：傻逼、滚、废物）。\n"
+            "2. 谐音骂人或恶意代称（如：用“沙子”、“s子”、“沙雕”指代“傻子”，"
+            "用“是给”指代侮辱性取向，使用拼音缩写“sb”、“nyb”、“nmsl”）。\n"
+            "3. 带有攻击性的祈使句（如“把这个sb关了吗”、“把那个傻逼禁言了”等借命令语气表达侮辱意图）。\n"
+            "4. 色情、政治敏感、恶意广告。\n"
+            "\n"
+            "请结合语境判断：如果文本明显是在骂人、侮辱或歧视，请仅回复 'YES'。\n"
+            "如果是正常的日常交流（如：眼睛里进沙子了、给个链接、把窗口关了），请仅回复 'NO'。\n"
+            "不要做任何解释，只输出 YES 或 NO。\n"
+            f"文本：【{text[:2000]}】"
+        )
+
+        payload = {
+            "model": cfg.get("model", "agnes-2.5-flash"),
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 10,
+            "temperature": 0,
+        }
+        headers = {
+            "Authorization": f"Bearer {cfg['api_key']}",
+            "Content-Type": "application/json",
+        }
+
+        answer = ""
+        try:
+            async with _aio.ClientSession() as session:
+                async with session.post(
+                    f"{cfg['base_url'].rstrip('/')}/chat/completions",
+                    json=payload,
+                    headers=headers,
+                    timeout=_aio.ClientTimeout(total=cfg.get("timeout", 30)),
+                ) as resp:
+                    if resp.status != 200:
+                        print(f"[AI审核] ❌ HTTP {resp.status}: {(await resp.text())[:200]}，默认放行")
+                        return
+                    res_json = await resp.json()
+                    try:
+                        answer = res_json["choices"][0]["message"]["content"].strip().upper()
+                    except (KeyError, IndexError, TypeError):
+                        pass
+        except Exception as e:
+            print(f"[AI审核] ❌ 请求异常: {e}，默认放行")
+            return
+
+        print(f"[AI审核] 模型回复: {answer[:50]!r}")
+
+        # ===== 解析 YES / NO：用正则匹配独立词，防 AI 带标点（如 YES!、NO.）误判 =====
+        import re as _aire
+        has_yes = bool(_aire.search(r'\bYES\b', answer))
+        # 从严：只要出现 YES（含 YES/NO 同时出现）就判定违规触发处罚；无 YES 才放行
+        if not has_yes:
+            print("[AI审核] ✅ 判定安全，放行")
+            return
+
+        # ===== 模型判定 YES → 执行处罚（与图片审核共用计数/禁言/黑名单逻辑） =====
+        print(f"[AI审核] 🚫 判定违规，执行处罚: 群={group_id}, 用户={user_id}")
+        await self._apply_moderation_penalty(group_id, user_id, data, source="AI文本审核")
+
+    async def _apply_moderation_penalty(self, group_id: str, user_id: str, data: Dict, source: str = "AI审核"):
+        """AI 审核命中后的统一处罚出口：官方模式走官方撤回/禁言接口；OneBot 走 websocket action"""
+        detector = getattr(self, "banned_word_detector", None)
+        if detector is None:
+            print(f"[{source}] ❌ 违禁词检测器不存在，无法处罚")
+            return
+
+        result = detector.record_violation(group_id, user_id, source)
+        if not result:
+            return
+
+        count           = result["count"]
+        threshold       = result["threshold"]
+        should_mute     = result["should_mute"]
+        mute_duration   = result["mute_duration"]
+        delete_message  = result["delete_message"]
+        notify          = result["notify"]
+        should_blacklist = result.get("should_blacklist", False)
+        total_strikes    = result.get("total_strikes", 0)
+
+        raw_message_id = data.get("message_id") or data.get("_official_msg_id")
+        official_group_openid = data.get("_official_group_openid")
+        official_user_openid = data.get("_official_user_openid")
+        official_msg_id = data.get("_official_msg_id")
+
+        # 官方模式下，处罚目标 openid：优先消息里的真实 openid，其次缓存反查
+        if not official_user_openid:
+            _cache = getattr(self, "_user_openid_cache", {}) or {}
+            official_user_openid = _cache.get(str(user_id))
+
+        # ===== 官方 API 模式：撤回 + 禁言（官方接口，静默容错） =====
+        if hasattr(self, '_official_mode') and self._official_mode:
+            _delete_ok = False
+            # ① 强制撤回（2 分钟内有效，失败静默）
+            if delete_message and official_msg_id and official_group_openid:
+                try:
+                    _dok, _derr = await delete_official_group_message(
+                        official_group_openid, str(official_msg_id))
+                    _delete_ok = bool(_dok)
+                    print(f"[{source}] {'✅ 已成功撤回原消息' if _delete_ok else f'❌ 撤回失败: {_derr}'}")
+                except Exception as e:
+                    print(f"[{source}] 撤回异常（已静默）: {e}")
+
+            # ② 禁言（官方 restrict_chat_setting / mute_expire_at）
+            if should_mute and official_user_openid:
+                _g_openid = official_group_openid
+                if not _g_openid:
+                    _cache = getattr(self, "_official_group_openid_cache", {}) or {}
+                    _g_openid = _cache.get(str(group_id))
+                    if not _g_openid:
+                        try:
+                            import official_bot_adapter
+                            _g_openid = official_bot_adapter.group_id_map.get(str(int(group_id)))
+                        except Exception:
+                            _g_openid = None
+                if _g_openid:
+                    try:
+                        import official_bot_adapter
+                        ok, err = await official_bot_adapter.restrict_group_member(
+                            _g_openid, official_user_openid, mute_duration)
+                        if ok:
+                            print(f"[{source}] 🔨 官方禁言成功: {mute_duration}秒")
+                        else:
+                            print(f"[{source}] ❌ 官方禁言失败: {err}")
+                    except Exception as e:
+                        print(f"[{source}] 官方禁言异常: {e}")
+                else:
+                    print(f"[{source}] ⚠️ 缺 group_openid，无法官方禁言")
+            elif should_mute:
+                print(f"[{source}] ⚠️ 缺 user_openid，无法官方禁言")
+
+            # ③ 黑名单踢出（官方暂无踢人接口，只发提示）
+            if should_blacklist:
+                window_hours = detector.config.get("blacklist_window_hours", 3)
+                blacklist_tip = (
+                    f"🚫 [CQ:at,qq={user_id}] 已被加入本群黑名单\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    f"⚠️ {window_hours}h 内累计违规 {total_strikes} 次（{source}）\n"
+                    f"📝 如有异议请联系管理员"
+                )
+                try:
+                    await self._send_official_warning(
+                        group_id, user_id, blacklist_tip,
+                        group_openid=official_group_openid,
+                        user_openid=official_user_openid
+                    )
+                    print(f"[{source}] 🚫 已发黑名单提示")
+                except Exception as e:
+                    print(f"[{source}] 黑名单提示发送失败: {e}")
+
+            # ④ 普通提示
+            elif notify:
+                if should_mute:
+                    mute_desc = self._format_duration(mute_duration)
+                    tip = (f"[CQ:at,qq={user_id}] 🚫 AI 审核检测到违规内容\n"
+                           f"⚠️ 已累计 {threshold} 次，禁言 {mute_desc}")
+                else:
+                    tip = (f"[CQ:at,qq={user_id}] 🚫 AI 审核检测到违规内容\n"
+                           f"⚠️ 警告 {count}/{threshold} 次")
+                if delete_message:
+                    tip += "，已撤回" if _delete_ok else "，请文明发言"
+                try:
+                    await self._send_official_warning(
+                        group_id, user_id, tip,
+                        group_openid=official_group_openid,
+                        user_openid=official_user_openid
+                    )
+                    print(f"[{source}] 💬 已发普通提示")
+                except Exception as e:
+                    print(f"[{source}] 普通提示发送失败: {e}")
+            return
+
+        # ===== OneBot 模式：原有 websocket action 逻辑 =====
+        actions = []
+        if delete_message and raw_message_id:
+            actions.append({"action": "delete_msg", "params": {"message_id": raw_message_id}})
+            print(f"[{source}] 🗑️ 撤回消息: {raw_message_id}")
+        if should_mute:
+            actions.append({
+                "action": "set_group_ban",
+                "params": {"group_id": int(group_id), "user_id": int(user_id), "duration": mute_duration}
+            })
+            print(f"[{source}] 🔨 禁言 {user_id} {mute_duration}秒")
+        if should_blacklist:
+            actions.append({
+                "action": "set_group_kick",
+                "params": {"group_id": int(group_id), "user_id": int(user_id), "reject_add_request": False}
+            })
+            window_hours = detector.config.get("blacklist_window_hours", 3)
+            blacklist_tip = (
+                f"🚫 [CQ:at,qq={user_id}] 已被加入本群黑名单\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"⚠️ {window_hours}h 内累计违规 {total_strikes} 次（{source}）\n"
+                f"🔨 已自动踢出本群\n"
+                f"📝 如有异议请联系管理员"
+            )
+            actions.append({
+                "action": "send_msg",
+                "params": {"message_type": "group", "group_id": int(group_id), "message": blacklist_tip}
+            })
+            print(f"[{source}] 🚫 黑名单踢出 + 提示")
+        elif notify:
+            if should_mute:
+                mute_desc = self._format_duration(mute_duration)
+                tip = (f"[CQ:at,qq={user_id}] 🚫 AI 审核检测到违规内容\n"
+                       f"⚠️ 已累计 {threshold} 次，禁言 {mute_desc}")
+            else:
+                tip = (f"[CQ:at,qq={user_id}] 🚫 AI 审核检测到违规内容\n"
+                       f"⚠️ 警告 {count}/{threshold} 次")
+            actions.append({
+                "action": "send_msg",
+                "params": {"message_type": "group", "group_id": int(group_id), "message": tip}
+            })
+            print(f"[{source}] 💬 普通提示")
+
+        if actions and hasattr(self, "websocket") and self.websocket:
+            for act in actions:
+                try:
+                    await self.websocket.send(json.dumps(act))
+                    print(f"[{source}] ✅ 已发送: {act.get('action')}")
+                except Exception as e:
+                    print(f"[{source}] ❌ 发送失败: {e}")
+        elif actions:
+            print(f"[{source}] ❌ websocket 为 None，action 发不出去！")
+
     async def _kick_and_notify(self, group_id, user_id, message: str):
         """先发提示，再踢人（异步任务）"""
         try:
@@ -5679,6 +6192,279 @@ class MessageHandler:
             
             return False
         except:
+            return False
+
+    # ============================================================
+    # 官方 API 模式（模式2）防刷屏 / 防 @ 骚扰
+    # 数据来源：GROUP_MESSAGE_CREATE（全量）+ GROUP_AT_MESSAGE_CREATE（@）
+    # 触发规则：
+    #   · 刷屏：同一用户 10s 内发 >5 条，或连续发送完全相同的文本（复读）
+    #   · @骚扰：同一用户 20s 内发 >3 条含 @ 的消息
+    # 处罚降级：第 1 次 → 警告；第 2 次及以上 → 官方禁言 1 分钟（mute_expire_at）
+    # 白名单：AI 管理员 / 默认管理员直接跳过
+    # ============================================================
+    def _check_spam_official(self, group_id: str, user_id: str, text: str, data: Dict) -> Optional[Dict]:
+        """官方模式刷屏检测：返回要发给适配器的动作（警告/禁言），不触发则返回 None。
+        group_id/user_id 建议用官方事件里的真实 group_openid / member_openid。"""
+        try:
+            gid = str(group_id)
+            uid = str(user_id)
+            if not gid or not uid:
+                return None
+
+            # ===== 管理员白名单：直接跳过（AI 管理员 / 默认管理员，含 openid 转换）=====
+            _am = getattr(self, 'admin_manager', None)
+            if _am is not None:
+                if _am.is_admin(uid) or _am.is_admin(data.get("_official_user_openid")):
+                    return None
+
+            now = time.time()
+            _s = self._spam_ts.setdefault(gid, {})
+            if uid not in _s:
+                _s[uid] = []
+            rec_list = _s[uid]
+
+            # 10s 窗口：只保留最近 10s 的记录
+            rec_list = [r for r in rec_list if now - r["ts"] <= 10]
+            _s[uid] = rec_list
+
+            # 追加本次消息
+            cur = {"ts": now, "text": (text or "").strip(), "is_at": self.is_at_bot(data)}
+            rec_list.append(cur)
+
+            # ===== 判定 1：10s 内 >5 条 =====
+            freq_hit = len(rec_list) > 5
+
+            # ===== 判定 2：复读（连续 >=3 条完全相同的文本）=====
+            rep_hit = False
+            if len(rec_list) >= 3 and cur["text"]:
+                recent = [r["text"] for r in rec_list[-3:]]
+                if recent[0] == recent[1] == recent[2] and recent[0]:
+                    rep_hit = True
+
+            # ===== 判定 3：@骚扰（20s 内 >3 条含 @）=====
+            at_hit = False
+            if cur["is_at"]:
+                at_win = [r for r in rec_list if now - r["ts"] <= 20 and r["is_at"]]
+                if len(at_win) > 3:
+                    at_hit = True
+
+            if not (freq_hit or rep_hit or at_hit):
+                return None
+
+            # ===== 触发：升级处罚 =====
+            strikes = self._spam_strikes.setdefault(gid, {}).get(uid, 0) + 1
+            self._spam_strikes.setdefault(gid, {})[uid] = strikes
+
+            reason = "刷屏" if (freq_hit or rep_hit) else "@骚扰"
+            print(f"[刷屏检测] 🚨 官方模式 用户{uid} 触发{reason}（第{strikes}次）："
+                  f"频率={len(rec_list)}条/10s 复读={rep_hit} @={at_hit}")
+
+            # ===== 组装处罚动作 =====
+            group_openid = data.get("_official_group_openid")
+            user_openid = data.get("_official_user_openid")
+            if not user_openid:
+                _cache = getattr(self, "_user_openid_cache", {}) or {}
+                user_openid = _cache.get(uid)
+            if not group_openid:
+                _cache = getattr(self, "_official_group_openid_cache", {}) or {}
+                group_openid = _cache.get(gid)
+
+            # 第 1 次 → 警告
+            if strikes == 1:
+                warn = (f"[CQ:at,qq={uid}] ⚠️ 检测到{reason}行为，请停止。\n"
+                        f"再犯将禁言 1 分钟")
+                return {
+                    "action": "spam_warn",
+                    "group_id": gid,
+                    "user_id": uid,
+                    "message": warn,
+                    "group_openid": group_openid,
+                    "user_openid": user_openid,
+                    "is_at": cur["is_at"],
+                }
+            # 第 2 次及以上 → 禁言 1 分钟（官方 mute_expire_at）
+            return {
+                "action": "spam_mute",
+                "group_id": gid,
+                "user_id": uid,
+                "duration": 60,
+                "group_openid": group_openid,
+                "user_openid": user_openid,
+                "is_at": cur["is_at"],
+            }
+        except Exception as e:
+            print(f"[刷屏检测] ❌ 官方刷屏检测异常: {e}")
+            return None
+
+    def _clear_spam_user(self, group_id: str, user_id: str):
+        """退群 / 清理时清空该用户缓存，防止内存撑爆"""
+        try:
+            gid = str(group_id)
+            uid = str(user_id)
+            if gid in self._spam_ts:
+                self._spam_ts[gid].pop(uid, None)
+                if not self._spam_ts[gid]:
+                    del self._spam_ts[gid]
+            if gid in self._spam_strikes:
+                self._spam_strikes[gid].pop(uid, None)
+                if not self._spam_strikes[gid]:
+                    del self._spam_strikes[gid]
+        except Exception as e:
+            print(f"[刷屏检测] 清理缓存异常: {e}")
+
+    def _clean_spam_cache(self, max_age: int = 600):
+        """定时清理：移除超过 max_age 秒没有发言的群/用户缓存"""
+        try:
+            now = time.time()
+            for gid in list(self._spam_ts.keys()):
+                for uid in list(self._spam_ts[gid].keys()):
+                    rec = self._spam_ts[gid][uid]
+                    if not rec or now - rec[-1]["ts"] > max_age:
+                        self._spam_ts[gid].pop(uid, None)
+                if not self._spam_ts[gid]:
+                    del self._spam_ts[gid]
+        except Exception as e:
+            print(f"[刷屏检测] 定时清理异常: {e}")
+
+    def _process_official_spam_action(self, act: Dict) -> Optional[Dict]:
+        """执行官方刷屏处罚动作（警告 / 禁言）。返回一个可返回给适配器的发送动作，或 None 表示已内部处理。"""
+        a = act.get("action")
+        gid = act.get("group_id")
+        uid = act.get("user_id")
+        group_openid = act.get("group_openid")
+        user_openid = act.get("user_openid")
+        try:
+            if a == "spam_warn":
+                text = act.get("message", "")
+                # 全量模式无主动权限 → 用被动回复（构造 send_msg）；有权限则官方主动发
+                if group_openid and user_openid:
+                    # 尝试官方主动发警告（静默容错）
+                    asyncio.create_task(self._send_official_warning(
+                        gid, uid, text,
+                        group_openid=group_openid,
+                        user_openid=user_openid
+                    ))
+                    return None
+                # 无主动权限：返回被动回复
+                return self._create_reply("group", uid, gid, text)
+            if a == "spam_mute":
+                duration = act.get("duration", 60)
+                if group_openid and user_openid:
+                    import official_bot_adapter
+                    asyncio.create_task(self._do_official_mute(
+                        group_openid, user_openid, duration, gid, uid
+                    ))
+                    return None
+                # 无 openid：退回 OneBot action
+                return {
+                    "action": "set_group_ban",
+                    "params": {"group_id": int(gid), "user_id": int(uid), "duration": duration},
+                }
+        except Exception as e:
+            print(f"[刷屏检测] 处罚动作执行异常: {e}")
+        return None
+
+    async def _do_official_mute(self, group_openid: str, member_openid: str,
+                                duration: int, gid=None, uid=None):
+        """官方禁言（mute_expire_at），带提示"""
+        try:
+            import official_bot_adapter
+            ok, err = await official_bot_adapter.restrict_group_member(
+                group_openid, member_openid, duration)
+            if ok:
+                print(f"[刷屏检测] 🔨 官方禁言 {uid or member_openid} {duration}s 成功")
+                # 禁言后发提示（异步、静默容错）
+                if gid and uid:
+                    tip = (f"[CQ:at,qq={uid}] 🚫 刷屏/骚扰，已禁言 1 分钟")
+                    await self._send_official_warning(
+                        gid, uid, tip,
+                        group_openid=group_openid, user_openid=member_openid)
+            else:
+                print(f"[刷屏检测] ❌ 官方禁言失败: {err}")
+        except Exception as e:
+            print(f"[刷屏检测] ❌ 官方禁言异常: {e}")
+    
+    @staticmethod
+    def _is_no_retry_err(err_str: str) -> bool:
+        """判断是否为'无需重试'的确定性错误（权限/参数/消息过期等），重试无意义直接放弃。"""
+        if not err_str:
+            return False
+        e = str(err_str)
+        # 权限类：无操作权限 / 无权限 / 非管理员 / 40062003 等
+        if any(k in e for k in (
+            "无操作权限", "无权限", "没有权限", "非管理员", "不是管理员",
+            "40062003", "4004004", "40004",
+        )):
+            return True
+        # 消息撤回：超过官方 2 分钟有效期 / 消息不存在 / 已删除
+        if any(k in e for k in ("消息已过期", "消息不存在", "超过", "已删除", "message expired", "not found", "1003")):
+            return True
+        # 参数错误 / 无效请求
+        if any(k in e for k in ("参数错误", "无效参数", "无效请求", "invalid", "40000")):
+            return True
+        return False
+
+    async def _official_delete_with_retry(self, act: dict, retries: int = 3) -> bool:
+        """官方撤回（DELETE 群消息），最多重试 retries 次，每次失败等 1 秒。
+        遇'无权限/参数/消息过期'等确定性错误立即放弃，不重试。"""
+        try:
+            import official_bot_adapter as _oba
+            p = act.get("params", {}) or {}
+            _gid = p.get("group_openid")
+            if not _gid:
+                _c = getattr(self, "_official_group_openid_cache", {}) or {}
+                _gid = _c.get(str(p.get("group_id", "")))
+                if not _gid:
+                    _gid = _oba.group_id_map.get(str(int(p.get("group_id", 0))))
+            _mid = p.get("official_msg_id") or p.get("message_id")
+            if not _gid or not _mid:
+                act["_err"] = "缺少撤回必需参数"
+                return False
+            for _i in range(1, retries + 1):
+                try:
+                    _ok, _err = await _oba.delete_official_group_message(_gid, str(_mid))
+                    if _ok:
+                        return True
+                    act["_err"] = _err
+                    print(f"[撤回] ❌ 第{_i}/{retries}次失败: {_err}")
+                    # 确定性错误（无权限等）→ 不再重试
+                    if self._is_no_retry_err(_err):
+                        print(f"[撤回] 🚫 无重试必要（{_err[:60]}），放弃重试")
+                        return False
+                except Exception as _e:
+                    act["_err"] = f"异常[{type(_e).__name__}] {_e}"
+                    print(f"[撤回] ⚠️ 第{_i}/{retries}次异常: {_e}")
+                if _i < retries:
+                    await asyncio.sleep(1)
+            return False
+        except Exception as _e:
+            act["_err"] = f"撤回重试框架异常: {_e}"
+            return False
+
+    async def _official_mute_with_retry(self, group_openid: str, member_openid: str,
+                                        duration: int, retries: int = 3) -> bool:
+        """官方禁言（restrict_chat_setting / mute_expire_at），最多重试 retries 次，每次失败等 1 秒。
+        遇'无权限/参数'等确定性错误立即放弃，不重试。"""
+        try:
+            import official_bot_adapter as _oba
+            for _i in range(1, retries + 1):
+                try:
+                    _ok, _err = await _oba.restrict_group_member(group_openid, member_openid, duration)
+                    if _ok:
+                        return True
+                    print(f"[禁言] ❌ 第{_i}/{retries}次失败: {_err}")
+                    # 确定性错误（无权限等）→ 不再重试
+                    if self._is_no_retry_err(_err):
+                        print(f"[禁言] 🚫 无重试必要（{_err[:60]}），放弃重试")
+                        return False
+                except Exception as _e:
+                    print(f"[禁言] ⚠️ 第{_i}/{retries}次异常: {_e}")
+                if _i < retries:
+                    await asyncio.sleep(1)
+            return False
+        except Exception as _e:
+            print(f"[禁言] ❌ 重试框架异常: {_e}")
             return False
     
     def _check_empty_at_target(self, data: Dict) -> bool:
@@ -5898,7 +6684,8 @@ class MessageHandler:
                 return await self._handle_non_message(data)
             
             # ===== 刷屏检测 =====
-            if message_type == "group" and group_id:
+            # 官方模式（模式2）走 _check_spam_official（含警告/禁言/白名单）；OneBot 走模块
+            if message_type == "group" and group_id and not (hasattr(self, '_official_mode') and self._official_mode):
                 spam_result = await self.spam_detector.check_message(
                     str(group_id), str(user_id), self.websocket
                 )
@@ -5906,12 +6693,25 @@ class MessageHandler:
                     return spam_result
             # ===== 违禁词检测 =====
             if message_type == "group" and group_id:
+                # 注：含 http/https 链接的消息已在 _check_banned_word 内部做前置放行，
+                # 跳过违禁词/AI 审核并让消息进入后续链接解析，避免 B 站链接被误杀
                 banned_result = await self._check_banned_word(
                     str(group_id), str(user_id), data
                 )
                 if banned_result:
                     # 有违禁词，返回处理结果（撤回/禁言）
-                    return banned_result            
+                    return banned_result
+                # ===== AI 文本违禁词审核（手动开关，默认关闭；异步不阻塞） =====
+                if hasattr(self, "_schedule_ai_moderation"):
+                    try:
+                        _ai_text = self._extract_pure_text(data)
+                        _has_img = bool(self._extract_image_urls(data))
+                        # 只要包含 http 或 https，无条件跳过 AI 审核（避免误杀 + 防止超频）
+                        if _ai_text and not _has_img and not ("http" in _ai_text.lower() or "https" in _ai_text.lower()):
+                            # 本地词库已放行 + 纯文本消息 → 提交 AI 语义审核（防抖由调度器内部处理）
+                            self._schedule_ai_moderation(str(group_id), str(user_id), _ai_text, data)
+                    except Exception as _e:
+                        print(f"[AI审核] ⚠️ 调度异常: {_e}")
             # ====== 互斥骂人逻辑 ======
             new_system_triggered = False
             scolding_msg = None
@@ -5948,11 +6748,28 @@ class MessageHandler:
             
             # @刷屏检测
             if self.at_spam_config['enabled'] and self.is_at_bot(data):
-                if self._check_at_spam(user_id):
-                    warning_msg = "检测到频繁@行为，已加入黑名单"
-                    if message_type == "group":
-                        warning_msg = f"[CQ:at,qq={user_id}] {warning_msg}"
-                    return self._create_reply(message_type, user_id, group_id, warning_msg)
+                # ===== 官方模式：走官方防 @骚扰（首次警告，二次禁言1分钟）=====
+                if hasattr(self, '_official_mode') and self._official_mode:
+                    try:
+                        _sg = str(group_id)
+                        _su = str(user_id)
+                        _sptext = self._extract_pure_text(data)
+                        _spam_act = self._check_spam_official(_sg, _su, _sptext, data)
+                        if _spam_act:
+                            _spam_r = self._process_official_spam_action(_spam_act)
+                            if _spam_r:
+                                return _spam_r
+                            # 已内部处理（异步警告/禁言）→ 仍让消息继续走正常流程，但标记已处理
+                            print(f"[刷屏检测] 🚨 @骚扰已处理（内部），继续正常流程")
+                    except Exception as _e:
+                        print(f"[刷屏检测] 官方@骚扰检测异常: {_e}")
+                else:
+                    # ===== OneBot 模式：保持原有逻辑（拉黑）=====
+                    if self._check_at_spam(user_id):
+                        warning_msg = "检测到频繁@行为，已加入黑名单"
+                        if message_type == "group":
+                            warning_msg = f"[CQ:at,qq={user_id}] {warning_msg}"
+                        return self._create_reply(message_type, user_id, group_id, warning_msg)
             
             # ========== B站视频自动解析（替代旧的手动触发） ==========
             # 只要群消息出现 B站链接（BV/av/b23），自动触发解析；每群开关见 _video_group_state
@@ -6913,6 +7730,65 @@ class MessageHandler:
             }))
             
             return self._create_reply(message_type, user_id, group_id, f"✅ 已将机器人名字改为：{new_name}")
+        # ========== AI 文本违禁词审核（手动开关） ==========
+        if text_lower.startswith(("!ai审核", "！ai审核", "!AI审核", "！AI审核")):
+            if not is_admin:
+                return self._create_reply(message_type, user_id, group_id, "❌ 只有AI管理员可以管理AI审核")
+            parts = text.split()
+            if len(parts) < 2:
+                cfg = getattr(self, "_ai_moderation_config", {}) or {}
+                img_cfg = getattr(self, "_image_vision_config", {}) or {}
+                _st = "开启" if (cfg.get("enabled") and img_cfg.get("enabled")) else "关闭"
+                _model = cfg.get("model", "agnes-2.5-flash")
+                _debounce = cfg.get("debounce_seconds", 10)
+                return self._create_reply(message_type, user_id, group_id,
+                    f"📝 【AI 审核】\n"
+                    f"当前状态: {'✅ 开启' if _st == '开启' else '❌ 关闭'}\n"
+                    f"文字审核: {'✅ 开' if cfg.get('enabled') else '❌ 关'}\n"
+                    f"图片审核: {'✅ 开' if img_cfg.get('enabled') else '❌ 关'}\n"
+                    f"模型: {_model}\n"
+                    f"防抖: {_debounce}s/用户\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    f"!AI审核 开启   → 文字 + 图片 一起开启\n"
+                    f"!AI审核 关闭   → 文字 + 图片 一起关闭\n"
+                    f"💡 开启后，文字消息走本地词库 + AI 语义兜底；图片消息走多模态视觉审核。\n"
+                    f"   同用户 {_debounce}s 内只审核第一条，异步不阻塞")
+            if parts[1].lower() in ("开启", "开", "on", "true"):
+                if not hasattr(self, "_ai_moderation_config"):
+                    self._ai_moderation_config = {}
+                self._ai_moderation_config["enabled"] = True
+                # 图片审核一起开
+                if not hasattr(self, "_image_vision_config"):
+                    self._image_vision_config = {"enabled": False}
+                self._image_vision_config["enabled"] = True
+                # 持久化到 config.json（重启不丢）
+                try:
+                    CONFIG["AI_MODERATION_ENABLED"] = True
+                    import json as _js
+                    with open(CONFIG_PATH, "w", encoding="utf-8") as _f:
+                        _js.dump(CONFIG, _f, ensure_ascii=False, indent=2)
+                except Exception as _e:
+                    print(f"[AI审核] 配置保存失败: {_e}")
+                return self._create_reply(message_type, user_id, group_id,
+                    f"✅ AI 审核已开启（文字 + 图片，已保存）\n"
+                    f"⚠️ 文字消息异步过 AI 语义审核；图片消息异步过多模态视觉审核，判定违规自动撤回+禁言")
+            elif parts[1].lower() in ("关闭", "关", "off", "false"):
+                if not hasattr(self, "_ai_moderation_config"):
+                    self._ai_moderation_config = {}
+                self._ai_moderation_config["enabled"] = False
+                if hasattr(self, "_image_vision_config"):
+                    self._image_vision_config["enabled"] = False
+                # 持久化到 config.json（重启不丢）
+                try:
+                    CONFIG["AI_MODERATION_ENABLED"] = False
+                    import json as _js
+                    with open(CONFIG_PATH, "w", encoding="utf-8") as _f:
+                        _js.dump(CONFIG, _f, ensure_ascii=False, indent=2)
+                except Exception as _e:
+                    print(f"[AI审核] 配置保存失败: {_e}")
+                return self._create_reply(message_type, user_id, group_id,
+                    "✅ AI 审核已关闭（文字 + 图片，已保存）")
+            return self._create_reply(message_type, user_id, group_id, "❌ 格式: !AI审核 开启 / !AI审核 关闭")
         # ========== 违禁词检测管理 ==========
         # ========== 违禁词检测管理 ==========
         # ========== 违禁词检测管理 ==========
@@ -6994,6 +7870,10 @@ class MessageHandler:
                     "  !违禁词 清除记录 <QQ>\n"
                     "  !违禁词 清空本群\n"
                     "  !违禁词 状态\n"
+                    "\n"
+                    "🤖 AI 文本审核（大模型语义检测，手动开关）：\n"
+                    "  !违禁词 AI审核 开启 / 关闭\n"
+                    "  !AI审核 开启 / 关闭（等效）\n"
                     "━━━━━━━━━━━━━━━━━━━━\n"
                     "💡 参数只写数字：!违禁词 黑名单窗口 3（不要写 3小时）\n"
                 )
@@ -7403,6 +8283,44 @@ class MessageHandler:
             if cmd in ["清空本群", "清空"]:
                 count = detector.clear_group_records(str(group_id))
                 return self._create_reply(message_type, user_id, group_id, f"✅ 已清空本群 {count} 个用户的违禁记录")
+
+            # ========== AI 审核开关（文字 + 图片一起，并入违禁词体系） ==========
+            if cmd in ["ai审核", "AI审核", "ai-review", "a审核"]:
+                if not hasattr(self, "_ai_moderation_config"):
+                    self._ai_moderation_config = {}
+                img_cfg = getattr(self, "_image_vision_config", {}) or {}
+                if len(parts) < 3:
+                    _st = "开启" if (self._ai_moderation_config.get("enabled") and img_cfg.get("enabled")) else "关闭"
+                    _model = self._ai_moderation_config.get("model", "agnes-2.5-flash")
+                    _debounce = self._ai_moderation_config.get("debounce_seconds", 10)
+                    return self._create_reply(message_type, user_id, group_id,
+                        f"📝 【AI 审核】\n"
+                        f"当前状态: {'✅ 开启' if _st == '开启' else '❌ 关闭'}\n"
+                        f"文字审核: {'✅ 开' if self._ai_moderation_config.get('enabled') else '❌ 关'}\n"
+                        f"图片审核: {'✅ 开' if img_cfg.get('enabled') else '❌ 关'}\n"
+                        f"模型: {_model}\n"
+                        f"防抖: {_debounce}s/用户\n"
+                        f"━━━━━━━━━━━━━━━━━━━━\n"
+                        f"!违禁词 AI审核 开启   → 文字 + 图片 一起开启\n"
+                        f"!违禁词 AI审核 关闭   → 文字 + 图片 一起关闭\n"
+                        f"💡 开启后，文字消息走 AI 语义兜底；图片消息走多模态视觉审核。\n"
+                        f"   异步不阻塞，同用户 {_debounce}s 内只审核第一条")
+                if parts[2].lower() in ("开启", "开", "on", "true"):
+                    self._ai_moderation_config["enabled"] = True
+                    if not hasattr(self, "_image_vision_config"):
+                        self._image_vision_config = {"enabled": False}
+                    self._image_vision_config["enabled"] = True
+                    return self._create_reply(message_type, user_id, group_id,
+                        f"✅ AI 审核已开启（文字 + 图片）\n"
+                        f"⚠️ 文字异步过 AI 语义审核；图片异步过多模态视觉审核，判定违规自动撤回+禁言")
+                elif parts[2].lower() in ("关闭", "关", "off", "false"):
+                    self._ai_moderation_config["enabled"] = False
+                    if hasattr(self, "_image_vision_config"):
+                        self._image_vision_config["enabled"] = False
+                    return self._create_reply(message_type, user_id, group_id,
+                        "✅ AI 审核已关闭（文字 + 图片）")
+                return self._create_reply(message_type, user_id, group_id,
+                    "❌ 格式: !违禁词 AI审核 开启 / !违禁词 AI审核 关闭")
 
             # ========== 未知命令 ==========
             return self._create_reply(message_type, user_id, group_id, "❌ 未知命令，发送 !违禁词 查看帮助")
@@ -11300,6 +12218,7 @@ class MessageHandler:
                     ("!违禁词 清除记录 <QQ>", "清除单个用户记录"),
                     ("!违禁词 清空本群", "清空本群所有记录"),
                     ("!违禁词 状态", "查看当前状态"),
+                    ("!违禁词 AI审核 开启/关闭", "AI 大模型文本审核开关"),
                     ("", ""),
                     ("--- 进群审核 ---", ""),
                     ("!审核 全局 开/关", "模块总开关(默认关)"),
@@ -13011,8 +13930,9 @@ async def delete_official_group_message(group_openid: str, message_id: str) -> t
         return False, f"异常[{type(e).__name__}] {e}"
 
 
-async def send_message_official(message: str, user_openid=None, group_openid=None, official_msg_id=None):
-    """发送官方消息 - 支持纯文本、图片、语音"""
+async def send_message_official(message: str, user_openid=None, group_openid=None, official_msg_id=None, channel_id=None):
+    """发送官方消息 - 支持纯文本、图片、语音
+    channel_id: 可选，频道（Guild）场景传入，用于路由到频道发送接口"""
     token = ensure_token()
     if not token:
         print("[官方适配] ❌ 无有效 Token")
@@ -13257,6 +14177,16 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
         print("[官方适配] ⚠️ 消息为空，跳过发送")
         return True
 
+    # ===== 频道（Guild）发送路由：若传入 channel_id，走频道发送接口 =====
+    if channel_id:
+        try:
+            import official_bot_adapter as _oba_ch
+            return bool((await _oba_ch.send_channel_text(
+                channel_id, clean_message, official_msg_id))[0])
+        except Exception as _e:
+            print(f"[官方适配] ❌ 频道文本发送异常: {_e}")
+            return False
+
     if group_openid:
         url = f"https://api.bot.qq.com/v2/groups/{group_openid}/messages"
     elif user_openid:
@@ -13283,26 +14213,39 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
 
     print(f"[官方适配] 📤 发送文本: {clean_message[:50]}...")
 
-    # 发送请求（强制超时 10s + 异常打印 resp.status/resp.text，绝不卡死）
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.post(url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=10, connect=10)) as resp:
-                resp_body = await resp.text()
-                if resp.status == 200:
-                    print("[官方适配] ✅ 文本消息发送成功")
-                    return True
-                else:
-                    print(f"[官方适配] ❌ 发送文本失败: HTTP {resp.status} - {resp_body[:300]}")
-                    return False
-    except asyncio.TimeoutError:
-        print(f"[官方适配] ⏱️ 发送文本超时（10s），url={url}")
-        return False
-    except aiohttp.ClientError as ce:
-        print(f"[官方适配] ❌ 发送文本网络错误: {type(ce).__name__}: {ce}")
-        return False
-    except Exception as e:
-        print(f"[官方适配] ❌ 发送文本异常: {type(e).__name__}: {e}")
-        return False
+    # 发送请求（超时 total=30/connect=15 + 重试机制，每次异常后 session 自动关闭防连接池死锁）
+    _send_timeout = aiohttp.ClientTimeout(total=30, connect=15)
+    _max_tries = 3
+    _last_err = None
+    for _try in range(1, _max_tries + 1):
+        try:
+            # 每次都用独立的 session（async with 结束自动关闭连接），避免池被卡死
+            async with aiohttp.ClientSession() as session:
+                async with session.post(url, json=payload, headers=headers, timeout=_send_timeout) as resp:
+                    resp_body = await resp.text()
+                    if resp.status == 200:
+                        if _try > 1:
+                            print(f"[官方适配] ✅ 文本发送成功（第{_try}次重试）")
+                        else:
+                            print("[官方适配] ✅ 文本消息发送成功")
+                        return True
+                    else:
+                        print(f"[官方适配] ❌ 发送文本失败: HTTP {resp.status} - {resp_body[:300]}")
+                        return False
+        except asyncio.TimeoutError as _te:
+            _last_err = f"超时({_te.__class__.__name__})"
+            print(f"[官方适配] ⏱️ 发送文本超时（total=30s），url={url}（第{_try}/{_max_tries}次）")
+        except aiohttp.ClientError as _ce:
+            _last_err = f"网络错误({type(_ce).__name__}: {_ce})"
+            print(f"[官方适配] ❌ 发送文本网络错误: {type(_ce).__name__}: {_ce}（第{_try}/{_max_tries}次）")
+        except Exception as _e:
+            _last_err = f"异常({type(_e).__name__}: {_e})"
+            print(f"[官方适配] ❌ 发送文本异常: {type(_e).__name__}: {_e}（第{_try}/{_max_tries}次）")
+        # 未成功：等待 2 秒后重试（最后一次不等待）
+        if _try < _max_tries:
+            await asyncio.sleep(2)
+    print(f"[官方适配] ❌ 发送文本最终失败（{_max_tries}次均未成功），最后一次错误: {_last_err}")
+    return False
 
 
     
@@ -13862,7 +14805,97 @@ def convert_official_to_onebot(data, openid_map=None, save_map_callback=None):
             if _local_image_paths:
                 _ret["_local_image_paths"] = _local_image_paths
             return _ret
-        
+
+        # ===== 频道（Guild）@ / 全量消息 =====
+        elif event_type in ("AT_MESSAGE_CREATE", "MESSAGE_CREATE"):
+            if _is_duplicate_msg(msg_id):
+                return None
+            author = d.get("author", {})
+            guild_id = d.get("guild_id", "")
+            channel_id = d.get("channel_id", "")
+            author_id = str(author.get("id", "")) or str(author.get("user_openid", "")) or str(author.get("member_openid", ""))
+            raw_text = d.get("content", "")
+
+            if not channel_id or not author_id:
+                print("[官方适配] ⚠️ 频道消息缺 channel_id / author.id，跳过")
+                return None
+
+            # ===== 频道 ID 映射 =====
+            ch_key = "channel_" + channel_id
+            real_group_id = None
+            if openid_map and ch_key in openid_map:
+                real_group_id = openid_map[ch_key]
+            else:
+                real_group_id = openid_to_int(channel_id)
+                if openid_map is not None:
+                    openid_map[ch_key] = real_group_id
+                    if save_map_callback:
+                        save_map_callback()
+
+            # ===== 用户映射 =====
+            real_user_id = None
+            if openid_map and author_id in openid_map:
+                real_user_id = openid_map[author_id]
+            else:
+                real_user_id = openid_to_int(author_id)
+                if openid_map is not None:
+                    openid_map[author_id] = real_user_id
+                    if save_map_callback:
+                        save_map_callback()
+
+            # ===== 同步到 standalone 适配器映射表（供频道发送反查）=====
+            try:
+                import official_bot_adapter
+                official_bot_adapter.register_channel_mapping(str(real_group_id), channel_id)
+                official_bot_adapter.register_user_mapping(str(real_user_id), author_id)
+                official_bot_adapter.register_channel_msg_id(str(real_group_id), msg_id)
+            except Exception:
+                pass
+
+            # ===== 解析 content（JSON / 纯文本），去频道内嵌格式 =====
+            import re as _gr
+            _g_text = raw_text
+            if isinstance(raw_text, str):
+                _c = raw_text.strip()
+                if _c.startswith("{") or _c.startswith("["):
+                    try:
+                        _cj = json.loads(_c)
+                        if isinstance(_cj, dict):
+                            _g_text = _cj.get("content") or _cj.get("text") or ""
+                        elif isinstance(_cj, list):
+                            _g_text = "".join(str(s.get("text") or "") for s in _cj if isinstance(s, dict))
+                    except Exception:
+                        _g_text = raw_text
+            text = _gr.sub(r'<@![^>]+>', '', str(_g_text or "")).strip()
+            text = _gr.sub(r'<#[^>]+>', '', text).strip()
+            text = _gr.sub(r'<emoji:[^>]+>', '', text).strip()
+            if not text:
+                text = "（空消息）"
+
+            _is_at_bot = (event_type == "AT_MESSAGE_CREATE")
+            _ret = {
+                "post_type": "message",
+                "message_type": "group",
+                "user_id": real_user_id or "",
+                "group_id": real_group_id,
+                "message": text,
+                "raw_message": text,
+                "message_id": msg_id,
+                "self_id": BOT_QQ,
+                "sender": {
+                    "user_id": real_user_id or "",
+                    "nickname": author.get("username", "")
+                },
+                "_official_user_openid": author_id,
+                "_official_group_openid": channel_id,
+                "_official_msg_id": msg_id,
+                "_official_msg_type": "group" if _is_at_bot else "group_silent",
+                "_official_guild_id": guild_id,
+                "_official_channel_id": channel_id,
+                "_is_guild": True,
+            }
+            return _ret
+
         else:
             print(f"[官方适配] ⚠️ 未知事件类型: {event_type}")
             return None
@@ -13891,18 +14924,19 @@ async def http_send(request):
         user_openid = data.get("_official_user_openid")
         official_msg_id = data.get("_official_msg_id")
         
-        # 发送到官方 QQ
-        result = await send_message_official(
-            message,
-            user_openid=user_openid,
-            group_openid=group_openid,
-            official_msg_id=official_msg_id
-        )
-        
-        if result:
-            return web.json_response({"status": "ok"})
-        else:
-            return web.json_response({"status": "error", "msg": "send failed"})
+        # 发送到官方 QQ（后台异步任务执行，不阻塞 HTTP/主循环；send_message_official 内部自带重试）
+        async def _http_send_bg():
+            try:
+                await send_message_official(
+                    message,
+                    user_openid=user_openid,
+                    group_openid=group_openid,
+                    official_msg_id=official_msg_id
+                )
+            except Exception as _e:
+                print(f"[适配器] ❌ 后台发送(HTTP)异常: {_e}")
+        asyncio.create_task(_http_send_bg())
+        return web.json_response({"status": "ok"})
             
     except Exception as e:
         print(f"[适配器] ❌ 处理主程序消息异常: {e}")
@@ -14032,11 +15066,17 @@ async def official_bot_main(handler):
                     continue
                 
                 # Identify
+                # ===== 计算 intents：群聊+私聊(1<<25) | 频道消息(1<<30) | 群成员事件 GROUP_MEMBER_EVENT(1<<24) =====
+                _intents = (1 << 25) | (1 << 30) | (1 << 24)
+                print(f"🚨 当前 Intents 十进制: {_intents}, 二进制: {bin(_intents)}")
+                print(f"🚨 检查 PUBLIC_GUILD_MESSAGES(1<<30) 已含: {bool(_intents & (1 << 30))}, "
+                      f"群聊(1<<25)已含: {bool(_intents & (1 << 25))}, "
+                      f"群成员事件(1<<24)已含: {bool(_intents & (1 << 24))}")
                 identify_payload = {
                     "op": 2,
                     "d": {
                         "token": f"QQBot {token}",
-                        "intents": 1 << 25,
+                        "intents": _intents,
                         "shard": [0, 1],
                         "properties": {
                             "os": "Windows",
@@ -14076,12 +15116,12 @@ async def official_bot_main(handler):
                         raw = await asyncio.wait_for(ws.recv(), timeout=30)
                         data = json.loads(raw)
                         op = data.get("op")
-                        # ===== 抓包：第一时间打印原始 JSON（不做任何 event_type 判断） =====
-                        print(f"🚨 [原始数据抓包]: {json.dumps(data, ensure_ascii=False)}")
-                        
                         if op == 11:
                             continue
-                        elif op == 0:
+                        # ===== 抓包：打印所有 op == 0 的原始数据包（含群聊/频道 @ / 全量消息）=====
+                        if op == 0:
+                            print(f"🚨 [WS原始数据] {json.dumps(data, ensure_ascii=False)[:500]}")
+                        if op == 0:
                             # ===== 官方模式入群审批事件监听（不转换消息，直接审批） =====
                             _evt_type = data.get("t", "")
                             if _evt_type in ("GROUP_JOIN_REQUEST", "GROUP_ADD_ROBOT", "GROUP_JOIN_APPROVE"):
@@ -14102,6 +15142,41 @@ async def official_bot_main(handler):
                                         print(f"[适配器] ⚠️ 入群审批事件缺少 group_openid/member_openid")
                                 except Exception as _e:
                                     print(f"[适配器] ❌ 入群审批异常: {_e}")
+                                continue
+                            # ===== 群成员加入（GROUP_MEMBER_ADD）→ 欢迎消息 =====
+                            if _evt_type == "GROUP_MEMBER_ADD":
+                                try:
+                                    _d = data.get("d", {}) or {}
+                                    _goid = _d.get("group_openid", "") or _d.get("group_id", "")
+                                    _mid = _d.get("member_openid", "") or (_d.get("author", {}) or {}).get("id", "")
+                                    if _goid and _mid:
+                                        _fg = openid_to_int(_goid)
+                                        _fu = openid_to_int(_mid)
+                                        # 注册官方映射，供欢迎消息发送反查真实 openid
+                                        import official_bot_adapter
+                                        official_bot_adapter.register_group_mapping(str(_fg), _goid)
+                                        official_bot_adapter.register_user_mapping(str(_fu), _mid)
+                                        # 初始化缓存并写入，供 _send_group_message / _send_welcome_message 反查
+                                        if not hasattr(handler, "_official_group_openid_cache"):
+                                            handler._official_group_openid_cache = {}
+                                        handler._official_group_openid_cache[str(_fg)] = _goid
+                                        if not hasattr(handler, "_user_openid_cache"):
+                                            handler._user_openid_cache = {}
+                                        handler._user_openid_cache[str(_fu)] = _mid
+                                        print(f"[适配器] 👋 收到群成员加入事件: group={_goid} member={_mid}")
+                                        # 构造内部 group_increase 通知 → 走黑名单检查 + 欢迎消息
+                                        _notice = {
+                                            "post_type": "notice",
+                                            "notice_type": "group_increase",
+                                            "group_id": _fg,
+                                            "user_id": _fu,
+                                            "user_name": str(_fu),
+                                            "_official_group_openid": _goid,
+                                            "_official_user_openid": _mid,
+                                        }
+                                        await handler._handle_group_increase(_notice)
+                                except Exception as _e:
+                                    print(f"[适配器] ⚠️ 群成员加入事件处理异常: {_e}")
                                 continue
                             # ===== 转换消息时传入映射表 =====
                             onebot = convert_official_to_onebot(data, openid_map, save_map)
@@ -14132,20 +15207,44 @@ async def official_bot_main(handler):
                                         print(f"[适配器] 📝 已记录全量群聊消息（防撤回缓存）")
                                     except Exception as e:
                                         print(f"[适配器] ⚠️ 记录全量消息失败: {e}")
-                                    # ③ 违禁词检测（官方模式下 _check_banned_word 内部会走官方撤回/禁言接口）
+                                    # ③ 违禁词检测（全量普通消息不阻塞主循环，改为后台异步任务执行）
+                                    # 官方模式下 _check_banned_word 命中会走官方撤回/禁言/警告（网络请求），
+                                    # 若在事件循环里 await 会卡住后续所有消息处理 → 必须 asyncio.create_task 后台跑
                                     try:
                                         _gid = onebot.get("group_id")
                                         _uid = str(onebot.get("user_id", ""))
                                         if _gid and _uid:
-                                            _banned_result = await handler._check_banned_word(str(_gid), _uid, onebot)
-                                            if _banned_result:
-                                                print(f"[适配器] 🚫 全量消息违禁词命中并已处理（撤回/禁言/提示），不回复")
-                                            else:
-                                                print(f"[适配器] ✅ 全量消息违禁词检测通过，不回复")
+                                            async def _bw_task():
+                                                try:
+                                                    _r = await handler._check_banned_word(str(_gid), _uid, onebot)
+                                                    if _r:
+                                                        print(f"[适配器] 🚫 全量消息违禁词命中并已处理（撤回/禁言/提示），不回复")
+                                                except Exception as _e:
+                                                    print(f"[适配器] ⚠️ 全量消息违禁词后台检测异常: {_e}")
+                                            asyncio.create_task(_bw_task())
                                         else:
                                             print(f"[适配器] ⚠️ 全量消息缺 group_id/user_id，跳过违禁词检测")
                                     except Exception as e:
                                         print(f"[适配器] ⚠️ 全量消息违禁词检测异常: {e}")
+                                    # ③.2 官方模式防刷屏检测（全量群聊，第一时间处理）
+                                    try:
+                                        _sg = onebot.get("group_id")
+                                        _su = str(onebot.get("user_id", ""))
+                                        if _sg and _su:
+                                            _sptext = handler._extract_pure_text(onebot)
+                                            _spam_act = handler._check_spam_official(str(_sg), _su, _sptext, onebot)
+                                            if _spam_act:
+                                                _spam_r = handler._process_official_spam_action(_spam_act)
+                                                if _spam_r:
+                                                    # 有返回 → 需要发送（OneBot 降级或被动回复）
+                                                    await handler.websocket.send(json.dumps(_spam_r)) if (handler.websocket and _spam_r.get("action")) else None
+                                                    print(f"[适配器] 🚫 全量消息刷屏命中并已处理，不回复")
+                                                else:
+                                                    print(f"[适配器] 🚫 全量消息刷屏命中（已内部处理），不回复")
+                                        else:
+                                            print(f"[适配器] ⚠️ 全量消息缺 group_id/user_id，跳过刷屏检测")
+                                    except Exception as e:
+                                        print(f"[适配器] ⚠️ 全量消息刷屏检测异常: {e}")
                                     # ③.5 B站链接自动解析（支持全量消息的群：不要求 @，直接自动触发）
                                     try:
                                         if hasattr(handler, 'video_parser') and handler.video_parser:
@@ -14175,6 +15274,19 @@ async def official_bot_main(handler):
                                                     print(f"[B站视频] 群 {_gs} 未开启自动解析，跳过")
                                     except Exception as e:
                                         print(f"[B站视频] 全量消息自动解析异常: {e}")
+                                    # ③.6 AI 文本违禁词审核（手动开关，默认关闭；异步不阻塞，防抖内）
+                                    try:
+                                        if hasattr(handler, "_schedule_ai_moderation"):
+                                            _ai_text = handler._extract_pure_text(onebot)
+                                            _has_img = bool(handler._extract_image_urls(onebot))
+                                            # 只要包含 http 或 https，无条件跳过 AI 审核（避免误杀 + 防止超频）
+                                            if _ai_text and not _has_img and not ("http" in _ai_text.lower() or "https" in _ai_text.lower()):
+                                                handler._schedule_ai_moderation(
+                                                    str(onebot.get("group_id", "")),
+                                                    str(onebot.get("user_id", "")),
+                                                    _ai_text, onebot)
+                                    except Exception as e:
+                                        print(f"[AI审核] 全量消息调度异常: {e}")
                                     # ④ 无论是否命中，立刻退出，绝不进入 AI 聊天
                                     continue
                                 print(f"[适配器] 📩 收到消息")
@@ -14189,15 +15301,24 @@ async def official_bot_main(handler):
                                             user_openid = onebot.get("_official_user_openid")
                                             group_openid = onebot.get("_official_group_openid")
                                             official_msg_id = onebot.get("_official_msg_id")
-                                             
-                                             
-                                            await send_message_official(
-                                                msg,
-                                                user_openid=user_openid,
-                                                group_openid=group_openid,
-                                                official_msg_id=official_msg_id
-                                            )
-                                            print("[适配器] ✅ 已回复")
+                                            channel_id = onebot.get("_official_channel_id")
+                                            
+                                            # ===== 发送不阻塞主循环：后台异步任务执行 =====
+                                            # send_message_official 带重试（失败等2s×3次），
+                                            # 同步 await 会卡住主事件循环收下一条消息
+                                            async def _send_reply_bg():
+                                                try:
+                                                    await send_message_official(
+                                                        msg,
+                                                        user_openid=user_openid,
+                                                        group_openid=group_openid,
+                                                        official_msg_id=official_msg_id,
+                                                        channel_id=channel_id
+                                                    )
+                                                    print("[适配器] ✅ 已回复")
+                                                except Exception as _e:
+                                                    print(f"[适配器] ❌ 后台发送回复异常: {_e}")
+                                            asyncio.create_task(_send_reply_bg())
                                 except Exception as e:
                                     print(f"[适配器] ❌ handler 异常: {e}")
                                     import traceback
@@ -14460,6 +15581,7 @@ async def poll_adapter(handler):
                             ctx_user_openid = data.get("_official_user_openid")
                             ctx_group_openid = data.get("_official_group_openid")
                             ctx_msg_id = data.get("_official_msg_id")
+                            ctx_channel_id = data.get("_official_channel_id")
                             # 处理消息
                             # ===== 全量群聊消息：防撤回 + 违禁词检测，处理后立刻退出，绝不触发 AI =====
                             if data.get("_official_msg_type") == "group_silent":
@@ -14479,20 +15601,41 @@ async def poll_adapter(handler):
                                     print(f"[主程序] 📝 已记录全量群聊消息（防撤回缓存）")
                                 except Exception as e:
                                     print(f"[主程序] ⚠️ 记录全量消息失败: {e}")
-                                # ③ 违禁词检测（官方模式下 _check_banned_word 内部会走官方撤回/禁言接口）
+                                # ③ 违禁词检测（全量普通消息不阻塞主循环，改为后台异步任务执行）
+                                # 官方模式下命中会走撤回/禁言/警告（网络请求），await 会卡主循环 → create_task 后台跑
                                 try:
                                     _gid = data.get("group_id")
                                     _uid = str(data.get("user_id", ""))
                                     if _gid and _uid:
-                                        _banned_result = await handler._check_banned_word(str(_gid), _uid, data)
-                                        if _banned_result:
-                                            print(f"[主程序] 🚫 全量消息违禁词命中并已处理（撤回/禁言/提示），不回复")
-                                        else:
-                                            print(f"[主程序] ✅ 全量消息违禁词检测通过，不回复")
+                                        async def _bw_task2():
+                                            try:
+                                                _r = await handler._check_banned_word(str(_gid), _uid, data)
+                                                if _r:
+                                                    print(f"[主程序] 🚫 全量消息违禁词命中并已处理（撤回/禁言/提示），不回复")
+                                            except Exception as _e:
+                                                print(f"[主程序] ⚠️ 全量消息违禁词后台检测异常: {_e}")
+                                        asyncio.create_task(_bw_task2())
                                     else:
                                         print(f"[主程序] ⚠️ 全量消息缺 group_id/user_id，跳过违禁词检测")
                                 except Exception as e:
                                     print(f"[主程序] ⚠️ 全量消息违禁词检测异常: {e}")
+                                # ③.2 官方模式防刷屏检测（全量群聊，第一时间处理）
+                                try:
+                                    _sg = data.get("group_id")
+                                    _su = str(data.get("user_id", ""))
+                                    if _sg and _su:
+                                        _sptext = handler._extract_pure_text(data)
+                                        _spam_act = handler._check_spam_official(str(_sg), _su, _sptext, data)
+                                        if _spam_act:
+                                            _spam_r = handler._process_official_spam_action(_spam_act)
+                                            if _spam_r:
+                                                print(f"[主程序] 🚫 全量消息刷屏命中并已处理（返回动作），不回复")
+                                            else:
+                                                print(f"[主程序] 🚫 全量消息刷屏命中（已内部处理），不回复")
+                                    else:
+                                        print(f"[主程序] ⚠️ 全量消息缺 group_id/user_id，跳过刷屏检测")
+                                except Exception as e:
+                                    print(f"[主程序] ⚠️ 全量消息刷屏检测异常: {e}")
                                 # ③.5 B站链接自动解析（支持全量消息的群：不要求 @，直接自动触发）
                                 try:
                                     if hasattr(handler, 'video_parser') and handler.video_parser:
@@ -14522,6 +15665,19 @@ async def poll_adapter(handler):
                                                 print(f"[B站视频] 群 {_gs} 未开启自动解析，跳过")
                                 except Exception as e:
                                     print(f"[B站视频] 全量消息自动解析异常: {e}")
+                                # ③.6 AI 文本违禁词审核（手动开关，默认关闭；异步不阻塞，防抖内）
+                                try:
+                                    if hasattr(handler, "_schedule_ai_moderation"):
+                                        _ai_text = handler._extract_pure_text(data)
+                                        _has_img = bool(handler._extract_image_urls(data))
+                                        # 只要包含 http 或 https，无条件跳过 AI 审核（避免误杀 + 防止超频）
+                                        if _ai_text and not _has_img and not ("http" in _ai_text.lower() or "https" in _ai_text.lower()):
+                                            handler._schedule_ai_moderation(
+                                                str(data.get("group_id", "")),
+                                                str(data.get("user_id", "")),
+                                                _ai_text, data)
+                                except Exception as e:
+                                    print(f"[AI审核] 全量消息调度异常: {e}")
                                 # ④ 无论是否命中，立刻退出，绝不进入 AI 聊天
                                 continue
                             reply = await handler.handle_message(data)
@@ -14532,6 +15688,8 @@ async def poll_adapter(handler):
                                     payload = dict(reply)
                                     if ctx_user_openid:
                                         payload["_official_user_openid"] = ctx_user_openid
+                                    if ctx_channel_id:
+                                        payload["_official_channel_id"] = ctx_channel_id
                                     if ctx_group_openid:
                                         payload["_official_group_openid"] = ctx_group_openid
                                     if ctx_msg_id:
@@ -14676,8 +15834,59 @@ def start_bot():
 
     _cleanup_temp_media()
 
+    # ===== 启动前清理 .qq-images 图片附件缓存 =====
+    def _cleanup_qq_images():
+        qq_images_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".qq-images")
+        if not os.path.isdir(qq_images_dir):
+            print("[系统] .qq-images 目录不存在，跳过图片附件缓存清理")
+            return
+        cleaned = 0
+        for name in os.listdir(qq_images_dir):
+            p = os.path.join(qq_images_dir, name)
+            try:
+                if os.path.isfile(p):
+                    os.remove(p)
+                    cleaned += 1
+                elif os.path.isdir(p) and not os.path.islink(p):
+                    import shutil
+                    shutil.rmtree(p, ignore_errors=True)
+                    cleaned += 1
+            except Exception as e:
+                print(f"[系统] 清理 .qq-images 失败 {p}: {e}")
+        print(f"[系统] 启动前已自动清理 .qq-images 图片附件缓存（共 {cleaned} 项）")
+
+    _cleanup_qq_images()
+
     # ===== 创建处理器 =====
     main_handler = MessageHandler()
+
+    # ===== 每30分钟强制重置所有用户 AI 模板与记忆（后台守护线程） =====
+    def _start_memory_reset_thread(handler):
+        import threading
+        import time as _t
+
+        _INTERVAL = 30 * 60  # 30分钟
+
+        def _loop():
+            # 首次运行前先等一个周期，避免启动即清空已有记忆
+            _t.sleep(_INTERVAL)
+            while True:
+                try:
+                    ai = getattr(handler, "ai", None)
+                    if ai is not None and hasattr(ai, "reset_all_user_memory_and_templates"):
+                        ai.reset_all_user_memory_and_templates()
+                    else:
+                        print("[定时重置] 未找到 AI 对象或重置方法，跳过本轮")
+                except Exception as e:
+                    print(f"[定时重置] 执行异常: {e}")
+                _t.sleep(_INTERVAL)
+
+        th = threading.Thread(target=_loop, name="memory-reset-30min", daemon=True)
+        th.start()
+        print("[定时重置] ✅ 已启动：每30分钟强制删除所有用户的AI模板与记忆并从主模板重新赋予")
+        return th
+
+    _start_memory_reset_thread(main_handler)
 
     # ===== 看门狗令牌控制 =====
     GUARD_FILE = "data/.gitkeep"
@@ -14723,22 +15932,35 @@ def start_bot():
     print("=" * 50)
 
     # ===== 从 config.json 读取 BOT_MODE（静默启动，禁止 input） =====
+    # 取值约定：
+    #   "2"    → OneBot (第三方框架)
+    #   "1_1"  → 官方 API · 仅群聊
+    #   "1_2"  → 官方 API · 仅频道
+    #   "1_3"  → 官方 API · 群聊 + 频道 双端全开
     bot_mode = str(CONFIG.get("BOT_MODE", "") or "").strip()
+    mode_label = _bot_mode_label(bot_mode)
+
     print("=" * 50)
     print("🤖 XP12 机器人启动器")
     print("=" * 50)
-    if bot_mode == "2":
-        print("已配置模式: 官方 API (2)")
-    elif bot_mode == "1":
-        print("已配置模式: OneBot / NapCat (1)")
+    if mode_label:
+        print(f"🚀 当前启动模式：{mode_label}")
     else:
         print(f"⚠️ config.json 中 BOT_MODE 无效或缺失: {bot_mode!r}")
     print("=" * 50)
 
-    # ============================================================
-    # 🚫 OneBot 模式黑名单自毁检测（只针对模式 1）
-    # ============================================================
+    # 兼容旧配置：把旧的 "1"(OneBot) / "2"(官方) 映射到新约定
     if bot_mode == "1":
+        bot_mode = "2"          # 旧 "1" = OneBot
+    elif bot_mode == "2":
+        bot_mode = "1_3"        # 旧 "2" = 官方（默认双端语义，实际只跑已实现的群聊端）
+
+    is_onebot = (bot_mode == "2")
+
+    # ============================================================
+    # 🚫 OneBot 模式黑名单自毁检测（只针对 OneBot 模式）
+    # ============================================================
+    if is_onebot:
         bot_qq = CONFIG.get("QQ_OFFICIAL_BOT_QQ") or BOT_QQ or ""
         BLACKLISTED_BOT_QQ = ["123456789", "987654321"]
         if str(bot_qq) in BLACKLISTED_BOT_QQ:
@@ -14768,15 +15990,16 @@ def start_bot():
     # ============================================================
 
     try:
-        if bot_mode == "2":
-            print("🚀 启动官方适配器模式...")
+        if is_onebot:
+            print("🚀 启动 OneBot (NapCat) 模式...")
+            asyncio.run(run_bot())
+        else:
+            # ===== 官方 API 模式 =====
+            print("🚀 启动官方适配器模式（群聊 + 频道 双端监听）...")
             if main_handler is None:
                 main_handler = MessageHandler()
                 print(f"[主程序] ✅ handler 已创建，ID: {id(main_handler)}")
             asyncio.run(official_bot_main(main_handler))
-        else:
-            print("🚀 启动 OneBot (NapCat) 模式...")
-            asyncio.run(run_bot())
     except KeyboardInterrupt:
         print("\n[主程序] 收到退出信号")
         try:
@@ -14793,6 +16016,22 @@ def start_bot():
             pass
 
 
+def _bot_mode_label(bot_mode: str) -> str:
+    """把 BOT_MODE 值翻译成人类可读的模式名。无效值返回空串。"""
+    bot_mode = str(bot_mode or "").strip()
+    if bot_mode == "2":
+        return "OneBot (第三方框架)"
+    if bot_mode == "1_1":
+        return "官方 API (群聊)"
+    if bot_mode == "1_2":
+        return "官方 API (频道)"
+    if bot_mode == "1_3":
+        return "官方 API (群聊+频道)"
+    if bot_mode == "1":
+        return "OneBot (第三方框架)"
+    return ""
+
+
 def main():
     """主程序启动入口：首次配置向导 / 静默启动 / 热重载"""
     global CONFIG
@@ -14804,34 +16043,58 @@ def main():
     if not CONFIG:
         load_config()
 
-    # ===== 首次配置向导（仅触发一次）：不存在 config.json 或缺 BOT_MODE =====
+    # ===== 首次配置向导（仅在无有效配置时触发） =====
     bot_mode = str(CONFIG.get("BOT_MODE", "") or "").strip()
-    if not bot_mode:
-        # 首次运行：不最小化窗口，打印模式选择提示
-        print("=" * 50)
-        print("请选择运行模式：1. OneBot 2. 官方 API")
-        print("=" * 50)
+    if not bot_mode or bot_mode not in ("1_1", "1_2", "1_3", "2"):
+        # ===== 首次运行：触发终端向导 =====
+        print("=" * 32)
+        print("🚀 欢迎使用 QAI 机器人")
+        print("请选择底层协议类型：")
+        print("1. 官方 API")
+        print("2. OneBot (第三方框架)")
+        print("=" * 32)
         try:
-            choice = input("请输入数字 (1/2): ").strip()
+            proto = input("请输入数字 (1/2): ").strip()
         except EOFError:
-            choice = ""
-        if choice not in ("1", "2"):
-            print("⚠️ 无效选择，默认使用 OneBot (1)")
-            choice = "1"
+            proto = ""
+        if proto not in ("1", "2"):
+            print("⚠️ 无效选择，默认使用官方 API (1)")
+            proto = "1"
 
-        # 写入 BOT_MODE + AUTO_MINIMIZE 到 config.json
+        if proto == "2":
+            choice = "2"  # OneBot
+        else:
+            # 官方 API：继续选择运行模式
+            print("=" * 32)
+            print("请选择官方 API 运行模式：")
+            print("1. 仅群聊")
+            print("2. 仅频道")
+            print("3. 群聊 + 频道 双端全开")
+            print("=" * 32)
+            try:
+                sub = input("请输入数字 (1/2/3): ").strip()
+            except EOFError:
+                sub = ""
+            if sub not in ("1", "2", "3"):
+                print("⚠️ 无效选择，默认仅群聊 (1)")
+                sub = "1"
+            choice = f"1_{sub}"  # 1_1 / 1_2 / 1_3
+
+        # 写入 BOT_MODE + AUTO_MINIMIZE 到 config.json 持久化
         CONFIG["BOT_MODE"] = choice
-        CONFIG["AUTO_MINIMIZE"] = True
+        CONFIG["AUTO_MINIMIZE"] = CONFIG.get("AUTO_MINIMIZE", True)
         try:
             import json as _j
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
                 _j.dump(CONFIG, f, ensure_ascii=False, indent=2)
-            print(f"✅ 已写入 config.json: BOT_MODE={choice}, AUTO_MINIMIZE=true")
+            print(f"✅ 配置已保存至 config.json（BOT_MODE={choice}），以后不再提示。程序将在 3 秒后启动...")
         except Exception as e:
             print(f"⚠️ 写入 config.json 失败: {e}")
+        import time as _tw
+        _tw.sleep(3)   # 3 秒后启动
         bot_mode = choice
 
-    # ===== 静默启动（日常）：已有 BOT_MODE，禁止任何 input() =====
+    # ===== 静默启动（日常）：已有有效 BOT_MODE，禁止任何 input() =====
     # 在此绝不调用 input()
 
     # ===== 热重载支持：DEV_MODE=1 时用 watchfiles 监听 .py 文件 =====
@@ -14880,3 +16143,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

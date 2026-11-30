@@ -999,7 +999,7 @@ def resolve_image_path(path: str) -> Optional[str]:
     return None
 
 # ========== 消息发送（支持纯文本 + 图片 + 语音）==========
-async def send_message_official(message: str, user_openid=None, group_openid=None, official_msg_id=None):
+async def send_message_official(message: str, user_openid=None, group_openid=None, official_msg_id=None, channel_id=None):
     token = ensure_token()
     if not token:
         return False
@@ -1171,6 +1171,9 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
             return False
     
     # ===== 纯文本消息 =====
+    # ===== 频道（Guild）发送路由 =====
+    if channel_id:
+        return bool((await send_channel_text(channel_id, message, official_msg_id))[0])
     if group_openid:
         url = f"https://api.bot.qq.com/v2/groups/{group_openid}/messages"
     elif user_openid:
@@ -1597,6 +1600,81 @@ def convert_official_to_onebot(data):
                 _ret["_local_image_paths"] = _local_image_paths
             return _ret
 
+        elif event_type in ("AT_MESSAGE_CREATE", "MESSAGE_CREATE"):
+            # ===== 频道（Guild）消息 =====
+            # AT_MESSAGE_CREATE: 频道 @ 机器人消息；MESSAGE_CREATE: 私域全量消息
+            author = d.get("author", {})
+            guild_id = d.get("guild_id", "")
+            channel_id = d.get("channel_id", "")
+            author_id = str(author.get("id", ""))  # 发送者 ID（openid）
+            msg_id = d.get("id", "")
+            raw_text = d.get("content", "")
+
+            if not channel_id or not author_id:
+                print("[官方适配] ⚠️ 频道消息缺 channel_id / author.id，跳过")
+                return None
+
+            # ===== 图片附件下载 =====
+            _guild_imgs = download_official_images(d)
+
+            # ===== 解析 content：可能是 JSON 字符串或纯文本 =====
+            import re as _g_re
+            _g_text = raw_text
+            if isinstance(raw_text, str):
+                _c = raw_text.strip()
+                if _c.startswith("{") or _c.startswith("["):
+                    try:
+                        _cj = json.loads(_c)
+                        if isinstance(_cj, dict):
+                            _g_text = _cj.get("content") or _cj.get("text") or ""
+                        elif isinstance(_cj, list):
+                            _g_text = "".join(
+                                str(s.get("text") or "") for s in _cj if isinstance(s, dict)
+                            )
+                    except Exception:
+                        _g_text = raw_text
+            # 频道内嵌格式 <@!1234> -> [CQ:at,qq=1234]
+            text = _g_re.sub(r'<@![^>]+>', '', str(_g_text or "")).strip()
+            text = _g_re.sub(r'<#[^>]+>', '', text).strip()
+            text = _g_re.sub(r'<emoji:[^>]+>', '', text).strip()
+            if not text:
+                text = "（空消息）"
+
+            fake_user_id = openid_to_int(author_id) if author_id else ""
+            fake_group_id = openid_to_int(channel_id)
+            register_channel_mapping(fake_group_id, channel_id)
+            register_user_mapping(fake_user_id, author_id)
+            register_channel_msg_id(fake_group_id, msg_id)
+
+            # 判断是否 @ 机器人（AT_MESSAGE_CREATE 即为 @）
+            _is_at_bot = (event_type == "AT_MESSAGE_CREATE")
+            _msg_type = "group" if _is_at_bot else "group_silent"
+
+            _ret = {
+                "post_type": "message",
+                "message_type": "group",
+                "user_id": fake_user_id,
+                "group_id": fake_group_id,
+                "message": text,
+                "raw_message": text,
+                "message_id": msg_id,
+                "self_id": BOT_QQ,
+                "sender": {
+                    "user_id": fake_user_id,
+                    "nickname": author.get("username", "")
+                },
+                "_official_user_openid": author_id,
+                "_official_group_openid": channel_id,   # 频道用 channel_id 承载 group_openid
+                "_official_msg_id": msg_id,
+                "_official_msg_type": _msg_type,
+                "_official_guild_id": guild_id,
+                "_official_channel_id": channel_id,
+                "_is_guild": True,
+            }
+            if _guild_imgs:
+                _ret["_local_image_paths"] = _guild_imgs
+            return _ret
+
         else:
             print(f"[官方适配] ⚠️ 未知事件类型: {event_type}")
             return None
@@ -1623,13 +1701,15 @@ async def http_send(request):
         group_openid = data.get("_official_group_openid")
         user_openid = data.get("_official_user_openid")
         official_msg_id = data.get("_official_msg_id")
+        channel_id = data.get("_official_channel_id")
         
-        # 发送到官方 QQ
+        # 发送到官方 QQ（频道消息自动路由到频道发送接口）
         result = await send_message_official(
             message,
             user_openid=user_openid,
             group_openid=group_openid,
-            official_msg_id=official_msg_id
+            official_msg_id=official_msg_id,
+            channel_id=channel_id
         )
         
         if result:
@@ -1843,6 +1923,28 @@ def consume_user_msg_id(fake_user_id: str):
     """使用并清除用户 msg_id"""
     _last_user_msg_id.pop(str(fake_user_id), None)
 
+# ========== 频道（Guild）映射缓存（fake_id -> channel_id）==========
+channel_id_map = {}     # fake_group_id (str) -> channel_id (str)
+_last_channel_msg_id = {}  # fake_group_id (str) -> last channel msg_id (str)
+
+def register_channel_mapping(fake_group_id: str, channel_id: str):
+    """注册频道映射，供 send_channel_text 使用"""
+    if fake_group_id and channel_id:
+        channel_id_map[str(fake_group_id)] = channel_id
+        print(f"[官方适配] 📝 注册频道映射: {fake_group_id} -> {channel_id[:10]}...")
+
+def register_channel_msg_id(fake_group_id: str, msg_id: str):
+    """记录频道最新消息 ID，供被动回复"""
+    if fake_group_id and msg_id:
+        _last_channel_msg_id[str(fake_group_id)] = msg_id
+
+def get_channel_msg_id(fake_group_id: str) -> str:
+    return _last_channel_msg_id.get(str(fake_group_id))
+
+def consume_channel_msg_id(fake_group_id: str):
+    """使用并清除频道 msg_id"""
+    _last_channel_msg_id.pop(str(fake_group_id), None)
+
 # ========== 群聊文本发送 ==========
 async def send_group_text(group_id: int, text: str, msg_id: str = None,
                           group_openid: str = None) -> tuple:
@@ -1913,6 +2015,69 @@ async def send_group_text(group_id: int, text: str, msg_id: str = None,
         import traceback
         print(f"[官方适配] ❌ 群文本发送异常(完整): {e!r}\n{traceback.format_exc()}")
         return False, f"异常[{type(e).__name__}] {e}"
+
+# ========== 频道（Guild）文本发送 ==========
+async def send_channel_text(channel_id: str, text: str, msg_id: str = None) -> tuple:
+    """通过官方 API 发送频道（子频道）文本消息
+    POST /channels/{channel_id}/messages
+    请求头: Authorization: Bot {ACCESS_TOKEN}
+    请求体: {"content": "文本（支持 <@user_id> 内嵌）", "msg_id": "被动回复时带，主动推送不带"}
+    主动推送限制：默认每天每子频道 20 条，每频道每天最多推 2 个子频道。
+    被动消息有效期 5 分钟。错误码 304023/304024 表示审核中。
+    自动把内部 [CQ:at,qq=xxx] 转换为频道内嵌格式 <@!xxx>。
+    返回 (success: bool, error: str|None)
+    """
+    if not channel_id:
+        return False, "缺少 channel_id"
+    try:
+        token = ensure_token()
+        if not token:
+            return False, "无有效 Token"
+
+        import re as _cr
+        # ===== 转换内嵌格式 =====
+        # [CQ:at,qq=xxx] -> <@!xxx>（xxx 可能是 openid 或 OneBot 假QQ，统一映射到真实 openid）
+        def _map_uid(u: str) -> str:
+            return user_id_map.get(str(u), u)
+
+        content = _cr.sub(
+            lambda m: f"<@!{_map_uid(m.group(1).strip())}>",
+            text
+        )
+        content = _cr.sub(r'\[CQ:image[^\]]*\]', '', content)
+        content = _cr.sub(r'\[CQ:record[^\]]*\]', '', content)
+        content = _cr.sub(r'\[CQ:[^\]]*\]', '', content)
+        content = content.strip()
+        if not content:
+            content = "（空消息）"
+
+        headers = {"Authorization": f"Bot {token}", "Content-Type": "application/json"}
+        url = f"https://api.sgroup.qq.com/channels/{channel_id}/messages"
+        payload = {"content": content}
+        if msg_id:
+            payload["msg_id"] = msg_id
+
+        print(f"[官方适配] 📤 发送频道文本: url={url} content={content[:80]!r} msg_id={msg_id}")
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, json=payload, headers=headers, timeout=10) as resp:
+                resp_body = await resp.text()
+                if resp.status in (200, 204):
+                    print("[官方适配] ✅ 频道文本发送成功")
+                    return True, None
+                # 304023/304024：内容审核中，属于可接受状态（消息进入审核，通常最终会发出）
+                if resp.status == 200 or "304023" in resp_body or "304024" in resp_body:
+                    print(f"[官方适配] ⚠️ 频道消息进入审核（{resp.status}）: {resp_body[:200]}")
+                    return True, None
+                print(f"[官方适配] ❌ 频道文本发送失败: HTTP {resp.status} - {resp_body[:300]}")
+                return False, f"HTTP {resp.status} {resp_body[:300]}"
+    except Exception as e:
+        import traceback
+        print(f"[官方适配] ❌ 频道文本发送异常: {e!r}\n{traceback.format_exc()}")
+        return False, f"异常[{type(e).__name__}] {e}"
+
+def get_channel_id(fake_group_id) -> str:
+    """按内部 fake group_id 反查真实 channel_id"""
+    return channel_id_map.get(str(fake_group_id))
 
 # ========== 群成员禁言（restrict_chat_setting） ==========
 async def delete_official_group_message(group_openid: str, message_id: str) -> tuple:

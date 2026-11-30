@@ -2,7 +2,13 @@
 __pycache__/
 *.pyc
 *.pyo
-
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.bmp
+*.img
+*.webp
 # IDE
 .vs/
 .vscode/

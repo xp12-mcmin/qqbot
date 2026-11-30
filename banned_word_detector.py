@@ -229,6 +229,39 @@ class BannedWordDetector:
         self.config.setdefault("blacklist_window_hours", 3)
         self.config.setdefault("blacklist_kick_on_join", True)
 
+        # ==================== 强制清洗内存词库（去不可见字符/空格/去重） ====================
+        try:
+            raw_words = self.config.get("banned_words", []) or []
+            # 1. 强制清洗内存里的所有词，干掉所有空格和不可见字符
+            #    同时剔除会导致大面积误杀的高危短词（如单独的"给"、"是给"）
+            #    这类侮辱性黑话应交由 AI 语义审核判断，绝不进本地词库！
+            _high_risk_bare_words = {"给", "是给"}
+            clean_words = []
+            for w in raw_words:
+                clean_w = str(w).strip().replace(" ", "").replace("\n", "").replace("\r", "")
+                if not clean_w:
+                    continue
+                if clean_w in _high_risk_bare_words:
+                    print(f"[违禁词底层调试] ⚠️ 剔除高危短词（避免误杀，交 AI 审核）: {clean_w!r}")
+                    continue
+                clean_words.append(clean_w)
+            self.words = list(set(clean_words))  # 去重
+
+            # 2. 强制校验一下“滚”到底在不在
+            print(f"[违禁词底层调试] 当前词库包含'滚': {'滚' in self.words}")
+            print(f"[违禁词底层调试] 清洗后词库词数: {len(self.words)}，前20个: {self.words[:20]}")
+
+            # 3. 如果字典里实在没有，或者因为特殊编码读不到，强制补进去！
+            if "滚" not in self.words:
+                self.words.append("滚")
+                print("[违禁词底层调试] ⚠️ 发现缺失，已强制将'滚'注入内存词库！")
+
+            # 回写清洗后的词库到 config（保证后续 save 用干净词库）
+            self.config["banned_words"] = list(self.words)
+        except Exception as e:
+            print(f"[违禁词底层调试] 清洗词库异常: {e}")
+            self.words = list(self.config.get("banned_words", []) or [])
+
     def save_config(self):
         try:
             with open(self.config_file, "w", encoding="utf-8") as f:
@@ -344,13 +377,15 @@ class BannedWordDetector:
         group_id = str(group_id)
         user_id = str(user_id)
 
-        # 去掉 URL
+        # 去掉首尾空白 + 去掉 URL
+        text = text.strip()
         text = re.sub(r'https?://\S+', '', text)
         text = re.sub(r'www\.\S+', '', text)
         text = re.sub(r'[a-zA-Z0-9.-]+\.(com|cn|net|org|io|xyz|top|cc|tv)\S*', '', text)
+        text = text.strip()
 
         def normalize(s):
-            s = s.lower()
+            s = s.strip().lower()
             return re.sub(r'[^\u4e00-\u9fa5a-zA-Z0-9]', '', s)
 
         def has_emoji(s):
@@ -358,15 +393,24 @@ class BannedWordDetector:
 
         text_norm = normalize(text)
 
+        # ===== 调试：打印清洗后文本长度 + 词库信息（排查编码/读文件问题） =====
+        print(f"[违禁词] 清洗后文本长度={len(text_norm)} 内容={text_norm!r}")
+        print(f"[违禁词] 词库词数={len(self.config['banned_words'])} 样例={[w for w in self.config['banned_words'][:5]]}")
+
         matched_word = None
         for word in self.config["banned_words"]:
+            word = word.strip()
+            if not word:
+                continue
             if has_emoji(word):
+                # Emoji / 符号词：对原文做精确包含匹配（也需 strip 过的 text）
                 if word in text:
                     matched_word = word
                     break
             else:
                 word_norm = normalize(word)
-                if len(word_norm) >= 2 and word_norm in text_norm:
+                # 允许单字词（如 "滚"）命中；len>=1 即可
+                if len(word_norm) >= 1 and word_norm in text_norm:
                     matched_word = word
                     break
 
@@ -885,6 +929,11 @@ class BannedWordDetector:
                 ("!违禁词 清除记录 <QQ>", "清除单个用户的违规记录"),
                 ("!违禁词 清空本群", "清空本群所有记录"),
                 ("!违禁词 状态", "查看当前运行状态"),
+            ]),
+            ("🤖 AI 文本审核", [
+                ("!违禁词 AI审核 开启", "开启 AI 大模型文本审核"),
+                ("!违禁词 AI审核 关闭", "关闭 AI 大模型文本审核"),
+                ("!AI审核 开启/关闭", "等效快捷指令"),
             ]),
         ]
 
