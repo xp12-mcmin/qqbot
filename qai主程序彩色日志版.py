@@ -4542,6 +4542,42 @@ class MessageHandler:
         target = at_list[1] if len(at_list) >= 2 else at_list[0]
         return target or None
 
+    def _extract_ban_target(self, raw_message_data) -> str:
+        """从消息提取封禁/解封目标（支持 @ 和官方 openid）。
+        返回可用的 target（OneBot 数字 QQ，或官方 openid 转换后的假QQ）。
+        排除机器人自己。没有目标返回空串。"""
+        import re
+        target = ""
+        if not raw_message_data:
+            return target
+        raw_msg = raw_message_data.get("message", "")
+        at_list = []
+        if isinstance(raw_msg, str):
+            at_list = re.findall(r'\[CQ:at,qq=([^\]]+)\]', raw_msg)
+            if not at_list:
+                at_list = re.findall(r'<@([^>]+)>', raw_msg)
+        elif isinstance(raw_msg, list):
+            for seg in raw_msg:
+                if isinstance(seg, dict) and seg.get("type") == "at":
+                    qq = str(seg.get("data", {}).get("qq", "")).strip()
+                    if qq:
+                        at_list.append(qq)
+        if not at_list:
+            return target
+        bot_self = str(getattr(self, 'bot_self_id', '') or '')
+        for atv in at_list:
+            atv = atv.strip()
+            if atv and atv != bot_self:
+                # 官方 openid（很长非纯数字）→ 转成假QQ 以便 blacklist 使用
+                if not atv.isdigit():
+                    try:
+                        atv = str(openid_to_int(atv))
+                    except Exception:
+                        pass
+                target = atv
+                break
+        return target
+
 
     def _extract_delta_value(self, text, default=10, exclude_user=None):
         """
@@ -8901,24 +8937,13 @@ class MessageHandler:
             if len(parts) >= 2:
                 target = None
                 
-                # ===== 从 raw_message 提取 @（排除机器人自己）=====
-                raw_msg = raw_message_data.get("raw_message", "") if raw_message_data else ""
-                print(f"[ban调试] raw_message: {raw_msg}")
-                
-                if raw_msg:
-                    import re
-                    at_matches = re.findall(r'\[CQ:at,qq=(\d+)\]', raw_msg)
-                    print(f"[ban调试] 所有 @: {at_matches}")
-                    
-                    bot_id = str(self.bot_self_id)
-                    for qq in at_matches:
-                        if qq != bot_id:
-                            target = qq
-                            print(f"[ban调试] 从 @ 提取目标: {target}")
-                            break
+                # ===== 提取 @ 目标（支持 OneBot CQ / 官方 <@openid> / 段数组）=====
+                target = self._extract_ban_target(raw_message_data) or None
+                print(f"[ban调试] 从 @ 提取目标: {target}")
                 
                 # ===== 如果没找到 @，取第一个数字参数（3位以上）=====
                 if not target:
+                    import re
                     for part in parts[1:]:
                         # 放宽到 3-11 位（支持短号）
                         if re.match(r'^\d{3,11}$', part):
@@ -8981,19 +9006,12 @@ class MessageHandler:
             if len(parts) >= 2:
                 target = None
                 
-                # ===== 从 raw_message 提取 @ =====
-                raw_msg = raw_message_data.get("raw_message", "") if raw_message_data else ""
-                if raw_msg:
-                    import re
-                    at_matches = re.findall(r'\[CQ:at,qq=(\d+)\]', raw_msg)
-                    bot_id = str(self.bot_self_id)
-                    for qq in at_matches:
-                        if qq != bot_id:
-                            target = qq
-                            break
+                # ===== 提取 @ 目标（支持 OneBot CQ / 官方 <@openid> / 段数组）=====
+                target = self._extract_ban_target(raw_message_data) or None
                 
                 # ===== 如果没找到 @，取第一个数字参数（3位以上）=====
                 if not target:
+                    import re
                     for part in parts[1:]:
                         if re.match(r'^\d{3,11}$', part):
                             target = part
