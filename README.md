@@ -6,25 +6,25 @@
 ![Agnes](https://img.shields.io/badge/AI-Agnes%202.5%20Flash-green)
 ![Zhipu](https://img.shields.io/badge/AI-Zhipu%20CogView-orange)
 
-一个功能极其丰富的轻量级 QQ 机器人，基于 SnowLuma 实现。支持双核 AI 对话（Agnes + 智谱）、自动联网搜索、点歌、防撤回（支持图/音）、婚姻系统等多种功能。
+一个功能极其丰富的轻量级 QQ 机器人，支持 **QQ 官方 API 模式**（群聊 + 频道双端）与 **OneBot 协议**（兼容保留）。双核 AI 对话（Agnes + 智谱）、自动联网搜索、点歌、防撤回（支持图/音）、婚姻系统等多种功能。
 
 **🚫 该项目禁止使用 LLBot 链接！检测到 LLBot 进程将自动拒绝运行。**
 
 ---
 
-## 📦 适配框架下载
+## 📦 运行方式
 
-鉴于 NapCat 近期稳定性波动且资源占用较高，**本项目强烈推荐使用 SnowLuma (SL) 框架**，连接极其稳定，资源占用极低，完美支持 WebSocket 与 HTTP。
+> ⚠️ **重要更新**：SnowLuma (SL) 与 NapCat 均已停止维护（"跑路"），**本项目已全面切换到 QQ 官方 API 模式**。
+> OneBot 协议（第三方框架）作为兼容保留仍可使用，但**不保证后续损坏会修复**。
 
-| 版本 | 说明 | 下载地址 |
-|------|------|----------|
-| **SnowLuma (SL) 核心框架（强烈推荐）** | 轻量无界面版，连接极其稳定，资源占用极低 | [Releases 下载](https://github.com/SnowLuma/SnowLuma/releases) |
-| **NapCat Desktop（备用）** | 带图形界面，适合调试和可视化操作 | [Releases](https://github.com/NapNeko/NapCatQQ-Desktop/releases) |
+| 方式 | 说明 | 状态 |
+|------|------|------|
+| **QQ 官方 API（推荐）** | 直接走腾讯官方接口（群聊 + 频道 Guild 双端），无需第三方框架 | ✅ 主力，持续维护 |
+| **OneBot / 第三方框架（兼容保留）** | 兼容 NapCat/SL 等 OneBot 协议，保留原有 WebSocket/HTTP 逻辑 | ⚠️ 仍可用，但不保证损坏后会修复 |
 
-> ⚠️ **注意**：
-> 1. 无论使用哪种框架，请确保 WebSocket 端口设置为 `8765`，HTTP 端口为 `3000`。
-> 2. QQ 版本推荐使用 `40768+`，最低可使用 `40768` 版本。
-> 3. **本项目内置 LLBot 进程检测**，若检测到原版 LLBot 运行会自动清理。使用 SL 时请确认进程名未被主程序误杀。
+> ℹ️ **OneBot 模式**：若仍使用 OneBot 框架，请确保 WebSocket 端口为 `8765`，HTTP 端口为 `3000`，QQ 版本 `40768+`。
+>
+> ⚠️ **本项目内置 LLBot 进程检测**，若检测到原版 LLBot 运行会自动清理。
 
 ---
 
@@ -81,7 +81,8 @@
 
 ### 环境要求
 - Python 3.10+
-- **SnowLuma (SL)**（QQ协议适配，**强烈推荐**）
+- **QQ 官方 API 模式**（推荐）：需配置官方机器人的 AppID / Secret / Token（见 config.json）
+- **OneBot 模式（可选）**：若用第三方框架，无需额外环境；但框架已停止维护，不保证兼容
 - *无需安装 Ollama 或 FFmpeg*（AI 走云端 API，音频由 QQ 自动处理）
 
 ### 1. 克隆项目
@@ -120,7 +121,13 @@ pip install websockets aiohttp flask requests pillow psutil
 [Environment]::SetEnvironmentVariable("XP12_VISION_MODEL", "gpt-4o", "User")
 ```
 
-### 4. 配置 SL / NapCat
+### 4. 配置运行方式
+
+**方式 A：QQ 官方 API（推荐）**
+- 在 `config.json` 配置 `BOT_MODE`（如 `1_1` 群聊 / `1_2` 频道 / `1_3` 双端）及官方机器人凭证。
+- 首次启动会弹出终端向导，选择官方 API 模式即可。
+
+**方式 B：OneBot / 第三方框架（兼容保留，不保证维护）**
 | 配置项 | 值 |
 |--------|-----|
 | WebSocket 端口 | `8765` |
@@ -279,9 +286,9 @@ python qai主程序彩色日志版.py
 
 ## 🙏 致谢
 
-**QQ 协议框架：**
-- [SnowLuma](https://github.com/SnowLuma) - QQ 协议适配（**强烈推荐**，轻量无界面，连接极其稳定、资源占用极低，完美支持 WebSocket 与 HTTP）
-- [NapCat](https://github.com/NapNeko/NapCatQQ) - QQ 协议适配（备用，适合需要图形界面调试的场景）
+**QQ 接入方式：**
+- **QQ 官方 API** - 当前主力接入方式（群聊 + 频道 Guild 双端）
+- [OneBot 协议（兼容保留）](https://onebot.dev/) - SnowLuma / NapCat 等第三方框架已停止维护，仅作兼容保留，不保证后续修复
 
 **AI 模型支持：**
 - [Agnes AI](https://www.agnes-ai.cn/) - 双核引擎主力，提供高智商多轮对话
