@@ -55,6 +55,13 @@ APP_ID = CONFIG.get("QQ_OFFICIAL_APP_ID") or ""
 APP_SECRET = CONFIG.get("QQ_OFFICIAL_APP_SECRET") or ""
 BOT_QQ = CONFIG.get("QQ_OFFICIAL_BOT_QQ") or ""
 
+# ==================== 【终极防御】硬编码默认管理员（全局唯一权威来源） ====================
+# 写在代码最顶层、不从 JSON/环境变量读取，任何群管/普通管理员无法绕过。
+# - SimpleBlacklist.ban_user / _clean_default_admins 用它做"不可封禁"保护
+# - !unban / !解封 用它做"解封权限锁死"：只有下面这些号能解封
+# 开发者如需手动解封，请直接编辑本地 data/blacklist.json 删除对应记录。
+DEFAULT_ADMINS = {"2839325731", "3280406098", "119506158414", "572609394913"}
+
 # ========== 启动前清理旧连接/会话缓存（防止旧号会话被复用） ==========
 def _clear_old_session_cache():
     """清理旧的 openid 映射与本地会话缓存，避免旧号连接被复用"""
@@ -3026,9 +3033,7 @@ class SimpleBlacklist:
         try:
             user_id_str = str(user_id)
             
-            # ========== 硬编码：默认管理员不能被封禁 ==========
-            # ========== 硬编码：默认管理员不能被封禁 ==========
-            DEFAULT_ADMINS = {"3280406098", "1096602858136", "09AAF23C5552D991CA3600E8AD185CD3"}
+            # ========== 硬编码保护：默认管理员不能被封禁（使用全局权威 DEFAULT_ADMINS） ==========
             if user_id_str in DEFAULT_ADMINS:
                 print(f"[调试] 拒绝封禁默认管理员 {user_id_str}")
                 # 把这里改成返回特殊标志
@@ -3153,9 +3158,7 @@ class SimpleBlacklist:
         user_id_str = str(user_id)
         return self.reasons.get(user_id_str, "无")
     def _clean_default_admins(self):
-        """启动时自动清理硬编码默认管理员的封禁记录"""
-        DEFAULT_ADMINS = {"3280406098", "1096602858136", "09AAF23C5552D991CA3600E8AD185CD3"}  # 和 ban_user 里保持一致
-        
+        """启动时自动清理硬编码默认管理员的封禁记录（使用全局权威 DEFAULT_ADMINS）"""
         cleaned = 0
         for admin_id in DEFAULT_ADMINS:
             if admin_id in self.blacklist:
@@ -5164,6 +5167,152 @@ class MessageHandler:
             return False
         except Exception:
             return False
+
+    # ============================================================
+    # 【终极防御】防辱骂拉黑机制：检测用户辱骂/挑衅机器人 → 官方撤回 + 禁言10分钟 + 永久拉黑
+    # 本地词匹配，零 API 调用；处罚（撤回/禁言/拉黑）全部放后台任务，绝不阻塞主循环
+    # 被拉黑的用户在 is_banned 处被拦截，群管无法通过 !unban 解封（需开发者手动改 blacklist.json）
+    # ============================================================
+    def _detect_abuse_insult(self, text: str) -> Optional[str]:
+        """本地检测是否辱骂/挑衅机器人。命中返回命中的词，未命中返回 None。"""
+        if not text or not isinstance(text, str):
+            return None
+        t = text.lower()
+        # 去 CQ 码 / <@...> 等噪声，只看纯文本
+        import re as _re_ab
+        t = _re_ab.sub(r'\[CQ:[^\]]*\]', '', t)
+        t = _re_ab.sub(r'<@[!]?[A-Za-z0-9]+>', '', t)
+        # 核心辱骂词（针对机器人/系统的侮辱性词汇）
+        _core_insults = [
+            "傻逼", "煞笔", "沙比", "傻比", "沙逼", "傻叉", "沙雕", "傻狗",
+            "垃圾机器人", "垃圾程序", "垃圾ai", "垃圾bot", "垃圾软件", "垃圾狗", "垃圾玩意", "垃圾玩意",
+            "废物机器人", "废物程序", "废物狗", "废物玩意", "废柴", "废物",
+            "狗机器人", "狗东西", "狗程序", "狗崽子", "狗杂种",
+            "白痴机器人", "白痴程序", "智障机器人", "智障程序", "智障",
+            "蠢货", "蠢猪", "二逼", "二比", "弱智", "神经病",
+        ]
+        # 挑衅/攻击性祈使句（"滚"系列 + 对机器人的驱赶）
+        _provocation = [
+            "滚出群", "滚蛋", "滚远点", "滚吧", "滚开", "你滚", "给我滚", "赶紧滚",
+            "闭嘴吧", "别说话", "删了吧", "删掉吧", "卸载",
+        ]
+        # 先查核心辱骂词
+        for w in _core_insults:
+            if w in t:
+                return w
+        # 再查挑衅词（短词需要更严，避免误伤"滚"单独使用等正常语境 → 仅当消息明显针对机器人时）
+        for w in _provocation:
+            if w in t:
+                return w
+        # 针对"滚"：只有整条消息极短且主要就是骂人时才命中（防误伤"滚雪球"之类）
+        _bare = _re_ab.sub(r'[\s,。.!?！?~～]$', '', t.strip())
+        if _bare in ("滚", "滚。", "滚!", "滚！", "给我滚", "快滚", "快滚吧", "滚出这个群", "从群里滚"):
+            return "滚"
+        return None
+
+    async def _check_abuse_bot_insult(self, group_id: str, user_id: str, data: Dict) -> Optional[Dict]:
+        """防辱骂检测：命中 → 后台执行 官方撤回 + 官方禁言10分钟 + 写入 blacklist.json（原因'辱骂系统'，永久）。
+        官方模式走官方接口；OneBot 模式仅写黑名单（无官方撤回/禁言通道）。
+        返回 {"_handled": True} 表示已处理（上层应停止后续流程）。"""
+        try:
+            text = self._extract_pure_text(data) or ""
+            hit = self._detect_abuse_insult(text)
+            if not hit:
+                return None
+
+            # DEFAULT_ADMINS 自己骂人不处理（防御：开发者/管理员豁免）
+            if str(user_id) in DEFAULT_ADMINS:
+                print(f"[辱骂防御] 豁免默认管理员 {user_id}，跳过")
+                return None
+
+            print(f"[辱骂防御🚫] 命中辱骂/挑衅词「{hit}」: 用户={user_id} 群={group_id}")
+
+            official_msg_id = data.get("_official_msg_id")
+            official_group_openid = data.get("_official_group_openid")
+            official_user_openid = data.get("_official_user_openid")
+            raw_message_id = data.get("message_id") or official_msg_id
+            # 官方模式走官方撤回/禁言；OneBot 模式自动降级为仅写黑名单（无官方通道）
+            is_official = bool(hasattr(self, '_official_mode') and self._official_mode)
+
+            _gid_s = str(group_id)
+            _uid_s = str(user_id)
+            _og = official_group_openid
+            _ou = official_user_openid
+            _mid = official_msg_id or raw_message_id
+
+            async def _abuse_penalty_bg():
+                _del_ok = False
+                _mute_ok = False
+                if is_official:
+                    # ---------- 第一步：官方撤回（带重试） ----------
+                    if _mid:
+                        try:
+                            _del_act = {"action": "delete_msg", "params": {
+                                "message_id": _mid,
+                                "official_msg_id": _mid,
+                                "group_openid": _og,
+                                "user_openid": _ou,
+                                "group_id": _gid_s,
+                            }}
+                            _del_ok = await self._official_delete_with_retry(_del_act)
+                            if _del_ok:
+                                print("[辱骂防御] 已成功撤回原消息")
+                            else:
+                                print(f"[辱骂防御] 撤回失败（已重试）: {_del_act.get('_err')}")
+                        except Exception as e:
+                            print(f"[辱骂防御] 撤回异常（已静默）: {e}")
+                    # ---------- 第二步：官方禁言 10 分钟（带重试） ----------
+                    try:
+                        _g = _og
+                        _u = _ou
+                        if not _g:
+                            _c = getattr(self, "_official_group_openid_cache", {}) or {}
+                            _g = _c.get(_gid_s)
+                            if not _g:
+                                try:
+                                    import official_bot_adapter
+                                    _g = official_bot_adapter.group_id_map.get(str(int(_gid_s)))
+                                except Exception:
+                                    _g = None
+                        if not _u:
+                            _c = getattr(self, "_user_openid_cache", {}) or {}
+                            _u = _c.get(_uid_s)
+                        if _g and _u:
+                            _mute_ok = await self._official_mute_with_retry(_g, _u, 600)
+                            if _mute_ok:
+                                print(f"[辱骂防御] ✅ 官方禁言成功: {_uid_s} 10分钟")
+                        else:
+                            print(f"[辱骂防御] ⚠️ 缺真实 openid（group={_g} user={_u}），无法官方禁言")
+                    except Exception as e:
+                        print(f"[辱骂防御] 禁言异常（已静默）: {e}")
+                # ---------- 第三步：写入黑名单（永久，原因'辱骂系统'） ----------
+                try:
+                    _r = self.blacklist.ban_user(_uid_s, "辱骂系统", 0)
+                    if _r == "default_admin":
+                        print(f"[辱骂防御] 目标 { _uid_s } 是默认管理员，不应在此处理（已前置豁免）")
+                    elif _r:
+                        print(f"[辱骂防御] 已写入黑名单: {_uid_s}（原因：辱骂系统，永久）")
+                    else:
+                        print(f"[辱骂防御] 黑名单写入失败或已在其中: {_uid_s}")
+                except Exception as e:
+                    print(f"[辱骂防御] 黑名单写入异常: {e}")
+                # ---------- 第四步：官方模式发警告（静默容错） ----------
+                if is_official:
+                    _warn = f"[CQ:at,qq={_uid_s}] 🚫 检测到辱骂系统言论\n⚠️ 已撤回并禁言 10 分钟\n🔒 你已被拉入黑名单，群管无法解封"
+                    try:
+                        await self._send_official_warning(_gid_s, _uid_s, _warn, group_openid=_og, user_openid=_ou)
+                    except Exception as e:
+                        print(f"[辱骂防御] 警告发送失败（已静默）: {e}")
+
+            asyncio.create_task(_abuse_penalty_bg())
+            return {"_handled": True}
+
+        except Exception as e:
+            print(f"[辱骂防御] 💥 异常: {e}")
+            import traceback
+            traceback.print_exc()
+            return None
+
     async def _check_banned_word(self, group_id: str, user_id: str, data: Dict) -> Optional[Dict]:
         """
         违禁词检测处理：撤回 + 累计禁言 + 黑名单踢出（每群独立开关）
@@ -5186,6 +5335,13 @@ class MessageHandler:
                     return None
             except Exception as _e:
                 print(f"[违禁词🔍] 链接前置放行检查异常: {_e}")
+
+            # ==================== 0.5 【终极防御】防辱骂拉黑（前置检测，命中即拦截，不再走后续违禁词/AI） ====================
+            # 用户辱骂/挑衅机器人 → 后台官方撤回 + 禁言10分钟 + 拉黑（原因'辱骂系统'，永久，群管不可解封）
+            # 官方模式走官方接口；OneBot 模式 _check_abuse_bot_insult 内部自动降级为仅写黑名单
+            _abuse_hit = await self._check_abuse_bot_insult(group_id, user_id, data)
+            if _abuse_hit:
+                return _abuse_hit
 
             # ==================== 1. 检查检测器是否存在 ====================
             if not hasattr(self, 'banned_word_detector') or not self.banned_word_detector:
@@ -8999,8 +9155,8 @@ class MessageHandler:
             
             return self._create_reply(message_type, user_id, group_id, "📝 格式: !ban @用户 [时长] [原因]\n⏰ 时长示例: 30s, 5m, 2h, 1d, 1w, 1月（留空为永久）")
 
-        # ---------- 解封命令 !unban ----------
-        # ---------- 解封命令 !unban ----------
+        # ---------- 解封命令 !unban / !解封 ----------
+        # 注：!解封 与 !unban 共用同一分支，权限锁统一在下方 DEFAULT_ADMINS 校验处处理
         if text_lower.startswith(("!unban", "！unban", "!解封", "！解封")):
             parts = text.split()
             if len(parts) >= 2:
@@ -9020,6 +9176,13 @@ class MessageHandler:
                 if not target:
                     return self._create_reply(message_type, user_id, group_id, 
                         "❌ 请 @ 要解封的人，或输入 QQ 号\n📝 格式: !unban @用户")
+                
+                # ==================== 【终极防御】解封权限锁死 ====================
+                # 只有硬编码默认管理员（DEFAULT_ADMINS）才能解封，群管/普通管理员无权解封
+                # 开发者如需手动解封，请编辑本地 data/blacklist.json
+                if str(user_id) not in DEFAULT_ADMINS:
+                    return self._create_reply(message_type, user_id, group_id,
+                        "❌ 权限不足：该用户因辱骂系统被底层锁定，群管无权解封！请停止你的越权行为。")
                 
                 if self.blacklist.unban_user(target):
                     return self._create_reply(message_type, user_id, group_id, f"✅ 已解封 {target}")
