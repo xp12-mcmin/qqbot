@@ -6,7 +6,9 @@
 ![Agnes](https://img.shields.io/badge/AI-Agnes%202.5%20Flash-green)
 ![Zhipu](https://img.shields.io/badge/AI-Zhipu%20CogView-orange)
 
-一个功能极其丰富的轻量级 QQ 机器人，支持 **QQ 官方 API 模式**（群聊 + 频道双端）与 **OneBot 协议**（兼容保留）。双核 AI 对话（Agnes + 智谱）、自动联网搜索、点歌、防撤回（支持图/音）、婚姻系统等多种功能。
+一个功能极其丰富的轻量级 QQ 机器人，支持 **QQ 官方 API 模式**（群聊为主；频道 Guild 功能正在开发中）与 **OneBot 协议**（兼容保留）。双核 AI 对话（Agnes + 智谱）、自动联网搜索、点歌、防撤回（支持图/音）、婚姻系统等多种功能。
+
+> ⚠️ **频道（Guild）功能正在开发中**，目前不可用属正常现象，完成时间未知，请耐心等待。
 
 **🚫 该项目禁止使用 LLBot 链接！检测到 LLBot 进程将自动拒绝运行。**
 
@@ -19,7 +21,7 @@
 
 | 方式 | 说明 | 状态 |
 |------|------|------|
-| **QQ 官方 API（推荐）** | 直接走腾讯官方接口（群聊 + 频道 Guild 双端），无需第三方框架 | ✅ 主力，持续维护 |
+| **QQ 官方 API（推荐）** | 直接走腾讯官方接口（群聊为主；频道 Guild 开发中，暂不可用） | ✅ 主力，持续维护 |
 | **OneBot / 第三方框架（兼容保留）** | 兼容 NapCat/SL 等 OneBot 协议，保留原有 WebSocket/HTTP 逻辑 | ⚠️ 仍可用，但不保证损坏后会修复 |
 
 > ℹ️ **OneBot 模式**：若仍使用 OneBot 框架，请确保 WebSocket 端口为 `8765`，HTTP 端口为 `3000`，QQ 版本 `40768+`。
@@ -64,11 +66,11 @@
 - 🎉 入群欢迎（支持变量，官方 API 模式同样生效）
 - 📝 改名功能、黑名单管理、阴阳库、群管理、刷屏检测等。
 
-### 📡 官方 API 模式（群聊 + 频道 Guild 双端）
-- **底层协议**：直接走 QQ 官方 API（免第三方框架），支持群聊 + 频道（Guild）双端监听。
-- **官方事件**：群聊 @/全量消息、私聊、频道 @/全量消息、入群审批、群成员加入（欢迎）等。
-- **官方接口**：撤回（DELETE 群消息）、禁言（`restrict_chat_setting` / `mute_expire_at`）、频道发消息（`/channels/{id}/messages`）。
-- **频道发送**：`[CQ:at]` 自动转 `<@!openid>` 内嵌格式；错误码 `304023/304024`（审核中）按可接受处理。
+### 📡 官方 API 模式（群聊为主；频道 Guild 开发中）
+- **底层协议**：直接走 QQ 官方 API（免第三方框架）。
+- **官方事件**：群聊 @/全量消息、私聊、入群审批、群成员加入（欢迎）等。
+- **官方接口**：撤回（DELETE 群消息）、禁言（`restrict_chat_setting` / `mute_expire_at`）。
+- > ⚠️ **频道（Guild）功能正在开发中**，目前不可用属正常现象，完成时间未知。
 
 ### 🛡️ 官方模式防刷屏 & 处罚优化
 - **防刷屏**：同一用户 10s 内 >5 条、连续 ≥3 条复读、20s 内 >3 条 @ 骚扰 → 首次警告、二次官方禁言 1 分钟；AI/默认管理员白名单跳过；退群/定时自动清理缓存。
@@ -117,7 +119,7 @@ pip install websockets aiohttp flask requests pillow psutil
 | `QQ_OFFICIAL_APP_ID` | 官方机器人 AppID | `1906438893` |
 | `QQ_OFFICIAL_APP_SECRET` | 官方机器人 AppSecret | `xxxxxxxx` |
 | `QQ_OFFICIAL_BOT_QQ` | 官方机器人 QQ | `4010985066` |
-| `BOT_MODE` | 运行方式（`1_1`群聊 / `1_2`频道 / `1_3`双端 / `2`OneBot） | `1_3` |
+| `BOT_MODE` | 运行方式（`1_1`群聊 / `1_2`频道(开发中) / `1_3`双端(开发中) / `2`OneBot） | `1_3` |
 | `AUTO_MINIMIZE` | 启动后自动最小化窗口（true/false） | `false` |
 | `AI_MODERATION_ENABLED` | AI 审核全局开关（true/false） | `false` |
 | `GIT_UPDATE_URL` | （可选）自更新远端地址 | `https://github.com/.../xxx.git` |
@@ -129,7 +131,7 @@ pip install websockets aiohttp flask requests pillow psutil
 ### 4. 配置运行方式
 
 **方式 A：QQ 官方 API（推荐）**
-- 在 `config.json` 配置 `BOT_MODE`（如 `1_1` 群聊 / `1_2` 频道 / `1_3` 双端）及官方机器人凭证。
+- 在 `config.json` 配置 `BOT_MODE`（如 `1_1` 群聊 / `1_2` 频道(开发中) / `1_3` 双端(开发中)）及官方机器人凭证。
 - 首次启动会弹出终端向导，选择官方 API 模式即可。
 
 **方式 B：OneBot / 第三方框架（兼容保留，不保证维护）**
@@ -292,7 +294,7 @@ python qai主程序彩色日志版.py
 ## 🙏 致谢
 
 **QQ 接入方式：**
-- **QQ 官方 API** - 当前主力接入方式（群聊 + 频道 Guild 双端）
+- **QQ 官方 API** - 当前主力接入方式（群聊为主；频道 Guild 功能开发中，暂不可用）
 - [OneBot 协议（兼容保留）](https://onebot.dev/) - SnowLuma / NapCat 等第三方框架已停止维护，仅作兼容保留，不保证后续修复
 
 **AI 模型支持：**
