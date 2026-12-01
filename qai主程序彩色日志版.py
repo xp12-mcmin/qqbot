@@ -5168,6 +5168,31 @@ class MessageHandler:
         except Exception:
             return False
 
+    def _build_channel_markdown(self, plain_msg: str) -> Optional[str]:
+        """把普通回复文本排版成频道 Markdown（msg_type: 2）卡片。
+        点歌/签到等结果在频道端用 Markdown 更好看。
+        返回 Markdown 字符串；无法排版时返回 None（上层降级为纯文本）。"""
+        if not plain_msg or not isinstance(plain_msg, str):
+            return None
+        import re as _rmd
+        # 去掉 CQ 码（频道端不识别 [CQ:at] 等）
+        _clean = _rmd.sub(r'\[CQ:[^\]]*\]', '', plain_msg).strip()
+        _clean = _rmd.sub(r'<@[!]?[^>]+>', '', _clean).strip()
+        if not _clean:
+            return None
+        # 简化为行列表，转成 Markdown
+        _lines = [ln.strip() for ln in _clean.split("\n") if ln.strip()]
+        if not _lines:
+            return None
+        _md = "## 🤖 机器人结果\n"
+        for ln in _lines:
+            # 跳过纯分隔线
+            if set(ln) == {"━", "─", "-", "="} or ln in ("-----", "━━━━", "----"):
+                _md += "\n"
+                continue
+            _md += f"- {ln}\n"
+        return _md
+
     # ============================================================
     # 【终极防御】防辱骂拉黑机制：检测用户辱骂/挑衅机器人 → 官方撤回 + 禁言10分钟 + 永久拉黑
     # 本地词匹配，零 API 调用；处罚（撤回/禁言/拉黑）全部放后台任务，绝不阻塞主循环
@@ -15207,18 +15232,38 @@ async def official_bot_main(handler):
     WS_URL = gateway_url
     print(f"[适配器] ✅ Gateway: {WS_URL}")
     
-    headers = {"Authorization": f"QQBot {token}"}
-    
-    # ===== 5. 主循环 =====
+    # ===== 5. 双 WebSocket 独立并发：群聊 + 频道 各自独立连接/心跳/重连，互不干扰 =====
+    # 群聊连接：Intents 群聊+私聊(1<<25) | 群成员事件(1<<24)
+    # 频道连接：Intents 频道消息 PUBLIC_GUILD_MESSAGES(1<<30)
+    GROUP_INTENTS = (1 << 25) | (1 << 24)
+    CHANNEL_INTENTS = (1 << 30)
+    print(f"🚨 群聊 Intents={GROUP_INTENTS} (bin {bin(GROUP_INTENTS)}), "
+          f"频道 Intents={CHANNEL_INTENTS} (bin {bin(CHANNEL_INTENTS)})")
+    # 用 gather 同时拉起两条独立协程：任一条异常不会拖垮另一条；整体阻塞直到两条都退出
+    await asyncio.gather(
+        _official_ws_session(handler, openid_map, save_map, GROUP_INTENTS, "群聊"),
+        _official_ws_session(handler, openid_map, save_map, CHANNEL_INTENTS, "频道"),
+    )
+
+
+# ========== 官方 WebSocket 单连接会话（双端共用，独立并发） ==========
+async def _official_ws_session(handler, openid_map, save_map, intents, label):
+    """官方 API 单条 WebSocket 连接会话：连接/握手/心跳/收消息/重连。
+    群聊会话与频道会话各持一条独立连接，互不干扰。"""
+    global BOT_QQ, ACCESS_TOKEN, TOKEN_EXPIRE_TIME
+    try:
+        import time as _t
+    except Exception:
+        pass
     while True:
         try:
             token = ensure_token()
             if not token:
                 await asyncio.sleep(5)
                 continue
-            headers["Authorization"] = f"QQBot {token}"
+            headers = {"Authorization": f"QQBot {token}"}
             
-            print("[适配器] 🔗 连接 WebSocket...")
+            print(f"[{label}] 🔗 连接 WebSocket...")
             ws = await ws_connect_with_header(WS_URL, headers)
             async with ws:
                 print("[适配器] ✅ WebSocket 已连接")
@@ -15247,17 +15292,16 @@ async def official_bot_main(handler):
                     continue
                 
                 # Identify
-                # ===== 计算 intents：群聊+私聊(1<<25) | 频道消息(1<<30) | 群成员事件 GROUP_MEMBER_EVENT(1<<24) =====
-                _intents = (1 << 25) | (1 << 30) | (1 << 24)
-                print(f"🚨 当前 Intents 十进制: {_intents}, 二进制: {bin(_intents)}")
-                print(f"🚨 检查 PUBLIC_GUILD_MESSAGES(1<<30) 已含: {bool(_intents & (1 << 30))}, "
-                      f"群聊(1<<25)已含: {bool(_intents & (1 << 25))}, "
-                      f"群成员事件(1<<24)已含: {bool(_intents & (1 << 24))}")
+                # ===== 使用本会话指定的 intents（群聊 或 频道，各自独立连接） =====
+                print(f"[{label}] 本会话 Intents 十进制: {intents}, 二进制: {bin(intents)}")
+                print(f"[{label}] 含 PUBLIC_GUILD_MESSAGES(1<<30): {bool(intents & (1 << 30))}, "
+                      f"含群聊(1<<25): {bool(intents & (1 << 25))}, "
+                      f"含群成员事件(1<<24): {bool(intents & (1 << 24))}")
                 identify_payload = {
                     "op": 2,
                     "d": {
                         "token": f"QQBot {token}",
-                        "intents": _intents,
+                        "intents": intents,
                         "shard": [0, 1],
                         "properties": {
                             "os": "Windows",
@@ -15267,15 +15311,15 @@ async def official_bot_main(handler):
                     }
                 }
                 await ws.send(json.dumps(identify_payload))
-                print("[适配器] 📤 已发送 identify 握手包")
+                print(f"[{label}] 📤 已发送 identify 握手包")
                 
                 try:
                     raw = await asyncio.wait_for(ws.recv(), timeout=5)
                     ready_data = json.loads(raw)
                     if ready_data.get("t") == "READY":
-                        print("[适配器] ✅ Identify 成功，准备接收消息")
+                        print(f"[{label}] ✅ Identify 成功，准备接收消息")
                 except asyncio.TimeoutError:
-                    print("[适配器] ⚠️ Identify 响应超时")
+                    print(f"[{label}] ⚠️ Identify 响应超时")
                 
                 # 心跳任务
                 async def heartbeat_task(ws, interval):
@@ -15290,7 +15334,7 @@ async def official_bot_main(handler):
                 # ===== 消息循环 =====
                 while True:
                     if time.time() >= TOKEN_EXPIRE_TIME:
-                        print("[适配器] 🔄 Token 过期，重连...")
+                        print(f"[{label}] 🔄 Token 过期，重连...")
                         break
                     
                     try:
@@ -15299,9 +15343,13 @@ async def official_bot_main(handler):
                         op = data.get("op")
                         if op == 11:
                             continue
-                        # ===== 抓包：打印所有 op == 0 的原始数据包（含群聊/频道 @ / 全量消息）=====
+                        # ===== 抓包：打印所有 op == 0 的原始数据包（含群聊/频道 @ / 全量消息） =====
                         if op == 0:
-                            print(f"🚨 [WS原始数据] {json.dumps(data, ensure_ascii=False)[:500]}")
+                            _raw_evt_type = data.get("t", "")
+                            if _raw_evt_type in ("AT_MESSAGE_CREATE", "MESSAGE_CREATE"):
+                                print(f"🚨 [频道原始包] {json.dumps(data, ensure_ascii=False)[:600]}")
+                            else:
+                                print(f"🚨 [{label}][WS原始数据] {json.dumps(data, ensure_ascii=False)[:500]}")
                         if op == 0:
                             # ===== 官方模式入群审批事件监听（不转换消息，直接审批） =====
                             _evt_type = data.get("t", "")
@@ -15489,12 +15537,18 @@ async def official_bot_main(handler):
                                             # 同步 await 会卡住主事件循环收下一条消息
                                             async def _send_reply_bg():
                                                 try:
+                                                    # ===== 频道（Guild）模式：把回复排版成 Markdown 发出（msg_type: 2）=====
+                                                    # 点歌/签到等结果用 Markdown 卡片展示
+                                                    _md = None
+                                                    if channel_id and msg:
+                                                        _md = self._build_channel_markdown(msg)
                                                     await send_message_official(
                                                         msg,
                                                         user_openid=user_openid,
                                                         group_openid=group_openid,
                                                         official_msg_id=official_msg_id,
-                                                        channel_id=channel_id
+                                                        channel_id=channel_id,
+                                                        markdown=_md
                                                     )
                                                     print("[适配器] ✅ 已回复")
                                                 except Exception as _e:
@@ -15505,18 +15559,18 @@ async def official_bot_main(handler):
                                     import traceback
                                     traceback.print_exc()
                         elif op == 9:
-                            print("[适配器] ⚠️ 无效 Session，重连...")
+                            print(f"[{label}] ⚠️ 无效 Session，重连...")
                             break
                         elif op == 10:
                             heartbeat_interval = data.get("d", {}).get("heartbeat_interval", 41250)
                     except asyncio.TimeoutError:
                         continue
                     except websockets.exceptions.ConnectionClosed:
-                        print("[适配器] 🔄 WebSocket 断开，重连...")
+                        print(f"[{label}] 🔄 WebSocket 断开，重连...")
                         break
                         
         except Exception as e:
-            print(f"[适配器] ❌ 连接异常: {e}")
+            print(f"[{label}] ❌ 连接异常: {e}")
             await asyncio.sleep(5)
 
 # ========== 测试模式 ==========

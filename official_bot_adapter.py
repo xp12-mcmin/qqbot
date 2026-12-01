@@ -999,7 +999,7 @@ def resolve_image_path(path: str) -> Optional[str]:
     return None
 
 # ========== 消息发送（支持纯文本 + 图片 + 语音）==========
-async def send_message_official(message: str, user_openid=None, group_openid=None, official_msg_id=None, channel_id=None):
+async def send_message_official(message: str, user_openid=None, group_openid=None, official_msg_id=None, channel_id=None, markdown=None):
     token = ensure_token()
     if not token:
         return False
@@ -1171,8 +1171,10 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
             return False
     
     # ===== 纯文本消息 =====
-    # ===== 频道（Guild）发送路由 =====
+    # ===== 频道（Guild）发送路由：优先 Markdown，其次纯文本 =====
     if channel_id:
+        if markdown:
+            return bool((await send_channel_markdown(channel_id, markdown, official_msg_id))[0])
         return bool((await send_channel_text(channel_id, message, official_msg_id))[0])
     if group_openid:
         url = f"https://api.bot.qq.com/v2/groups/{group_openid}/messages"
@@ -2078,6 +2080,48 @@ async def send_channel_text(channel_id: str, text: str, msg_id: str = None) -> t
 def get_channel_id(fake_group_id) -> str:
     """按内部 fake group_id 反查真实 channel_id"""
     return channel_id_map.get(str(fake_group_id))
+
+# ========== 频道（Guild）Markdown 发送 ==========
+async def send_channel_markdown(channel_id: str, markdown: str, msg_id: str = None) -> tuple:
+    """通过官方 API 发送频道 Markdown 消息（msg_type: 2）
+    POST /channels/{channel_id}/messages
+    请求头: Authorization: Bot {ACCESS_TOKEN}
+    请求体: {"content": "<markdown节点内容>", "msg_type": 2, "msg_id": "..."}
+    用于点歌/签到等结果的 Markdown 排版展示。
+    返回 (success: bool, error: str|None)
+    """
+    if not channel_id:
+        return False, "缺少 channel_id"
+    if not markdown or not markdown.strip():
+        return False, "缺少 markdown 内容"
+    try:
+        token = ensure_token()
+        if not token:
+            return False, "无有效 Token"
+
+        headers = {"Authorization": f"Bot {token}", "Content-Type": "application/json"}
+        url = f"https://api.sgroup.qq.com/channels/{channel_id}/messages"
+        payload = {"content": markdown, "msg_type": 2}
+        if msg_id:
+            payload["msg_id"] = msg_id
+
+        print(f"[官方适配] 📤 发送频道 Markdown: url={url} content={markdown[:120]!r} msg_id={msg_id}")
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, json=payload, headers=headers, timeout=10) as resp:
+                resp_body = await resp.text()
+                if resp.status in (200, 204):
+                    print("[官方适配] ✅ 频道 Markdown 发送成功")
+                    return True, None
+                # 304023/304024：内容审核中，属于可接受状态
+                if "304023" in resp_body or "304024" in resp_body:
+                    print(f"[官方适配] ⚠️ 频道 Markdown 进入审核（{resp.status}）: {resp_body[:200]}")
+                    return True, None
+                print(f"[官方适配] ❌ 频道 Markdown 发送失败: HTTP {resp.status} - {resp_body[:300]}")
+                return False, f"HTTP {resp.status} {resp_body[:300]}"
+    except Exception as e:
+        import traceback
+        print(f"[官方适配] ❌ 频道 Markdown 发送异常: {e!r}\n{traceback.format_exc()}")
+        return False, f"异常[{type(e).__name__}] {e}"
 
 # ========== 群成员禁言（restrict_chat_setting） ==========
 async def delete_official_group_message(group_openid: str, message_id: str) -> tuple:
