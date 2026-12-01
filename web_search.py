@@ -36,10 +36,19 @@ _verify_module()
 
 class WebSearch:
     def __init__(self):
-        # 读取环境变量
-        self.zhipu_key = os.environ.get("zhipu_api", "").strip()
-        self.agnes_key = os.environ.get("api", "").strip()
-        self.agnes_url = os.environ.get("api_url", "https://api.agnes-ai.cn/v1").strip()
+        # 读取配置（优先 config.json，兼容旧环境变量）
+        _cfg = {}
+        try:
+            import os as _os
+            _p = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "config.json")
+            if _os.path.exists(_p):
+                with open(_p, "r", encoding="utf-8") as _f:
+                    _cfg = json.load(_f)
+        except Exception:
+            _cfg = {}
+        self.zhipu_key = str(_cfg.get("zhipu_api") or os.environ.get("zhipu_api", "")).strip()
+        self.agnes_key = str(_cfg.get("api") or os.environ.get("api", "")).strip()
+        self.agnes_url = str(_cfg.get("api_url") or os.environ.get("api_url", "https://api.agnes-ai.cn/v1")).strip()
     
     async def search(self, query: str) -> str:
         """执行搜索并调用 AI 总结"""

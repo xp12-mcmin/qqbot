@@ -100,26 +100,31 @@ pip install -r requirements.txt
 pip install websockets aiohttp flask requests pillow psutil
 ```
 
-### 3. 配置环境变量 (极重要)
-本项目的所有密钥均已解耦至环境变量，请务必在系统或终端中配置（切勿写死在代码里）：
+### 3. 配置文件（极重要）
+本项目所有密钥均从同目录下的 **`config.json`** 读取（已彻底废弃环境变量配置）。请勿把 `config.json` 上传到 Git（`.gitignore` 已忽略 `*.json`），避免密钥泄露。
 
-| 变量名 | 说明 | 示例 |
+首次启动会自动生成/读取 `config.json`。可手动创建的配置项如下（按需填写，缺失项用默认值/空值）：
+
+| 配置键 | 说明 | 示例 |
 |--------|------|------|
 | `api` | Agnes API 密钥 | `sk-xxxxxxxx` |
 | `api_url` | Agnes 接口地址 | `https://api.agnes-ai.cn/v1` |
-| `zhipu_api` | 智谱 API 密钥（用于搜索和画图） | `f9e49cxxxxxxxx` |
-| `XP12_VISION_API_KEY` | 视觉审核大模型密钥（用于图片拦截） | `sk-xxxxxxxx` |
+| `zhipu_api` | 智谱 API 密钥（搜索 + 画图） | `6fd689xxxxxxxx` |
+| `zhipu_url` | 智谱接口地址 | `https://open.bigmodel.cn/api/paas/v4` |
+| `XP12_VISION_API_KEY` | 视觉审核大模型密钥（图片拦截） | `sk-xxxxxxxx` |
 | `XP12_VISION_BASE_URL` | 视觉审核接口地址 | `https://api.openai.com/v1` |
 | `XP12_VISION_MODEL` | 视觉审核模型名称 | `gpt-4o` |
+| `QQ_OFFICIAL_APP_ID` | 官方机器人 AppID | `1906438893` |
+| `QQ_OFFICIAL_APP_SECRET` | 官方机器人 AppSecret | `xxxxxxxx` |
+| `QQ_OFFICIAL_BOT_QQ` | 官方机器人 QQ | `4010985066` |
+| `BOT_MODE` | 运行方式（`1_1`群聊 / `1_2`频道 / `1_3`双端 / `2`OneBot） | `1_3` |
+| `AUTO_MINIMIZE` | 启动后自动最小化窗口（true/false） | `false` |
+| `AI_MODERATION_ENABLED` | AI 审核全局开关（true/false） | `false` |
+| `GIT_UPDATE_URL` | （可选）自更新远端地址 | `https://github.com/.../xxx.git` |
+| `GIT_UPDATE_BRANCH` | （可选）自更新拉取分支 | `main` |
+| `DEV_MODE` | 开发者热重载模式（`1` 开启） | `1` |
 
-*Windows PowerShell 永久设置示例：*
-```powershell
-[Environment]::SetEnvironmentVariable("api", "你的Agnes密钥", "User")
-[Environment]::SetEnvironmentVariable("zhipu_api", "你的智谱密钥", "User")
-[Environment]::SetEnvironmentVariable("XP12_VISION_API_KEY", "你的视觉审核密钥", "User")
-[Environment]::SetEnvironmentVariable("XP12_VISION_BASE_URL", "https://api.openai.com/v1", "User")
-[Environment]::SetEnvironmentVariable("XP12_VISION_MODEL", "gpt-4o", "User")
-```
+> ⚠️ 旧版曾使用系统环境变量（`api` / `api_url` / `zhipu_api` / `XP12_VISION_*` 等）。现已全部改为读取 `config.json`；代码里保留了环境变量兜底（缺失配置时回退），但**以 config.json 为准**，建议统一放进配置文件。
 
 ### 4. 配置运行方式
 

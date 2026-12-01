@@ -21,14 +21,22 @@ QAI 连上 Git 自动更新检测模块
 import os
 import sys
 import subprocess
+import json
 
 # ==================== 配置 ====================
 # 用户指定的远端地址（HTTPS，公共仓库，pull 无需认证）
 TARGET_HTTPS_URL = "https://github.com/xp12-mcmin/qqbot.git"
-# 可用环境变量 GIT_UPDATE_URL 覆盖远端地址（用于测试/自定义）
-TARGET_HTTPS_URL = os.environ.get("GIT_UPDATE_URL", TARGET_HTTPS_URL)
-# 拉取分支
-TARGET_BRANCH = os.environ.get("GIT_UPDATE_BRANCH", "main")
+# 优先从 config.json 读取 GIT_UPDATE_URL / GIT_UPDATE_BRANCH，兼容旧环境变量
+_tmp_cfg = {}
+try:
+    _cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+    if os.path.exists(_cfg_path):
+        with open(_cfg_path, "r", encoding="utf-8") as _f:
+            _tmp_cfg = json.load(_f)
+except Exception:
+    _tmp_cfg = {}
+TARGET_HTTPS_URL = str(_tmp_cfg.get("GIT_UPDATE_URL") or os.environ.get("GIT_UPDATE_URL", TARGET_HTTPS_URL))
+TARGET_BRANCH = str(_tmp_cfg.get("GIT_UPDATE_BRANCH") or os.environ.get("GIT_UPDATE_BRANCH", "main"))
 
 # 更新标记（与主程序 GIE 强制更新共用同一个文件）
 GIE_UPDATE_FLAG = os.path.join(

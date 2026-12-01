@@ -16124,7 +16124,7 @@ def start_bot():
 
     # ===== 防呆最小化：仅当 AUTO_MINIMIZE 为 true 且非 DEV_MODE 热重载时 =====
     _auto_minimize = CONFIG.get("AUTO_MINIMIZE", False)
-    _is_dev = os.environ.get("DEV_MODE", "") == "1"
+    _is_dev = str(CONFIG.get("DEV_MODE", "") or os.environ.get("DEV_MODE", "")) == "1"
     if _auto_minimize and not _is_dev:
         minimize_cmd_window()
     else:
@@ -16368,12 +16368,12 @@ def main():
     """主程序启动入口：首次配置向导 / 静默启动 / 热重载"""
     global CONFIG
 
-    # ===== 判断是否为开发者热重载模式 =====
-    is_dev = os.environ.get("DEV_MODE", "") == "1"
-
     # ===== 读取 config.json（若不存在则为空） =====
     if not CONFIG:
         load_config()
+
+    # ===== 判断是否为开发者热重载模式（读取 config.json，兼容旧环境变量） =====
+    is_dev = str(CONFIG.get("DEV_MODE", "") or os.environ.get("DEV_MODE", "")) == "1"
 
     # ===== 首次配置向导（仅在无有效配置时触发） =====
     bot_mode = str(CONFIG.get("BOT_MODE", "") or "").strip()

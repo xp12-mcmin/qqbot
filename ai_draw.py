@@ -35,9 +35,18 @@ _verify_module()
 # ==================== 正常代码 ====================
 class AIDraw:
     def __init__(self):
-        # 读取智谱专用的环境变量
-        self.api_key = os.environ.get("zhipu_api", "").strip()
-        self.base_url = os.environ.get("zhipu_url", "https://open.bigmodel.cn/api/paas/v4").strip()
+        # 读取智谱配置（优先 config.json，兼容旧环境变量）
+        _cfg = {}
+        try:
+            import os as _os
+            _p = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "config.json")
+            if _os.path.exists(_p):
+                with open(_p, "r", encoding="utf-8") as _f:
+                    _cfg = json.load(_f)
+        except Exception:
+            _cfg = {}
+        self.api_key = str(_cfg.get("zhipu_api") or os.environ.get("zhipu_api", "")).strip()
+        self.base_url = str(_cfg.get("zhipu_url") or os.environ.get("zhipu_url", "https://open.bigmodel.cn/api/paas/v4")).strip()
             
         self.draw_dir = "data/ai_images"
         os.makedirs(self.draw_dir, exist_ok=True)
