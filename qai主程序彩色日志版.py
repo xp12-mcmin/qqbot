@@ -3319,7 +3319,7 @@ class AdminManager:
         return True, f"已移除 {user_id_str} 的管理员权限"
     
     def is_admin(self, user_id):
-        DEFAULT_ADMINS = {"3280406098", "09AAF23C5552D991CA3600E8AD185CD3","1096602858136"}
+        # 默认管理员用全局权威 DEFAULT_ADMINS，保持唯一来源
         user_id_str = str(user_id).strip()
         
         if user_id_str in DEFAULT_ADMINS:
@@ -8746,8 +8746,7 @@ class MessageHandler:
                 return self._create_reply(message_type, user_id, group_id, msg)
             # ========== 自动解禁全体管理 ==========
             if text_lower.startswith(("!自动解禁全体", "！自动解禁全体")):
-                # ===== 只有默认管理员能用 =====
-                DEFAULT_ADMINS = {"3280406098", "09AAF23C5552D991CA3600E8AD185CD3", "1096602858136"}
+                # ===== 只有默认管理员能用（使用全局权威 DEFAULT_ADMINS，禁止本地重复定义覆盖） =====
                 if str(user_id) not in DEFAULT_ADMINS:
                     return self._create_reply(message_type, user_id, group_id, "❌ 你不是作者你用这个指令个屁啊")
                 
