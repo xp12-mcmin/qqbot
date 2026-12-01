@@ -5238,8 +5238,41 @@ class MessageHandler:
     async def _check_abuse_bot_insult(self, group_id: str, user_id: str, data: Dict) -> Optional[Dict]:
         """防辱骂检测：命中 → 后台执行 官方撤回 + 官方禁言10分钟 + 写入 blacklist.json（原因'辱骂系统'，永久）。
         官方模式走官方接口；OneBot 模式仅写黑名单（无官方撤回/禁言通道）。
-        返回 {"_handled": True} 表示已处理（上层应停止后续流程）。"""
+        返回 {"_handled": True} 表示已处理（上层应停止后续流程）。
+
+        【前置白名单（最关键）】：只有在消息**明确 @ 了机器人**时才允许进入检测分支：
+          - 事件类型 GROUP_AT_MESSAGE_CREATE（群友明确 @ 机器人，_official_msg_type=="group"）
+          - 或文本中包含 @机器人 标签（[CQ:at,qq=机器人] / <@openid> / @机器人QQ）
+        其余所有 GROUP_MESSAGE_CREATE（全量群聊普通消息）一律直接跳过，绝不触发拉黑或禁言。"""
         try:
+            # ==================== 前置白名单：必须 @ 机器人，否则跳过 ====================
+            _at_bot = False
+            try:
+                # 官方模式按事件类型判定（_official_msg_type=="group" 即 @ 机器人；"group_silent" 全量普通消息）
+                _ot = data.get("_official_msg_type")
+                if _ot == "group" or _ot == "private":
+                    _at_bot = True
+                elif _ot == "group_silent":
+                    _at_bot = False
+                else:
+                    # 非官方标记：用 is_at_bot 判定（OneBot 按 [CQ:at,qq=机器人] 匹配）
+                    _at_bot = bool(self.is_at_bot(data))
+                # 补充：即便事件未标记，只要文本里检测到 @机器人 标签也算
+                if not _at_bot:
+                    _raw = data.get("message", "") or data.get("raw_message", "") or ""
+                    _raw_str = _raw if isinstance(_raw, str) else ""
+                    if not _raw_str and isinstance(_raw, list):
+                        _raw_str = "".join(s.get("data", {}).get("text", "") if isinstance(s, dict) else "" for s in _raw)
+                    _bot_q = str(data.get("self_id", self.bot_self_id or BOT_QQ or ""))
+                    if f"[CQ:at,qq={_bot_q}]" in _raw_str or f"@{_bot_q}" in _raw_str or f"<@{_bot_q}>" in _raw_str:
+                        _at_bot = True
+            except Exception as _e:
+                print(f"[辱骂防御] ⚠️ @机器人 判定异常（视为未@，跳过辱骂防御）: {_e}")
+                _at_bot = False
+            if not _at_bot:
+                print(f"[辱骂防御] ⏭️ 未明确 @ 机器人（全量普通消息），跳过辱骂防御（用户={user_id} 群={group_id}）")
+                return None
+
             text = self._extract_pure_text(data) or ""
             hit = self._detect_abuse_insult(text)
             if not hit:
@@ -5248,6 +5281,16 @@ class MessageHandler:
             # DEFAULT_ADMINS 自己骂人不处理（防御：开发者/管理员豁免）
             if str(user_id) in DEFAULT_ADMINS:
                 print(f"[辱骂防御] 豁免默认管理员 {user_id}，跳过")
+                return None
+
+            # ==================== 本群未开启违禁词审核 → 直接跳过拉黑 ====================
+            try:
+                if hasattr(self, 'banned_word_detector') and self.banned_word_detector:
+                    if not self.banned_word_detector.is_group_enabled(str(group_id)):
+                        print(f"[辱骂防御] ⏭️ 本群未开启违禁词审核，跳过辱骂防御（群={group_id}）")
+                        return None
+            except Exception as _e:
+                print(f"[辱骂防御] ⚠️ 本群违禁词开关判定异常（按未启用跳过）: {_e}")
                 return None
 
             print(f"[辱骂防御🚫] 命中辱骂/挑衅词「{hit}」: 用户={user_id} 群={group_id}")
@@ -5268,6 +5311,8 @@ class MessageHandler:
             async def _abuse_penalty_bg():
                 _del_ok = False
                 _mute_ok = False
+                # 机器人在本群不是管理员 → 静默降级，不再撤回/禁言/拉黑/警告
+                _no_admin = False
                 if is_official:
                     # ---------- 第一步：官方撤回（带重试） ----------
                     if _mid:
@@ -5283,7 +5328,10 @@ class MessageHandler:
                             if _del_ok:
                                 print("[辱骂防御] 已成功撤回原消息")
                             else:
-                                print(f"[辱骂防御] 撤回失败（已重试）: {_del_act.get('_err')}")
+                                _err = _del_act.get('_err') or ""
+                                if _is_no_retry_err(_err) and ("11703" in str(_err) or "机器人不是群管理员" in str(_err) or "不是群管理员" in str(_err)):
+                                    _no_admin = True
+                                print(f"[辱骂防御] 撤回失败（已重试）: {_err}")
                         except Exception as e:
                             print(f"[辱骂防御] 撤回异常（已静默）: {e}")
                     # ---------- 第二步：官方禁言 10 分钟（带重试） ----------
@@ -5309,7 +5357,14 @@ class MessageHandler:
                         else:
                             print(f"[辱骂防御] ⚠️ 缺真实 openid（group={_g} user={_u}），无法官方禁言")
                     except Exception as e:
+                        _err_s = str(e)
+                        if _is_no_retry_err(_err_s) and ("11703" in _err_s or "机器人不是群管理员" in _err_s or "不是群管理员" in _err_s):
+                            _no_admin = True
                         print(f"[辱骂防御] 禁言异常（已静默）: {e}")
+                # ---------- 静默降级：机器人不是群管理员（11703）→ 放弃撤回/禁言/拉黑/警告 ----------
+                if _no_admin:
+                    print(f"[辱骂防御] 🔕 机器人非本群管理员（11703），静默降级，跳过拉黑/禁言/警告（群={_gid_s}）")
+                    return
                 # ---------- 第三步：写入黑名单（永久，原因'辱骂系统'） ----------
                 try:
                     _r = self.blacklist.ban_user(_uid_s, "辱骂系统", 0)
@@ -6611,7 +6666,7 @@ class MessageHandler:
         # 权限类：无操作权限 / 无权限 / 非管理员 / 40062003 等
         if any(k in e for k in (
             "无操作权限", "无权限", "没有权限", "非管理员", "不是管理员",
-            "40062003", "4004004", "40004",
+            "40062003", "4004004", "40004", "11703", "机器人不是群管理员",
         )):
             return True
         # 消息撤回：超过官方 2 分钟有效期 / 消息不存在 / 已删除
