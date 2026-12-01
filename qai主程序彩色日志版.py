@@ -14466,10 +14466,16 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
         print("[官方适配] ⚠️ 消息为空，跳过发送")
         return True
 
-    # ===== 频道（Guild）发送路由：若传入 channel_id，走频道发送接口 =====
+    # ===== 频道（Guild）发送路由：若传入 channel_id，走频道发送接口（优先 Markdown msg_type:2） =====
     if channel_id:
         try:
             import official_bot_adapter as _oba_ch
+            if markdown:
+                ok, _err = await _oba_ch.send_channel_markdown(channel_id, markdown, official_msg_id)
+                if ok:
+                    print(f"[官方适配] 📤 频道 Markdown 发送成功")
+                    return True
+                print(f"[官方适配] ⚠️ 频道 Markdown 发送失败，降级纯文本: {_err}")
             return bool((await _oba_ch.send_channel_text(
                 channel_id, clean_message, official_msg_id))[0])
         except Exception as _e:
