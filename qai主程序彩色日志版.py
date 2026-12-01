@@ -14218,9 +14218,10 @@ async def delete_official_group_message(group_openid: str, message_id: str) -> t
         return False, f"异常[{type(e).__name__}] {e}"
 
 
-async def send_message_official(message: str, user_openid=None, group_openid=None, official_msg_id=None, channel_id=None):
+async def send_message_official(message: str, user_openid=None, group_openid=None, official_msg_id=None, channel_id=None, markdown=None):
     """发送官方消息 - 支持纯文本、图片、语音
-    channel_id: 可选，频道（Guild）场景传入，用于路由到频道发送接口"""
+    channel_id: 可选，频道（Guild）场景传入，用于路由到频道发送接口
+    markdown: 可选，频道场景传入 Markdown 内容（msg_type:2），优先于纯文本"""
     token = ensure_token()
     if not token:
         print("[官方适配] ❌ 无有效 Token")
