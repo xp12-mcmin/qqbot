@@ -9177,15 +9177,24 @@ class MessageHandler:
                 target = self._extract_ban_target(raw_message_data) or None
                 print(f"[ban调试] 从 @ 提取目标: {target}")
                 
-                # ===== 如果没找到 @，取第一个数字参数（3位以上）=====
+                # ===== 如果没找到 @，取第一个数字参数（支持任意长度：短号 / 纯QQ / 官方openid假QQ/字母+数字混合ID）=====
                 if not target:
                     import re
+                    # 遍历参数，优先取「数字+字母混合 或 纯数字」的 ID（跳过命令本身）
                     for part in parts[1:]:
-                        # 放宽到 3-11 位（支持短号）
-                        if re.match(r'^\d{3,11}$', part):
+                        # 去掉可能的时长单位后缀（s/m/h/d/w/月/年 等）后再判定
+                        _base = re.sub(r'(s|秒|m|分|分钟|h|时|小时|d|天|w|周|月|年)$', '', part, flags=re.IGNORECASE)
+                        # 目标 ID：纯数字（任意长度）或 字母+数字混合（>=3 位）
+                        if re.fullmatch(r'[A-Za-z0-9]{3,}', part) or (_base and re.fullmatch(r'[A-Za-z0-9]{3,}', _base) and _base != part):
                             target = part
                             print(f"[ban调试] 从参数提取目标: {target}")
                             break
+                    # 仍未找到：从命令文本里搜一串长数字/字母+数字混合 ID（排除 !ban/！ban/封禁 等前缀）
+                    if not target:
+                        _m = re.search(r'(?<![A-Za-z0-9!])([A-Za-z0-9]{5,})(?!\s*[smhdw月天周年时分秒]|\b)', text)
+                        if _m:
+                            target = _m.group(1)
+                            print(f"[ban调试] 从文本正则提取目标: {target}")
                 
                 if not target:
                     return self._create_reply(message_type, user_id, group_id, 
@@ -9245,13 +9254,20 @@ class MessageHandler:
                 # ===== 提取 @ 目标（支持 OneBot CQ / 官方 <@openid> / 段数组）=====
                 target = self._extract_ban_target(raw_message_data) or None
                 
-                # ===== 如果没找到 @，取第一个数字参数（3位以上）=====
+                # ===== 如果没找到 @，取第一个 ID 参数（支持任意长度：纯QQ / 官方openid假QQ / 字母+数字混合）=====
                 if not target:
                     import re
                     for part in parts[1:]:
-                        if re.match(r'^\d{3,11}$', part):
+                        _base = re.sub(r'(s|秒|m|分|分钟|h|时|小时|d|天|w|周|月|年)$', '', part, flags=re.IGNORECASE)
+                        if re.fullmatch(r'[A-Za-z0-9]{3,}', part) or (_base and re.fullmatch(r'[A-Za-z0-9]{3,}', _base) and _base != part):
                             target = part
+                            print(f"[unban调试] 从参数提取目标: {target}")
                             break
+                    if not target:
+                        _m = re.search(r'(?<![A-Za-z0-9!])([A-Za-z0-9]{5,})(?!\s*[smhdw月天周年时分秒]|\b)', text)
+                        if _m:
+                            target = _m.group(1)
+                            print(f"[unban调试] 从文本正则提取目标: {target}")
                 
                 if not target:
                     return self._create_reply(message_type, user_id, group_id, 
@@ -15284,8 +15300,8 @@ async def official_bot_main(handler):
     if not gateway_url:
         print("[适配器] ❌ 无法获取 Gateway（已重试3轮×3次，全部失败）")
         return
-    WS_URL = gateway_url
-    print(f"[适配器] ✅ Gateway: {WS_URL}")
+    # 注意：群聊与频道共用同一 gateway_url，通过参数显式传给两端会话，不使用全局 WS_URL
+    print(f"[适配器] ✅ Gateway: {gateway_url}")
     
     # ===== 5. 双 WebSocket 独立并发：群聊 + 频道 各自独立连接/心跳/重连，互不干扰 =====
     # 群聊连接：Intents 群聊+私聊(1<<25) | 群成员事件(1<<24)
@@ -15294,17 +15310,20 @@ async def official_bot_main(handler):
     CHANNEL_INTENTS = (1 << 30)
     print(f"🚨 群聊 Intents={GROUP_INTENTS} (bin {bin(GROUP_INTENTS)}), "
           f"频道 Intents={CHANNEL_INTENTS} (bin {bin(CHANNEL_INTENTS)})")
-    # 用 gather 同时拉起两条独立协程：任一条异常不会拖垮另一条；整体阻塞直到两条都退出
+    print(f"🚨 群聊与频道共用同一网关: {gateway_url}")
+    # 用 gather 同时拉起两条独立协程，并把已获取的 gateway_url 显式传给两端：
+    # 群聊/频道共用同一网关地址，不必各自重复请求；也避免读取全局变量时拿到 None。
     await asyncio.gather(
-        _official_ws_session(handler, openid_map, save_map, GROUP_INTENTS, "群聊"),
-        _official_ws_session(handler, openid_map, save_map, CHANNEL_INTENTS, "频道"),
+        _official_ws_session(handler, openid_map, save_map, GROUP_INTENTS, "群聊", gateway_url),
+        _official_ws_session(handler, openid_map, save_map, CHANNEL_INTENTS, "频道", gateway_url),
     )
 
 
 # ========== 官方 WebSocket 单连接会话（双端共用，独立并发） ==========
-async def _official_ws_session(handler, openid_map, save_map, intents, label):
+async def _official_ws_session(handler, openid_map, save_map, intents, label, gateway_url):
     """官方 API 单条 WebSocket 连接会话：连接/握手/心跳/收消息/重连。
-    群聊会话与频道会话各持一条独立连接，互不干扰。"""
+    群聊会话与频道会话各持一条独立连接，互不干扰。
+    gateway_url: 必须传入已获取的网关地址（群聊与频道共用，禁止为 None/空）。"""
     global BOT_QQ, ACCESS_TOKEN, TOKEN_EXPIRE_TIME
     try:
         import time as _t
@@ -15318,8 +15337,13 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label):
                 continue
             headers = {"Authorization": f"QQBot {token}"}
             
-            print(f"[{label}] 🔗 连接 WebSocket...")
-            ws = await ws_connect_with_header(WS_URL, headers)
+            # 校验网关地址：不能为 None/空，否则直接报错（绝不能用 None 去 connect）
+            if not gateway_url:
+                print(f"[{label}] ❌ 网关地址为空（gateway_url=None），无法连接 WebSocket，3s 后重试")
+                await asyncio.sleep(3)
+                continue
+            print(f"[{label}] 🔗 连接 WebSocket... ({gateway_url})")
+            ws = await ws_connect_with_header(gateway_url, headers)
             async with ws:
                 print("[适配器] ✅ WebSocket 已连接")
                 
