@@ -2015,20 +2015,35 @@ async def send_group_text(group_id: int, text: str, msg_id: str = None,
         payload["msg_id"] = msg_id
     print(f"[官方适配] 📤 发送群文本: url={url} content={clean_text[:80]!r}")
 
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.post(url, json=payload, headers=headers, timeout=10) as resp:
-                resp_body = await resp.text()
-                if resp.status == 200:
-                    print(f"[官方适配] ✅ 群文本发送成功")
-                    return True, None
-                else:
-                    print(f"[官方适配] ❌ 群文本发送失败(完整): HTTP {resp.status} - {resp_body}")
-                    return False, f"HTTP {resp.status} {resp_body[:300]}"
-    except Exception as e:
-        import traceback
-        print(f"[官方适配] ❌ 群文本发送异常(完整): {e!r}\n{traceback.format_exc()}")
-        return False, f"异常[{type(e).__name__}] {e}"
+    # ===== 带 3 次重试 + 30s 超时，容忍网络慢/超时；失败绝不抛出 =====
+    import asyncio as _asio
+    for attempt in range(1, 4):
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    url, json=payload, headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=30, connect=15, sock_read=30)
+                ) as resp:
+                    resp_body = await resp.text()
+                    if resp.status == 200:
+                        print(f"[官方适配] ✅ 群文本发送成功")
+                        return True, None
+                    else:
+                        print(f"[官方适配] ❌ 群文本发送失败(完整): HTTP {resp.status} - {resp_body}")
+                        return False, f"HTTP {resp.status} {resp_body[:300]}"
+        except (asyncio.TimeoutError, aiohttp.ClientOSError, aiohttp.ClientError) as e:
+            print(f"[官方适配] ⏱️ 群文本发送超时/网络错误（第{attempt}/3次）: {type(e).__name__}: {e}")
+        except Exception as e:
+            import traceback
+            print(f"[官方适配] ❌ 群文本发送异常(完整): {e!r}\n{traceback.format_exc()}")
+            if attempt >= 3:
+                return False, f"异常[{type(e).__name__}] {e}"
+        if attempt < 3:
+            try:
+                await asyncio.sleep(2)
+            except Exception:
+                pass
+    return False, "群文本发送失败（已重试3次）"
 
 # ========== 频道（Guild）文本发送 ==========
 async def send_channel_text(channel_id: str, text: str, msg_id: str = None) -> tuple:
