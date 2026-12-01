@@ -55,26 +55,38 @@ def get_access_token_sync():
         return None
     url = "https://api.bot.qq.com/app/getAppAccessToken"
     payload = {"appId": APP_ID, "clientSecret": APP_SECRET}
-    try:
-        resp = requests.post(url, json=payload, timeout=10)
-        print(f"[官方适配] HTTP 状态码: {resp.status_code}")
-        raw_text = resp.text
-        print(f"[官方适配] 响应原文: {raw_text}")
+    import time as _tt
+    # ===== 防崩溃：超时从 10s 提到 30s，捕获超时等待 3s 后重试，最多 3 次 =====
+    # 3 次全部超时 → 返回 None（打印提示），绝不抛出异常导致程序退出
+    for attempt in range(1, 4):
         try:
-            data = resp.json()
-        except Exception:
-            data = {"raw_text": raw_text}
-        if "access_token" in data:
-            ACCESS_TOKEN = data.get("access_token")
-            TOKEN_EXPIRE_TIME = time.time() + int(data.get("expires_in", 7200)) - 60
-            print(f"[官方适配] ✅ Token 自动获取成功，有效期至 {time.ctime(TOKEN_EXPIRE_TIME)}")
-            return ACCESS_TOKEN
-        else:
-            print(f"[官方适配] ❌ Token 失败: {data}")
-            return None
-    except Exception as e:
-        print(f"[官方适配] ❌ Token 请求异常: {type(e).__name__}: {e}")
-        return None
+            resp = requests.post(url, json=payload, timeout=30)
+            print(f"[官方适配] HTTP 状态码: {resp.status_code}")
+            raw_text = resp.text
+            print(f"[官方适配] 响应原文: {raw_text}")
+            try:
+                data = resp.json()
+            except Exception:
+                data = {"raw_text": raw_text}
+            if "access_token" in data:
+                ACCESS_TOKEN = data.get("access_token")
+                TOKEN_EXPIRE_TIME = time.time() + int(data.get("expires_in", 7200)) - 60
+                print(f"[官方适配] ✅ Token 自动获取成功，有效期至 {time.ctime(TOKEN_EXPIRE_TIME)}")
+                return ACCESS_TOKEN
+            else:
+                print(f"[官方适配] ❌ Token 失败: {data}")
+                return None
+        except requests.exceptions.Timeout:
+            print(f"[官方适配] ⏱️ 获取 Token 超时（第{attempt}/3次），3s 后重试...")
+        except Exception as e:
+            print(f"[官方适配] ❌ Token 请求异常: {type(e).__name__}: {e}")
+            if attempt >= 3:
+                break
+            print(f"[官方适配] ⏳ 3s 后重试...")
+        if attempt < 3:
+            time.sleep(3)
+    print("[官方适配] ❌ 获取 Token 超时，请检查网络或稍后再试")
+    return None
 
 def ensure_token():
     global ACCESS_TOKEN
