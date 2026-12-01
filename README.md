@@ -103,7 +103,7 @@ pip install websockets aiohttp flask requests pillow psutil
 ```
 
 ### 3. 配置文件（极重要）
-本项目所有密钥均从同目录下的 **`config.json`** 读取（已彻底废弃环境变量配置）。请勿把 `config.json` 上传到 Git（`.gitignore` 已忽略 `*.json`），避免密钥泄露。
+本项目所有密钥均从同目录下的 **`config.json`** 读取（已彻底废弃环境变量配置）。
 
 首次启动会自动生成/读取 `config.json`。可手动创建的配置项如下（按需填写，缺失项用默认值/空值）：
 
