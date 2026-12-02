@@ -3721,6 +3721,16 @@ class OllamaAI:
                     system_prompt = self.personality_mgr.get_personality_prompt("default")
                 messages.append({"role": "system", "content": system_prompt})
 
+            # 1.5 动态情感养成人设（基于 memory.json 记忆，动态注入）
+            if use_personality and user_id:
+                try:
+                    mm = getattr(self, 'memory_manager', None)
+                    if mm is not None:
+                        _p = mm.build_persona_prompt(user_id)
+                        messages.append({"role": "system", "content": _p})
+                except Exception as e:
+                    print(f"[记忆库] ⚠️ 动态人设注入失败（跳过）: {e}")
+
             # 2. 好感度提示词
             if favor is not None and user_id is not None:
                 favor_prompt = self._build_favor_prompt(favor, user_id)
@@ -4157,6 +4167,14 @@ class MessageHandler:
         self.sign_sender = SignMessageSender()
         self.yin_yang_db = YinYangDB()
         self.ai = OllamaAI()
+        # ===== 赛博养成系：基于 JSON 记忆的动态人格 =====
+        try:
+            from memory_manager import MemoryManager
+            self.memory_manager = MemoryManager("data/memory.json")
+            print(f"[记忆库] ✅ 记忆管理器加载成功")
+        except Exception as e:
+            self.memory_manager = None
+            print(f"[记忆库] ⚠️ 记忆管理器加载失败（动态人格禁用）: {e}")
         self.auto_unmute = AutoUnmuteManager()
         self.blacklist = SimpleBlacklist("data/blacklist.json")
         # ===== 刷屏检测器 =====
@@ -12673,7 +12691,42 @@ class MessageHandler:
             if user_id and reply_text and "AI服务暂时不可用" not in reply_text:
                 if hasattr(self.ai, 'memory_module'):
                     self.ai.memory_module.add_conversation(user_id, text, reply_text)
-        
+
+            # ===== 赛博养成系：一轮对话后异步复盘并更新记忆（不阻塞主流程） =====
+            if user_id and reply_text and getattr(self, 'memory_manager', None) is not None:
+                _mm_uid = str(user_id)
+                _mm_user_msg = str(ai_input)
+                _mm_ai_msg = str(reply_text)
+                _mm_nick = ""
+                try:
+                    _s = (data or {}).get("sender") or {}
+                    _mm_nick = _s.get("nickname") or _s.get("card") or ""
+                except Exception:
+                    _mm_nick = ""
+
+                async def _memory_update_bg():
+                    try:
+                        mm = getattr(self, 'memory_manager', None)
+                        if mm is None:
+                            return
+                        # ① 快速大模型总结本次对话（失败则用空摘要，只记互动次数）
+                        _summary = ""
+                        try:
+                            _rev_prompt = mm.build_review_prompt(_mm_uid, _mm_nick, _mm_user_msg, _mm_ai_msg)
+                            _s = await self.ai.chat(_rev_prompt, use_personality=False, user_id=_mm_uid)
+                            if _s:
+                                _summary = _s.strip()
+                        except Exception as e:
+                            print(f"[记忆库] ⚠️ 对话总结失败（仍会记录互动次数）: {e}")
+                        # ② 更新记忆：互动次数 +1、摘要、状态自动升级
+                        mm.record_interaction(_mm_uid, summary=_summary, user_name=_mm_nick or None)
+                        print(f"[记忆库] 📝 已复盘并更新用户 {_mm_uid} 的记忆")
+                    except Exception as e:
+                        print(f"[记忆库] ⚠️ 记忆后台更新异常: {e}")
+
+                import asyncio as _mem_asyncio
+                _mem_asyncio.create_task(_memory_update_bg())
+
             return self._create_reply(message_type, user_id, group_id, reply_text)
         
         except Exception as e:
