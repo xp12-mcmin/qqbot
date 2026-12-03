@@ -4110,6 +4110,8 @@ class MessageHandler:
         except Exception as e:
             self.memory_manager = None
             print(f"[记忆库] ⚠️ 记忆管理器加载失败（动态人格禁用）: {e}")
+        # ===== 运行时长起点（/状态 指令用） =====
+        self._bot_start_time = time.time()
         self.auto_unmute = AutoUnmuteManager()
         self.blacklist = SimpleBlacklist("data/blacklist.json")
         # ===== 刷屏检测器 =====
@@ -4534,6 +4536,73 @@ class MessageHandler:
                 break
         return target
 
+    # ========== /状态 指令辅助方法（按权限分级展示运行信息） ==========
+    def _bot_uptime_text(self) -> str:
+        """计算机器人运行时长，返回 'x天 x小时 x分钟'。"""
+        try:
+            import time as _t
+            start = float(getattr(self, "_bot_start_time", 0) or _t.time())
+            secs = max(0, int(_t.time() - start))
+            days, rem = divmod(secs, 86400)
+            hours, rem = divmod(rem, 3600)
+            mins = rem // 60
+            parts = []
+            if days:
+                parts.append(f"{days}天")
+            if hours or days:
+                parts.append(f"{hours}小时")
+            parts.append(f"{mins}分钟")
+            return " ".join(parts) if parts else "0分钟"
+        except Exception as e:
+            print(f"[状态] 运行时长计算失败: {e}")
+            return "未知"
+
+    def _bot_memory_mb(self) -> str:
+        """使用 psutil 获取当前进程内存占用（MB）。"""
+        try:
+            import psutil
+            _proc = psutil.Process()
+            _mb = _proc.memory_info().rss / 1024 / 1024
+            return f"{_mb:.0f}"
+        except Exception as e:
+            print(f"[状态] 内存读取失败: {e}")
+            return "未知"
+
+    def _bot_model_name(self) -> str:
+        """从 AI 全局读取当前模型名称。"""
+        try:
+            _ai = getattr(self, "ai", None)
+            if _ai is not None:
+                _m = getattr(_ai, "current_model", None)
+                if _m:
+                    return str(_m)
+            return "未知"
+        except Exception:
+            return "未知"
+
+    def _bot_memory_user_count(self) -> int:
+        """读取 memory.json 记忆库的键值对数量（用户数）。"""
+        try:
+            _mm = getattr(self, "memory_manager", None)
+            if _mm is not None:
+                _d = getattr(_mm, "_memories", None)
+                if isinstance(_d, dict):
+                    return len(_d)
+            return 0
+        except Exception:
+            return 0
+
+    def _bot_conn_status(self) -> str:
+        """返回当前连接状态。"""
+        try:
+            if hasattr(self, "_official_mode") and self._official_mode:
+                # 官方模式：双 WebSocket 连接由官方适配器管理，视为正常
+                return "正常"
+            if getattr(self, "websocket", None) is not None:
+                return "正常"
+            return "离线"
+        except Exception:
+            return "未知"
 
     def _extract_delta_value(self, text, default=10, exclude_user=None):
         """
@@ -9277,6 +9346,32 @@ class MessageHandler:
             valid = len(self.blacklist.blacklist)
             return self._create_reply(message_type, user_id, group_id, 
                 f"📊 黑名单统计\n总封禁记录: {total} 条\n有效封禁: {valid} 人")
+        
+        # ========== /状态 指令（按权限分级显示，Markdown 排版） ==========
+        # 说明：/ 前缀已被统一归一化为 !，所以这里处理 !状态 即可
+        if text_lower in ["!状态", "！状态", "!status", "！status", "/状态"]:
+            # ---- 普通用户：极简信息，不暴露任何敏感数据 ----
+            if str(user_id) not in DEFAULT_ADMINS:
+                _simple = self._bot_uptime_text()
+                return self._create_reply(
+                    message_type, user_id, group_id,
+                    f"> ⏱️ 机器人已稳定运行：{_simple}。"
+                )
+            # ---- 默认管理员：完整状态面板（Markdown 排版） ----
+            _uptime = self._bot_uptime_text()
+            _mem_mb = self._bot_memory_mb()
+            _model = self._bot_model_name()
+            _users = self._bot_memory_user_count()
+            _conn = self._bot_conn_status()
+            panel = (
+                "📊 【QAI 核心运行状态】\n"
+                f"> ⏱️ 运行时长：{_uptime}\n"
+                f"> 💾 内存占用：{_mem_mb} MB\n"
+                f"> 🧠 当前模型：{_model}\n"
+                f"> 👥 记忆库用户：{_users} 人\n"
+                f"> 🔌 连接状态：{_conn}"
+            )
+            return self._create_reply(message_type, user_id, group_id, panel)
         
         # ---------- 13.7 阴阳库 ----------
         if text_lower.startswith("!阴阳库"):
