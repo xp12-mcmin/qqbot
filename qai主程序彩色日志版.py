@@ -4069,71 +4069,6 @@ class LLBotMuteDetector:
         duration = data.get("duration", 0)
         return duration > 0  # 只有禁言（duration > 0）才触发，解禁不触发
 
-    # ========== 每30分钟重置所有用户的 AI 模板与记忆 ==========
-    def reset_all_user_memory_and_templates(self) -> dict:
-        """强制删除所有用户的记忆，并按"群AI性格"更严格地重新赋予每个群的AI模板。
-
-        说明：群 AI 必须按照「该群自己的AI性格」运行，而不是回退到全局默认。
-        所以这里【不清空】group_personalities，而是保留并严格重赋各群自己已配置的性格。
-
-        执行内容：
-          1) 清空所有用户的对话记忆（memory_module.user_memory）。
-          2) 对每个已配置独立性格的群，严格重新赋予它自己的AI模板（personality），
-             并落盘持久化，避免中途跑偏 / 退化成默认模板。
-        """
-        removed_memory = 0
-        memory_users = 0
-        # 1) 删除每个用户的记忆
-        try:
-            mm = getattr(self, "memory_module", None)
-            if mm is not None:
-                before = dict(getattr(mm, "user_memory", {}) or {})
-                memory_users = len(before)
-                removed_memory = sum(len(v) for v in before.values())
-                mm.user_memory = {}
-                if hasattr(mm, "save_memory"):
-                    try:
-                        mm.save_memory()
-                    except Exception as e:
-                        print(f"[定时重置] 保存记忆失败: {e}")
-        except Exception as e:
-            print(f"[定时重置] 清空记忆异常: {e}")
-
-        # 2) 严格重新赋予每个群的「自己的」AI模板（保留 group_personalities，不清空）
-        reapplied_groups = 0
-        strict_blocks = 0
-        try:
-            pm = getattr(self, "personality_mgr", None)
-            if pm is not None:
-                group_map = dict(getattr(pm, "group_personalities", {}) or {})
-                valid_ids = set(getattr(pm, "personalities", {}) or {})
-                for gid, pid in list(group_map.items()):
-                    # 模板已失效的群，严格落回主模板(全局默认)
-                    if pid not in valid_ids:
-                        pm.group_personalities[gid] = pm.global_default
-                        strict_blocks += 1
-                        continue
-                    # 该群自己的性格仍有效：严格保留并记录（重新赋予）
-                    reapplied_groups += 1
-                if hasattr(pm, "_save_config"):
-                    try:
-                        pm._save_config()
-                    except Exception as e:
-                        print(f"[定时重置] 保存性格配置失败: {e}")
-        except Exception as e:
-            print(f"[定时重置] 重置AI模板异常: {e}")
-
-        print(
-            f"[定时重置] 已强制删除 {memory_users} 个用户的记忆（共 {removed_memory} 条），"
-            f"严格重新赋予 {reapplied_groups} 个群的各自AI性格（修正 {strict_blocks} 个失效模板）"
-        )
-        return {
-            "memory_users": memory_users,
-            "removed_memory": removed_memory,
-            "reapplied_groups": reapplied_groups,
-            "strict_blocks": strict_blocks,
-        }
-
 # ==================== 消息处理器（完整版） ====================
 
 # ==================== 消息处理器（重写版 - 简洁可靠） ====================
@@ -16244,34 +16179,6 @@ def start_bot():
 
     # ===== 创建处理器 =====
     main_handler = MessageHandler()
-
-    # ===== 每30分钟强制重置所有用户 AI 模板与记忆（后台守护线程） =====
-    def _start_memory_reset_thread(handler):
-        import threading
-        import time as _t
-
-        _INTERVAL = 30 * 60  # 30分钟
-
-        def _loop():
-            # 首次运行前先等一个周期，避免启动即清空已有记忆
-            _t.sleep(_INTERVAL)
-            while True:
-                try:
-                    ai = getattr(handler, "ai", None)
-                    if ai is not None and hasattr(ai, "reset_all_user_memory_and_templates"):
-                        ai.reset_all_user_memory_and_templates()
-                    else:
-                        print("[定时重置] 未找到 AI 对象或重置方法，跳过本轮")
-                except Exception as e:
-                    print(f"[定时重置] 执行异常: {e}")
-                _t.sleep(_INTERVAL)
-
-        th = threading.Thread(target=_loop, name="memory-reset-30min", daemon=True)
-        th.start()
-        print("[定时重置] ✅ 已启动：每30分钟强制删除所有用户的AI模板与记忆并从主模板重新赋予")
-        return th
-
-    _start_memory_reset_thread(main_handler)
 
     # ===== 看门狗令牌控制 =====
     GUARD_FILE = "data/.gitkeep"
