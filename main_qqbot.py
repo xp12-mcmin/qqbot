@@ -2,7 +2,7 @@ import asyncio
 import json
 import requests
 import websockets
-from qai主程序 import MessageHandler, OllamaAI
+from 云朵主程序彩色日志版 import MessageHandler, OllamaAI
 
 # ===== 你的凭证 =====
 APP_ID = "1905161246"

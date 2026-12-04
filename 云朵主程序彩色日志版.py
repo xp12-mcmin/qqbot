@@ -258,7 +258,7 @@ def start_watchdog_truly_independent():
         creationflags=subprocess.CREATE_NO_WINDOW,
     )
 
-# ===== 在 qai主程序.py 最开头添加 =====
+# ===== 在 云朵主程序最开头添加 =====
 import os
 import sys
 

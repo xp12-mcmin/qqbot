@@ -28,7 +28,7 @@ if sys.platform == "win32":
 # ========== 配置 ==========
 CHECK_INTERVAL = 5
 LLBOT_KEYWORDS = ['llbot', 'lucky', 'lilia']
-MAIN_SCRIPT = "qai主程序.py"  # 主程序文件名
+MAIN_SCRIPT = "云朵主程序彩色日志版.py"  # 主程序文件名
 
 # ========== 隐藏任务栏 ==========
 def hide_taskbar():

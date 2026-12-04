@@ -1,4 +1,4 @@
-# 保存为 test_lottery_debug.py，放在和 qai主程序.py 同一目录
+# 保存为 test_lottery_debug.py，放在和 云朵主程序彩色日志版.py 同一目录
 import os
 import sys
 from PIL import Image, ImageDraw, ImageFont

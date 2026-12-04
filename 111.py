@@ -25,7 +25,7 @@ QQ_PATH = r"F:\napcat\QQ.exe"
 SNOWLUMA_DIR = r"E:\SnowLuma-v1.14.11-win-x64-lite"
 BASE_URL = "http://127.0.0.1:5099"
 PASSWORD = "9:fR8jpN7!QX7Yu"
-QAI_MAIN = r"C:\Users\xp123\Desktop\qai\qai主程序.py"
+QAI_MAIN = r"C:\Users\xp123\Desktop\qai\云朵主程序彩色日志版.py"
 BAT_FILE = r"F:\zhenxun_bot-2026\启动与管理.bat"
 
 # ===== MC 服务器配置 (NeoForge) =====
@@ -281,7 +281,7 @@ print("=" * 50)
 print("✅ 全部完成！")
 print("   - QQ 后台运行 ✅")
 print("   - SnowLuma 已注入 ✅")
-print("   - qai主程序 ✅")
+print("   - 云朵主程序 ✅")
 print("   - 真寻 Bot ✅")
 print("   - NeoForge 服务器 (无窗口) ✅")
 print("   - frpc 两个隧道 ✅")

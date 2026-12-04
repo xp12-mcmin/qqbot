@@ -69,9 +69,9 @@ if %NEED_INSTALL%==1 (
 :: ========== 检查程序文件 ==========
 echo.
 echo [3/4] 检查程序文件...
-if not exist "qai主程序.py" (
-    echo [错误] 找不到主程序文件: qai主程序.py
-    echo 请确保 qai主程序.py 存在
+if not exist "云朵主程序彩色日志版.py" (
+    echo [错误] 找不到主程序文件: 云朵主程序彩色日志版.py
+    echo 请确保 云朵主程序彩色日志版.py 存在
     pause
     exit /b 1
 )
@@ -82,7 +82,7 @@ if not exist "llbot_watchdog.py" (
     pause
     exit /b 1
 )
-echo [文件] 主程序: qai主程序.py
+echo [文件] 主程序: 云朵主程序彩色日志版.py
 echo [文件] 看门狗: llbot_watchdog.py
 
 :: ========== 启动程序 ==========
@@ -96,7 +96,7 @@ timeout /t 1 /nobreak >nul
 
 :: 启动主程序
 echo [主程序] 正在启动...
-start "" python qai主程序.py
+start "" python 云朵主程序彩色日志版.py
 timeout /t 1 /nobreak >nul
 echo [主程序] 已启动
 
