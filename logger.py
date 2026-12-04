@@ -66,7 +66,7 @@ class _彩色日志过滤器(logging.Formatter):
 
 
 # ==================== 构建 Logger ====================
-_logger = logging.getLogger("QAI")
+_logger = logging.getLogger("云朵")
 _logger.setLevel(logging.INFO)
 _logger.propagate = False
 

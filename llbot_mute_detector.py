@@ -22,7 +22,7 @@ class LLBotMuteDetector:
         
         # 固定配置 - 基于你的测试结果
         self.BOT_FIXED_UID = "u_Adud_U_JQaQCiQ6UZkGq3g"  # 你的机器人UID
-        self.BOT_NAME = "xp12"  # 你的机器人名称
+        self.BOT_NAME = "云朵"  # 你的机器人名称
         
         # 数据文件
         self.data_dir = Path("data")

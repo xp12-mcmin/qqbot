@@ -1,4 +1,4 @@
-# 🤖 QQ机器人 - XP12
+# ☁️ 云朵机器人 (YunDuo)
 
 ![GitHub stars](https://img.shields.io/github/stars/xp12-mcmin/qq-robot)
 ![GitHub license](https://img.shields.io/github/license/xp12-mcmin/qq-robot)
@@ -6,7 +6,7 @@
 ![Agnes](https://img.shields.io/badge/AI-Agnes%202.5%20Flash-green)
 ![Zhipu](https://img.shields.io/badge/AI-Zhipu%20CogView-orange)
 
-一个功能极其丰富的轻量级 QQ 机器人，支持 **QQ 官方 API 模式**（群聊为主；频道 Guild 功能正在开发中）与 **OneBot 协议**（兼容保留）。双核 AI 对话（Agnes + 智谱）、自动联网搜索、点歌、防撤回（支持图/音）、婚姻系统等多种功能。
+**云朵（YunDuo）** 是一个功能极其丰富的轻量级 QQ 机器人，支持 **QQ 官方 API 模式**（群聊为主；频道 Guild 功能正在开发中）与 **OneBot 协议**（兼容保留）。双核 AI 对话（Agnes + 智谱）、自动联网搜索、点歌、防撤回（支持图/音）、婚姻系统等多种功能。
 
 > ⚠️ **频道（Guild）功能正在开发中**，目前不可用属正常现象，完成时间未知，请耐心等待。
 
@@ -289,6 +289,7 @@ python qai主程序彩色日志版.py
 - **📊 新增 /状态 指令（权限分级）**：普通用户仅显示运行时长；默认管理员显示完整面板（运行时长 / 内存 / 模型 / 记忆库用户数 / 连接状态）。
 - **🔒 底层通缉令系统**：针对特定 OpenID 无差别拦截（XOR 混淆，源码搜不到明文），命中后红色警告 + 秒踢 + 嘲讽提示 + 写日志。
 - **📜 彩色日志系统**：`logger.py` 基于 `RotatingFileHandler`（单文件 10MB、备份 5 份，`data/logs/bot_runtime.log`），控制台 INFO 绿 / WARNING 黄 / ERROR 红（ANSI 彩色，Windows 自动激活），全程非阻塞。
+- **☁️ 更名为「云朵 YunDuo」**：日志器名称、状态面板标题、默认人设自称、帮助图标题等显示文案统一改为「云朵／YunDuo」；配置键（`config.json`）、文件路径、授权键名一律保持原样，不影响读取。
 
 ---
 

@@ -3549,7 +3549,7 @@ class OllamaAI:
                 self.current = "default"
                 self.global_default = "default"
                 self.personalities = {
-                    "default": {"name": "默认助手", "description": "正常AI", "system_prompt": "你是QQ群AI助手XP12，活泼开朗。"},
+                    "default": {"name": "默认助手", "description": "正常AI", "system_prompt": "你是QQ群AI助手云朵，活泼开朗。"},
                     "catgirl": {"name": "猫娘", "description": "可爱猫娘", "system_prompt": "你是一只可爱的猫娘喵~"}
                 }
             def get_current_name(self): 
@@ -9393,7 +9393,7 @@ class MessageHandler:
             _users = self._bot_memory_user_count()
             _conn = self._bot_conn_status()
             panel = (
-                "📊 【QAI 核心运行状态】\n"
+                "📊 【☁️ 云朵 核心运行状态】\n"
                 f"> ⏱️ 运行时长：{_uptime}\n"
                 f"> 💾 内存占用：{_mem_mb} MB\n"
                 f"> 🧠 当前模型：{_model}\n"
@@ -16470,7 +16470,7 @@ def main():
     if not bot_mode or bot_mode not in ("1_1", "1_2", "1_3", "2"):
         # ===== 首次运行：触发终端向导 =====
         print("=" * 32)
-        print("🚀 欢迎使用 QAI 机器人")
+        print("🚀 欢迎使用 云朵 机器人")
         print("请选择底层协议类型：")
         print("1. 官方 API")
         print("2. OneBot (第三方框架)")

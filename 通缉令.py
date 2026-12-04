@@ -48,7 +48,7 @@ def 红色警告打印(文案: str) -> None:
     print(f"{_红}{_加粗}🚨 {文案} {_重置}")
     try:
         import logging
-        logging.getLogger("QAI").error(f"🚨 {文案}")
+        logging.getLogger("云朵").error(f"🚨 {文案}")
     except Exception:
         pass
 

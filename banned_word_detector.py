@@ -952,7 +952,7 @@ class BannedWordDetector:
         # ---------- 标题栏 ----------
         draw.rectangle([0, 0, W, TITLE_H], fill=(45, 50, 60))
         draw.text((PAD, 22), "📝 违禁词检测 · 命令帮助", font=f_title, fill=TITLE_FG)
-        draw.text((PAD, 60), "XP12 Bot · 违禁词 / 黑名单系统", font=f_sub, fill=SUB_FG)
+        draw.text((PAD, 60), "☁️ 云朵 Bot · 违禁词 / 黑名单系统", font=f_sub, fill=SUB_FG)
 
         y = TITLE_H + PAD
 

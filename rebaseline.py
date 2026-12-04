@@ -3,7 +3,7 @@
 一键开启"开发者后门"并重建防篡改基线
 ==========================================
 本脚本做两件事：
-  1) 在 qai 项目根目录创建 .devmode 标志文件 → 开启开发者后门
+  1) 在 云朵 项目根目录创建 .devmode 标志文件 → 开启开发者后门
      （之后防篡改看门狗、进程查杀全部跳过，不会再回滚你改的代码）
   2) 把"当前文件"作为新的受保护基线写入 C:\\ProgramData\\qai_guard
      （因为 anti_tamper_guard.py 加了后门判断，基线也要更新成新版，
@@ -55,7 +55,7 @@ def main():
     # ---------- 2) 重建基线（含加了后门的 anti_tamper_guard / dev_mode） ----------
     guard_py = os.path.join(here, "anti_tamper_guard.py")
     if not os.path.exists(guard_py):
-        print("❌ 未找到 anti_tamper_guard.py，请确认在 qai 项目根目录运行")
+        print("❌ 未找到 anti_tamper_guard.py，请确认在 云朵 项目根目录运行")
         return 1
     import anti_tamper_guard as atg
     atg.reinstall_baseline()

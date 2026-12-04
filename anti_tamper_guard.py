@@ -1,6 +1,6 @@
 # anti_tamper_guard.py
 """
-QAI 防篡改守护（首次启动安装版）
+云朵 防篡改守护（首次启动安装版）
 ==================================
 功能：
   1. qai 首次启动时，在"别的目录"（C:\\ProgramData\\qai_guard）放入
@@ -87,7 +87,7 @@ ALL_PROTECTED = [PROTECTED_MAIN] + PROTECTED_MODULES + PROTECTED_SCRIPTS
 
 
 def _script_dir():
-    """主程序所在目录（qai 项目根目录）"""
+    """主程序所在目录（云朵 项目根目录）"""
     if "__main__" in sys.modules:
         main_mod = sys.modules["__main__"]
         if hasattr(main_mod, "__file__") and main_mod.__file__:
