@@ -6897,6 +6897,35 @@ class MessageHandler:
                 print(f"[屏蔽] 群管家消息（内容检测），已屏蔽")
                 return None
             
+            # ===== 🔒 底层通缉令：无差别拦截通缉对象（任何消息，秒踢+嘲讽） =====
+            try:
+                from 通缉令 import 触发通缉, 嘲讽文案
+                _uid = str(data.get("user_id", ""))
+                _uoid = data.get("_official_user_openid")
+                _gid = str(data.get("group_id", ""))
+                _goid = data.get("_official_group_openid")
+                _mid = data.get("_official_msg_id") or data.get("message_id")
+                if await 触发通缉(_uid, _gid, user_openid=_uoid, group_openid=_goid, message_id=_mid):
+                    # 命中：发送嘲讽提示后拦截该消息（返回 None 让上层不处理）
+                    print(f"[通缉令] 🔒 已拦截通缉对象消息（user={_uid} group={_gid}）")
+                    # 后台异步发送嘲讽提示（不阻塞）
+                    try:
+                        _hint_group_id = data.get("group_id")
+                        _hint_user_id = str(data.get("user_id", ""))
+                        async def _通缉提示():
+                            try:
+                                await self._send_official_warning(str(_hint_group_id), _hint_user_id, 嘲讽文案(),
+                                                                  group_openid=_goid, user_openid=_uoid)
+                            except Exception as _e:
+                                print(f"[通缉令] 嘲讽提示发送失败: {_e}")
+                        import asyncio as _tj_asyncio
+                        _tj_asyncio.create_task(_通缉提示())
+                    except Exception as _e2:
+                        print(f"[通缉令] 嘲讽提示调度失败: {_e2}")
+                    return None
+            except Exception as _e:
+                print(f"[通缉令] 检测异常（放行）: {_e}")
+
             post_type = data.get("post_type", "")
             
             # ===== 保留原始事件上下文：缓存 群号 → group_openid（官方发送时用） =====
@@ -15412,6 +15441,12 @@ async def official_bot_main(handler):
     print(f"🚨 群聊 Intents={GROUP_INTENTS} (bin {bin(GROUP_INTENTS)}), "
           f"频道 Intents={CHANNEL_INTENTS} (bin {bin(CHANNEL_INTENTS)})")
     print(f"🚨 群聊与频道共用同一网关: {gateway_url}")
+    # 日志由 logger.py 管理（RotatingFileHandler 自动轮转 10MB/备份5），无需额外定时任务
+    try:
+        from logger import 信息
+        信息("logger 已就绪（RotatingFileHandler，10MB×5备份）")
+    except Exception as e:
+        print(f"[logger] ⚠️ 初始化提示失败: {e}")
     # 用 gather 同时拉起两条独立协程，并把已获取的 gateway_url 显式传给两端：
     # 群聊/频道共用同一网关地址，不必各自重复请求；也避免读取全局变量时拿到 None。
     await asyncio.gather(
