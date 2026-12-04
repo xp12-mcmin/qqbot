@@ -40,7 +40,7 @@ BASELINE_DIR = os.path.join(GUARD_DIR, "baseline")
 
 # 主程序 + 附属模块（要保护的文件列表）
 # 主程序
-PROTECTED_MAIN = "qai主程序彩色日志版.py"
+PROTECTED_MAIN = "云朵主程序彩色日志版.py"
 # 附属模块（import 进来的那些）
 PROTECTED_MODULES = [
     "music.py",
