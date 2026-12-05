@@ -4240,6 +4240,8 @@ class MessageHandler:
         # 防抖状态: {user_id: last_review_ts}
         self._ai_moderation_last_ts = {}
         self._ai_moderation_inflight = set()   # 正在请求 AI 的用户（防并发刷接口）
+        # ===== 去重：已被违禁词处罚过的 message_id（防止同一条消息被本地词库和 AI 各罚一次） =====
+        self._penalized_msg_ids = set()
         if self._ai_moderation_config["enabled"]:
             print(f"[AI审核] ✅ AI 文本违禁词审核已启用: model={self._ai_moderation_config['model']} "
                   f"防抖={self._ai_moderation_config['debounce_seconds']}s")
@@ -5703,6 +5705,16 @@ class MessageHandler:
                             print(f"[警告] 详情: {e}")
 
                     asyncio.create_task(_penalty_bg())
+                    # ===== 去重登记：标记该消息已被本地违禁词处罚，后续 AI 审核跳过 =====
+                    try:
+                        if raw_message_id:
+                            _pen = getattr(self, "_penalized_msg_ids", None)
+                            if _pen is not None:
+                                _pen.add(str(raw_message_id))
+                                if len(_pen) > 500:
+                                    self._penalized_msg_ids = set(list(_pen)[-300:])
+                    except Exception:
+                        pass
                     # 统一出口：立即返回，绝不阻塞主循环，也绝不触发 AI
                     return {"_handled": True}
 
@@ -5717,6 +5729,16 @@ class MessageHandler:
                             print(f"[违禁词🔍] ❌ 发送失败: {e}")
                 else:
                     print(f"[违禁词🔍] ❌ websocket 为 None，action 发不出去！")
+                # ===== 去重登记：标记该消息已被本地违禁词处罚，后续 AI 审核跳过 =====
+                try:
+                    if raw_message_id:
+                        _pen = getattr(self, "_penalized_msg_ids", None)
+                        if _pen is not None:
+                            _pen.add(str(raw_message_id))
+                            if len(_pen) > 500:
+                                self._penalized_msg_ids = set(list(_pen)[-300:])
+                except Exception:
+                    pass
                 return {"_handled": True}
 
             return None
@@ -6156,7 +6178,7 @@ class MessageHandler:
             return True
         return detector.is_group_enabled(group_id)
 
-    def _schedule_ai_moderation(self, group_id: str, user_id: str, text: str, data: Dict):
+    def _schedule_ai_moderation(self, group_id: str, user_id: str, text: str, data: Dict, msg_id: str = None):
         """把 AI 文本审核放到后台异步执行（不阻塞主聊天流程），并做防抖/并发控制"""
         try:
             if not text or not text.strip():
@@ -6165,6 +6187,15 @@ class MessageHandler:
                 return
             if not self._ai_moderation_enabled(group_id):
                 return
+
+            # ===== 去重：同一条消息若已被本地违禁词处罚过，跳过 AI 审核（避免重复处罚） =====
+            _mid = msg_id or (data.get("_official_msg_id") if isinstance(data, dict) else None) or \
+                   (data.get("message_id") if isinstance(data, dict) else None)
+            if _mid:
+                _pen = getattr(self, "_penalized_msg_ids", None)
+                if _pen is not None and str(_mid) in _pen:
+                    print(f"[AI审核] ⏭️ 该消息已被违禁词处罚过，跳过 AI 审核（msg_id={str(_mid)[:40]}）")
+                    return
 
             cfg = getattr(self, "_ai_moderation_config", None)
             debounce = int(cfg.get("debounce_seconds", 10)) if cfg else 10
@@ -16022,20 +16053,18 @@ async def poll_adapter(handler):
                                     print(f"[主程序] 📝 已记录全量群聊消息（防撤回缓存）")
                                 except Exception as e:
                                     print(f"[主程序] ⚠️ 记录全量消息失败: {e}")
-                                # ③ 违禁词检测（全量普通消息不阻塞主循环，改为后台异步任务执行）
-                                # 官方模式下命中会走撤回/禁言/警告（网络请求），await 会卡主循环 → create_task 后台跑
+                                # ③ 违禁词检测（本地词库匹配是瞬时的；网络处罚已在 _check_banned_word 内部转后台）
+                                # 这里改为「同步 await 判定」而非 create_task，确保结果先于 ③.6 AI 审核拿到，
+                                # 避免同一条消息被本地词库和 AI 各处罚一次（重复撤回/重复禁言计数）。
+                                _bw_hit = False
                                 try:
                                     _gid = data.get("group_id")
                                     _uid = str(data.get("user_id", ""))
                                     if _gid and _uid:
-                                        async def _bw_task2():
-                                            try:
-                                                _r = await handler._check_banned_word(str(_gid), _uid, data)
-                                                if _r:
-                                                    print(f"[主程序] 🚫 全量消息违禁词命中并已处理（撤回/禁言/提示），不回复")
-                                            except Exception as _e:
-                                                print(f"[主程序] ⚠️ 全量消息违禁词后台检测异常: {_e}")
-                                        asyncio.create_task(_bw_task2())
+                                        _r = await handler._check_banned_word(str(_gid), _uid, data)
+                                        if _r:
+                                            _bw_hit = True
+                                            print(f"[主程序] 🚫 全量消息违禁词命中并已处理（撤回/禁言/提示），不回复")
                                     else:
                                         print(f"[主程序] ⚠️ 全量消息缺 group_id/user_id，跳过违禁词检测")
                                 except Exception as e:
@@ -16087,18 +16116,22 @@ async def poll_adapter(handler):
                                 except Exception as e:
                                     print(f"[B站视频] 全量消息自动解析异常: {e}")
                                 # ③.6 AI 文本违禁词审核（手动开关，默认关闭；异步不阻塞，防抖内）
-                                try:
-                                    if hasattr(handler, "_schedule_ai_moderation"):
-                                        _ai_text = handler._extract_pure_text(data)
-                                        _has_img = bool(handler._extract_image_urls(data))
-                                        # 只要包含 http 或 https，无条件跳过 AI 审核（避免误杀 + 防止超频）
-                                        if _ai_text and not _has_img and not ("http" in _ai_text.lower() or "https" in _ai_text.lower()):
-                                            handler._schedule_ai_moderation(
-                                                str(data.get("group_id", "")),
-                                                str(data.get("user_id", "")),
-                                                _ai_text, data)
-                                except Exception as e:
-                                    print(f"[AI审核] 全量消息调度异常: {e}")
+                                # 若 ③ 本地词库已命中并处罚过，则跳过 AI 审核，避免重复处罚同一条消息
+                                if _bw_hit:
+                                    print(f"[AI审核] ⏭️ 本地违禁词已处罚该消息，跳过 AI 审核（防重复处罚）")
+                                else:
+                                    try:
+                                        if hasattr(handler, "_schedule_ai_moderation"):
+                                            _ai_text = handler._extract_pure_text(data)
+                                            _has_img = bool(handler._extract_image_urls(data))
+                                            # 只要包含 http 或 https，无条件跳过 AI 审核（避免误杀 + 防止超频）
+                                            if _ai_text and not _has_img and not ("http" in _ai_text.lower() or "https" in _ai_text.lower()):
+                                                handler._schedule_ai_moderation(
+                                                    str(data.get("group_id", "")),
+                                                    str(data.get("user_id", "")),
+                                                    _ai_text, data)
+                                    except Exception as e:
+                                        print(f"[AI审核] 全量消息调度异常: {e}")
                                 # ④ 无论是否命中，立刻退出，绝不进入 AI 聊天
                                 continue
                             reply = await handler.handle_message(data)
