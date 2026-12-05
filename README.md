@@ -290,6 +290,7 @@ python 云朵主程序彩色日志版.py
 - **📜 彩色日志系统**：`logger.py` 基于 `RotatingFileHandler`（单文件 10MB、备份 5 份，`data/logs/bot_runtime.log`），控制台 INFO 绿 / WARNING 黄 / ERROR 红（ANSI 彩色，Windows 自动激活），全程非阻塞。
 - **☁️ 更名为「云朵 YunDuo」**：日志器名称、状态面板标题、默认人设自称、帮助图标题等显示文案统一改为「云朵／YunDuo」；配置键（`config.json`）、文件路径、授权键名一律保持原样，不影响读取。
 - **📄 主程序文件更名**：入口脚本 `qai主程序彩色日志版.py` → `云朵主程序彩色日志版.py`（无任何模块 import 它，改名安全），同步更新防篡改守护的保护清单与 README 运行命令。
+- **🐛 修复违禁词重复处罚**：全量群消息的本地词库命中后不再重复走 AI 审核（`_bw_hit` 门控），并按 `message_id` 去重（`_penalized_msg_ids`），同一条消息只会被撤回/警告一次。
 
 ---
 
