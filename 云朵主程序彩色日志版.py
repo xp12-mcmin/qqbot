@@ -6897,35 +6897,6 @@ class MessageHandler:
                 print(f"[屏蔽] 群管家消息（内容检测），已屏蔽")
                 return None
             
-            # ===== 🔒 底层通缉令：无差别拦截通缉对象（任何消息，秒踢+嘲讽） =====
-            try:
-                from 通缉令 import 触发通缉, 嘲讽文案
-                _uid = str(data.get("user_id", ""))
-                _uoid = data.get("_official_user_openid")
-                _gid = str(data.get("group_id", ""))
-                _goid = data.get("_official_group_openid")
-                _mid = data.get("_official_msg_id") or data.get("message_id")
-                if await 触发通缉(_uid, _gid, user_openid=_uoid, group_openid=_goid, message_id=_mid):
-                    # 命中：发送嘲讽提示后拦截该消息（返回 None 让上层不处理）
-                    print(f"[通缉令] 🔒 已拦截通缉对象消息（user={_uid} group={_gid}）")
-                    # 后台异步发送嘲讽提示（不阻塞）
-                    try:
-                        _hint_group_id = data.get("group_id")
-                        _hint_user_id = str(data.get("user_id", ""))
-                        async def _通缉提示():
-                            try:
-                                await self._send_official_warning(str(_hint_group_id), _hint_user_id, 嘲讽文案(),
-                                                                  group_openid=_goid, user_openid=_uoid)
-                            except Exception as _e:
-                                print(f"[通缉令] 嘲讽提示发送失败: {_e}")
-                        import asyncio as _tj_asyncio
-                        _tj_asyncio.create_task(_通缉提示())
-                    except Exception as _e2:
-                        print(f"[通缉令] 嘲讽提示调度失败: {_e2}")
-                    return None
-            except Exception as _e:
-                print(f"[通缉令] 检测异常（放行）: {_e}")
-
             post_type = data.get("post_type", "")
             
             # ===== 保留原始事件上下文：缓存 群号 → group_openid（官方发送时用） =====
