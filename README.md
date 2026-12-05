@@ -295,6 +295,7 @@ python 云朵主程序彩色日志版.py
 - **🐛 修复拉黑 API 崩溃**：`ai_personality` 与主程序统一改用 `SimpleBlacklist` 的 `ban_user`/`unban_user`（原 `add_user`/`remove_user` 不存在导致 `AttributeError`），并兼容多种黑名单 API 与文件回退。
 - **🐛 修复 `/ban @用户` 失效**：@ 提及会在文本提取时被剥离，导致 `!ban` 只剩命令词而报「格式错误」；现改为先从原始消息提取 @ 目标再判断参数，`!ban @用户` / `!unban @用户` 直接生效。
 - **🖼️ 图文入群欢迎**：新增 `发送图文入群欢迎(群openid, 新人openid)`，全程 aiohttp 异步——上传本地图片到官方富媒体接口拿 `file_info` → 发图（`msg_type=7`）→ 发 Markdown 欢迎语（`msg_type=2`）；图片上传失败/超时/读文件失败自动降级纯文本，绝不崩溃。默认图 `data/assets/ENDFIELD_SHARE_1792681693.png`（已入库）。
+- **🐛 修复 `!画图` 在官方模式崩溃**：删除残留的裸 `import subprocess`（违反异步要求），新增 `_发送群文本双模式` / `_发送群图片双模式`（官方 API / OneBot 通用，`websocket` 为 `None` 时不再崩），`!画图` 在官方模式可正常出图；同时给 `改我名`、成员角色查询补齐 `None` 防护。
 
 ---
 
