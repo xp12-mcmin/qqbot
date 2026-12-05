@@ -4720,6 +4720,10 @@ class MessageHandler:
             return cached
         
         try:
+            # 官方模式下 websocket 为 None → 无法走 OneBot 查询，直接返回空（不崩）
+            if getattr(self, "websocket", None) is None:
+                print(f"[成员角色] ⚠️ websocket 为 None（官方模式），跳过 WebSocket 查询")
+                return ""
             echo = f"get_member_{group_id}_{user_id}_{int(time.time()*1000)}"
             
             await self.websocket.send(json.dumps({
@@ -8035,6 +8039,10 @@ class MessageHandler:
             # 改机器人自己的名字
             bot_id = str(self.bot_self_id)
             
+            # 官方模式下 websocket 为 None → 不支持改名片，友好提示（不崩）
+            if getattr(self, "websocket", None) is None:
+                return self._create_reply(message_type, user_id, group_id,
+                    "⚠️ 官方 API 模式暂不支持改机器人名片")
             await self.websocket.send(json.dumps({
                 "action": "set_group_card",
                 "params": {"group_id": int(group_id), "user_id": int(bot_id), "card": new_name},
@@ -10021,8 +10029,8 @@ class MessageHandler:
         except Exception as e:
             print(f"[树洞错误] {e}")
             return "🌳 树洞今天打烊了，明天再来吧~"
-    import subprocess
-        # 添加 _ai_draw 方法
+
+    # 添加 _ai_draw 方法
     async def _ai_draw(self, group_id: int, user_id: str, keyword: str) -> Dict:
         """AI 绘画（智能搜索 + 后台防卡死版）"""
         import time
@@ -10040,15 +10048,8 @@ class MessageHandler:
                 return self._create_reply("group", user_id, group_id, "⏰ 画画有冷却时间，请稍后再试哦~")
         self._ai_draw_locks[lock_key] = now
         
-        # 1. 先发提示消息
-        await self.websocket.send(json.dumps({
-            "action": "send_msg",
-            "params": {
-                "message_type": "group",
-                "group_id": int(group_id),
-                "message": f"[CQ:at,qq={user_id}] 🎨 正在查阅资料并努力作画，请稍候..."
-            }
-        }))
+        # 1. 先发提示消息（官方/OneBot 双模式安全发送，websocket 为 None 时不崩）
+        await self._发送群文本双模式(group_id, user_id, "🎨 正在查阅资料并努力作画，请稍候...", add_at=True)
         
         # 2. 核心：放到后台异步执行，绝不卡主线程
         async def draw_task():
@@ -10078,32 +10079,87 @@ class MessageHandler:
                 draw = get_ai_draw()
                 success, result = await draw.draw(final_prompt)
                 
-                # === 第三步：发送结果 ===
+                # === 第三步：发送结果（官方/OneBot 双模式安全发送） ===
                 if success:
-                    await self.websocket.send(json.dumps({
-                        "action": "send_msg",
-                        "params": {
-                            "message_type": "group",
-                            "group_id": int(group_id),
-                            "message": f"[CQ:image,file=file:///{os.path.abspath(result)}]"
-                        }
-                    }))
+                    await self._发送群图片双模式(group_id, user_id, result)
                     print(f"[AI绘画] ✅ 生成成功: {result}")
                 else:
-                    await self.websocket.send(json.dumps({
-                        "action": "send_msg",
-                        "params": {
-                            "message_type": "group",
-                            "group_id": int(group_id),
-                            "message": f"[CQ:at,qq={user_id}] ❌ 绘画失败：{result}"
-                        }
-                    }))
+                    await self._发送群文本双模式(group_id, user_id, f"❌ 绘画失败：{result}", add_at=True)
             except Exception as e:
                 print(f"[AI绘画] 💥 后台任务异常: {e}")
+                try:
+                    await self._发送群文本双模式(group_id, user_id, "❌ 绘画任务出错了，请稍后再试", add_at=True)
+                except Exception:
+                    pass
 
         # 启动后台任务，直接返回
         asyncio.create_task(draw_task())
         return None
+
+    # ==================== 双模式安全发送（官方 API / OneBot 通用） ====================
+    async def _发送群文本双模式(self, group_id, user_id, 文本: str, add_at: bool = False) -> bool:
+        """按当前模式发送群文本：官方走官方接口，OneBot 走 websocket。
+        websocket 为 None（官方模式）时绝不崩，失败静默返回 False。"""
+        try:
+            _msg = f"[CQ:at,qq={user_id}] {文本}" if (add_at and user_id) else 文本
+            if hasattr(self, "_official_mode") and self._official_mode:
+                import official_bot_adapter as _oba
+                _g = (getattr(self, "_official_group_openid_cache", {}) or {}).get(str(group_id))
+                if not _g:
+                    _g = _oba.group_id_map.get(str(group_id))
+                if not _g:
+                    print(f"[发送] ⚠️ 官方模式缺 group_openid（群{group_id}），无法发送")
+                    return False
+                _ok, _err = await _oba.send_group_text(int(group_id) if str(group_id).isdigit() else 0,
+                                                       _msg, group_openid=_g)
+                if not _ok:
+                    print(f"[发送] ⚠️ 官方文本发送失败: {_err}")
+                return bool(_ok)
+            # OneBot 模式
+            if getattr(self, "websocket", None) is not None:
+                await self.websocket.send(json.dumps({
+                    "action": "send_msg",
+                    "params": {"message_type": "group", "group_id": int(group_id), "message": _msg}
+                }))
+                return True
+            print(f"[发送] ⚠️ websocket 为 None，无法发送（群{group_id}）")
+            return False
+        except Exception as e:
+            print(f"[发送] ❌ 群文本发送异常: {e}")
+            return False
+
+    async def _发送群图片双模式(self, group_id, user_id, 图片路径: str) -> bool:
+        """按当前模式发送群图片（CQ:image），官方模式走官方图片上传发送。"""
+        try:
+            _abs = os.path.abspath(图片路径)
+            _cq = f"[CQ:image,file=file:///{_abs}]"
+            if hasattr(self, "_official_mode") and self._official_mode:
+                import official_bot_adapter as _oba
+                _g = (getattr(self, "_official_group_openid_cache", {}) or {}).get(str(group_id))
+                if not _g:
+                    _g = _oba.group_id_map.get(str(group_id))
+                if not _g:
+                    print(f"[发送] ⚠️ 官方模式缺 group_openid（群{group_id}），无法发图")
+                    return False
+                try:
+                    _ok, _err = await _oba.send_message_official(_cq, group_openid=_g)
+                    if _ok:
+                        return True
+                    print(f"[发送] ⚠️ 官方图片发送失败: {_err}")
+                except Exception as _e:
+                    print(f"[发送] ⚠️ 官方图片发送异常: {_e}")
+                return False
+            if getattr(self, "websocket", None) is not None:
+                await self.websocket.send(json.dumps({
+                    "action": "send_msg",
+                    "params": {"message_type": "group", "group_id": int(group_id), "message": _cq}
+                }))
+                return True
+            print(f"[发送] ⚠️ websocket 为 None，无法发图（群{group_id}）")
+            return False
+        except Exception as e:
+            print(f"[发送] ❌ 群图片发送异常: {e}")
+            return False
 
     # ==================== B站视频搜索 ====================
     def _bili_send_bg(self, group_id, user_id, text):
