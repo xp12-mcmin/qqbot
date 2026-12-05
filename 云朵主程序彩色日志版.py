@@ -9189,12 +9189,13 @@ class MessageHandler:
         # ---------- 13.6 黑名单 ----------
         if text_lower.startswith(("!ban", "！ban", "!封禁", "！封禁")):
             parts = text.split()
-            if len(parts) >= 2:
-                target = None
-                
+            # 注：@ 提及会在 _extract_pure_text 里被剥离，故 text 可能只剩 "!ban"。
+            # 只要原始消息里能提取到 @ 目标，就不受 len(parts) >= 2 限制。
+            target = self._extract_ban_target(raw_message_data) or None
+            print(f"[ban调试] 从 @ 提取目标: {target}")
+            if len(parts) >= 2 or target:
                 # ===== 提取 @ 目标（支持 OneBot CQ / 官方 <@openid> / 段数组）=====
-                target = self._extract_ban_target(raw_message_data) or None
-                print(f"[ban调试] 从 @ 提取目标: {target}")
+                # （已在上面提前提取，此处保持原逻辑继续尝试文本参数）
                 
                 # ===== 如果没找到 @，取第一个数字参数（支持任意长度：短号 / 纯QQ / 官方openid假QQ/字母+数字混合ID）=====
                 if not target:
@@ -9267,11 +9268,12 @@ class MessageHandler:
         # 注：!解封 与 !unban 共用同一分支，权限锁统一在下方 DEFAULT_ADMINS 校验处处理
         if text_lower.startswith(("!unban", "！unban", "!解封", "！解封")):
             parts = text.split()
-            if len(parts) >= 2:
-                target = None
-                
+            # 注：@ 提及会在 _extract_pure_text 里被剥离，故 text 可能只剩 "!unban"。
+            # 只要原始消息里能提取到 @ 目标，就不受 len(parts) >= 2 限制。
+            target = self._extract_ban_target(raw_message_data) or None
+            if len(parts) >= 2 or target:
                 # ===== 提取 @ 目标（支持 OneBot CQ / 官方 <@openid> / 段数组）=====
-                target = self._extract_ban_target(raw_message_data) or None
+                # （已在上面提前提取）
                 
                 # ===== 如果没找到 @，取第一个 ID 参数（支持任意长度：纯QQ / 官方openid假QQ / 字母+数字混合）=====
                 if not target:
