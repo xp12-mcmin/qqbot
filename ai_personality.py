@@ -391,7 +391,21 @@ class AIPersonality:
     
     def _add_to_blacklist(self, user_id: str, reason: str) -> bool:
         if self.blacklist:
-            return self.blacklist.add_user(user_id, reason)
+            # 兼容多种黑名单管理器 API：
+            #  - SimpleBlacklist（主程序内嵌）：ban_user(user_id, reason, duration)
+            #  - 其它实现：add_user(user_id, reason)
+            #  - 缺省：add(user_id, reason)
+            try:
+                if hasattr(self.blacklist, "ban_user"):
+                    _r = self.blacklist.ban_user(str(user_id), reason, 0)
+                    return bool(_r) and _r != "default_admin"
+                if hasattr(self.blacklist, "add_user"):
+                    return bool(self.blacklist.add_user(user_id, reason))
+                if hasattr(self.blacklist, "add"):
+                    return bool(self.blacklist.add(user_id, reason))
+            except Exception as e:
+                print(f"[AI性格] 拉黑失败（{type(e).__name__}: {e}），回退本地文件写入")
+        # 无 blacklist 对象、或无可用 API、或调用异常 → 回退直接写 blacklist.json
         try:
             blacklist_file = os.path.join(self.data_dir, "blacklist.json")
             if os.path.exists(blacklist_file):
@@ -399,14 +413,18 @@ class AIPersonality:
                     data = json.load(f)
             else:
                 data = {"users": [], "reasons": {}}
-            if user_id not in data["users"]:
-                data["users"].append(user_id)
-                data["reasons"][user_id] = reason
+            if not isinstance(data, dict):
+                data = {"users": [], "reasons": {}}
+            data.setdefault("users", [])
+            data.setdefault("reasons", {})
+            if str(user_id) not in data["users"]:
+                data["users"].append(str(user_id))
+                data["reasons"][str(user_id)] = reason
                 with open(blacklist_file, 'w', encoding='utf-8') as f:
                     json.dump(data, f, ensure_ascii=False, indent=2)
                 return True
-        except:
-            pass
+        except Exception as e:
+            print(f"[AI性格] 回退写 blacklist.json 失败: {e}")
         return False
     
     def is_sensitive(self, text: str) -> bool:

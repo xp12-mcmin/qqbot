@@ -6478,7 +6478,8 @@ class MessageHandler:
             
             if at_count > max_at_msgs:
                 print(f"[刷屏检测] 用户{user_id}（{at_count}次@/{time_window}秒）")
-                self.blacklist.add_user(user_id, self.at_spam_config['ban_reason'])
+                # SimpleBlacklist 的 API 是 ban_user（不是 add_user）
+                self.blacklist.ban_user(user_id, self.at_spam_config['ban_reason'], 0)
                 self.user_at_timestamps[user_id] = []
                 return True
             
@@ -11890,7 +11891,12 @@ class MessageHandler:
             target_id = parts[1]
             reason = " ".join(parts[2:]) if len(parts) > 2 else "管理员封禁"
             
-            if self.blacklist.add_user(target_id, reason):
+            # SimpleBlacklist 的 API 是 ban_user（不是 add_user）；返回 "default_admin" 表示受保护管理员
+            _r = self.blacklist.ban_user(target_id, reason, 0)
+            if _r:
+                if _r == "default_admin":
+                    return self._create_reply(message_type, operator_id, group_id,
+                        "⚠️ 无法封禁默认管理员")
                 return self._create_reply(message_type, operator_id, group_id, f"已封禁用户 {target_id}")
             else:
                 return self._create_reply(message_type, operator_id, group_id, f"用户 {target_id} 已在黑名单中")
@@ -11902,7 +11908,8 @@ class MessageHandler:
         parts = text.split()
         if len(parts) >= 2:
             target_id = parts[1]
-            if self.blacklist.remove_user(target_id):
+            # SimpleBlacklist 的 API 是 unban_user（不是 remove_user）
+            if self.blacklist.unban_user(target_id):
                 return self._create_reply(message_type, operator_id, group_id, f"已解封用户 {target_id}")
             else:
                 return self._create_reply(message_type, operator_id, group_id, f"用户 {target_id} 不在黑名单中")
