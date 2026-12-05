@@ -4796,6 +4796,26 @@ class MessageHandler:
                 group_id=group_id
             )
             
+            # ===== 官方模式：走「图文入群欢迎」（图片富媒体 + Markdown），失败自动降级纯文本 =====
+            if hasattr(self, '_official_mode') and self._official_mode and group_openid:
+                async def _图文欢迎任务():
+                    try:
+                        _ok = await 发送图文入群欢迎(str(group_openid), str(user_openid or user_id))
+                        if not _ok:
+                            # 图片/富媒体失败 → 降级走普通文本欢迎
+                            await self._send_group_message(
+                                group_id, welcome_msg, group_openid=group_openid, user_openid=user_openid)
+                    except Exception as _e:
+                        print(f"[入群欢迎] 图文欢迎异常，降级文本: {_e}")
+                        try:
+                            await self._send_group_message(
+                                group_id, welcome_msg, group_openid=group_openid, user_openid=user_openid)
+                        except Exception as _e2:
+                            print(f"[入群欢迎] 降级文本也失败: {_e2}")
+                asyncio.create_task(_图文欢迎任务())
+                print(f"[入群欢迎] 群{group_id} 已触发图文欢迎 {user_name}({user_id})")
+                return
+            
             # 异步发送（官方模式带 openid，OneBot 模式用群号）
             asyncio.create_task(self._send_group_message(
                 group_id, welcome_msg, group_openid=group_openid, user_openid=user_openid))
@@ -14305,6 +14325,145 @@ async def delete_official_group_message(group_openid: str, message_id: str) -> t
         import traceback
         print(f"[官方适配] ❌ 群消息撤回异常: {type(e).__name__}: {e}\n{traceback.format_exc()}")
         return False, f"异常[{type(e).__name__}] {e}"
+
+
+async def 发送图文入群欢迎(群openid: str, 新人openid: str,
+                       图片路径: str = None,
+                       自定义文案: str = None) -> bool:
+    """发送「图文」入群欢迎（QQ 官方 API）
+
+    流程（全程 aiohttp 异步，绝无同步阻塞库）：
+      1. 读取本地图片 → 调用官方富媒体上传接口拿 file_info
+      2. 先发图片富媒体消息（msg_type=7, media.file_info）
+      3. 再发 Markdown 文本欢迎语（msg_type=2）
+    容错：图片上传失败 / 超时 / 读文件失败 → 直接降级为纯文本欢迎语，绝不抛出、绝不崩主线程。
+
+    参数：
+      群openid   ：真实 group_openid（官方接口必需）
+      新人openid ：新成员的 openid（用于 <@openid> @ 他）
+      图片路径   ：本地图片路径，默认 data/assets/ENDFIELD_SHARE_1792681693.png
+      自定义文案 ：可选，覆盖默认 Markdown 欢迎语
+    返回 True/False。
+    """
+    import aiohttp as _aiohttp
+    from datetime import datetime as _dt
+
+    # ---------- 默认参数 ----------
+    _默认图 = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "data", "assets", "ENDFIELD_SHARE_1792681693.png")
+    if not 图片路径:
+        图片路径 = _默认图
+
+    # ---------- 欢迎文本（Markdown，msg_type=2） ----------
+    _进入时间 = _dt.now().strftime("%Y-%m-%d %H:%M:%S")
+    if 自定义文案:
+        _markdown文本 = 自定义文案.replace("{新人}", f"<@{新人openid}>").replace("{时间}", _进入时间)
+    else:
+        _markdown文本 = (
+            f"✨ **欢迎新朋友** <@{新人openid}> **入驻！**\n\n"
+            f"🕒 进入时间：{_进入时间}\n"
+            f"📜 请熟读群规，文明发言。\n"
+            f"☁️ *我是云朵，不要骂我，千万别试哦。*"
+        )
+
+    # 纯文本降级版本（图片失败时用）
+    _纯文本 = (
+        f"✨ 欢迎新朋友 <@{新人openid}> 入驻！\n\n"
+        f"🕒 进入时间：{_进入时间}\n"
+        f"📜 请熟读群规，文明发言。\n"
+        f"☁️ 我是云朵，不要骂我，千万别试哦。"
+    )
+
+    if not 群openid:
+        print("[图文欢迎] ❌ 缺少 group_openid，无法发送")
+        return False
+
+    print(f"[图文欢迎] 📨 目标群={群openid[:12]}... 新人={新人openid[:12]}... 图片={图片路径}")
+
+    # ---------- ① 读取本地图片（2MB，不压缩） ----------
+    _图片数据 = None
+    try:
+        if os.path.exists(图片路径):
+            with open(图片路径, "rb") as _f:
+                _图片数据 = _f.read()
+            print(f"[图文欢迎] 🖼️ 已读取图片: {len(_图片数据)} bytes")
+        else:
+            print(f"[图文欢迎] ⚠️ 图片不存在，将降级纯文本: {图片路径}")
+    except Exception as _e:
+        print(f"[图文欢迎] ⚠️ 读取图片失败，将降级纯文本: {_e}")
+
+    # ---------- ② 上传富媒体拿 file_info（失败即降级） ----------
+    _file_info = None
+    if _图片数据:
+        try:
+            import official_bot_adapter as _oba
+            _file_info = await asyncio.wait_for(
+                _oba.upload_image_official_group(群openid, _图片数据, "welcome.png"),
+                timeout=60
+            )
+            if _file_info:
+                print(f"[图文欢迎] ✅ 图片上传成功，file_info 长度={len(str(_file_info))}")
+            else:
+                print("[图文欢迎] ⚠️ 图片上传返回空，将降级纯文本")
+        except asyncio.TimeoutError:
+            print("[图文欢迎] ⏱️ 图片上传超时（60s），降级纯文本")
+        except Exception as _e:
+            print(f"[图文欢迎] ⚠️ 图片上传异常，降级纯文本: {_e}")
+
+    # ---------- ③ 发送图片富媒体消息（msg_type=7） ----------
+    if _file_info:
+        try:
+            _token = ensure_token()
+            if _token:
+                _url = f"https://api.bot.qq.com/v2/groups/{群openid}/messages"
+                _headers = {"Authorization": f"QQBot {_token}", "Content-Type": "application/json"}
+                _payload = {"msg_type": 7, "media": {"file_info": _file_info}}
+                async with _aiohttp.ClientSession() as _sess:
+                    async with _sess.post(
+                        _url, json=_payload, headers=_headers,
+                        timeout=_aiohttp.ClientTimeout(total=30, connect=15, sock_read=30)
+                    ) as _resp:
+                        if _resp.status == 200:
+                            print("[图文欢迎] ✅ 图片消息发送成功")
+                        else:
+                            _body = await _resp.text()
+                            print(f"[图文欢迎] ⚠️ 图片消息发送失败: HTTP {_resp.status} - {_body[:200]}")
+        except Exception as _e:
+            print(f"[图文欢迎] ⚠️ 图片消息发送异常（继续发文本）: {_e}")
+
+    # ---------- ④ 发送 Markdown / 纯文本欢迎语（msg_type=2 优先，失败退回 0） ----------
+    _token = ensure_token()
+    if not _token:
+        print("[图文欢迎] ❌ 无有效 Token")
+        return False
+
+    _url = f"https://api.bot.qq.com/v2/groups/{群openid}/messages"
+    _headers = {"Authorization": f"QQBot {_token}", "Content-Type": "application/json"}
+
+    # Markdown 版（msg_type=2）
+    _markdown_payload = {"msg_type": 2, "content": _markdown文本}
+    _文本payload = {"msg_type": 0, "content": _纯文本}
+
+    _候选 = [_markdown_payload, _文本payload]
+    for _idx, _payload in enumerate(_候选):
+        try:
+            async with _aiohttp.ClientSession() as _sess:
+                async with _sess.post(
+                    _url, json=_payload, headers=_headers,
+                    timeout=_aiohttp.ClientTimeout(total=30, connect=15, sock_read=30)
+                ) as _resp:
+                    if _resp.status == 200:
+                        _kind = "Markdown" if _idx == 0 else "纯文本"
+                        print(f"[图文欢迎] ✅ 欢迎语已发送（{_kind}）")
+                        return True
+                    _body = await _resp.text()
+                    print(f"[图文欢迎] ⚠️ 欢迎语发送失败（msg_type={_payload.get('msg_type')}）: "
+                          f"HTTP {_resp.status} - {_body[:200]}")
+        except Exception as _e:
+            print(f"[图文欢迎] ⚠️ 欢迎语发送异常（msg_type={_payload.get('msg_type')}）: {_e}")
+
+    print("[图文欢迎] ❌ 所有发送方式均失败（已静默，未抛出）")
+    return False
 
 
 async def send_message_official(message: str, user_openid=None, group_openid=None, official_msg_id=None, channel_id=None, markdown=None):
