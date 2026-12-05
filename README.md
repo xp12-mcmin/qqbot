@@ -1,7 +1,6 @@
 # ☁️ 云朵机器人 (YunDuo)
 
 ![GitHub stars](https://img.shields.io/github/stars/xp12-mcmin/qq-robot)
-![GitHub license](https://img.shields.io/github/license/xp12-mcmin/qq-robot)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-blue)
 ![Agnes](https://img.shields.io/badge/AI-Agnes%202.5%20Flash-green)
 ![Zhipu](https://img.shields.io/badge/AI-Zhipu%20CogView-orange)
