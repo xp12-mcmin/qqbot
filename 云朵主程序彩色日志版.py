@@ -5334,9 +5334,6 @@ class MessageHandler:
 
             async def _abuse_penalty_bg():
                 _del_ok = False
-                _mute_ok = False
-                # 机器人在本群不是管理员 → 静默降级，不再撤回/禁言/拉黑/警告
-                _no_admin = False
                 if is_official:
                     # ---------- 第一步：官方撤回（带重试） ----------
                     if _mid:
@@ -5353,43 +5350,12 @@ class MessageHandler:
                                 print("[辱骂防御] 已成功撤回原消息")
                             else:
                                 _err = _del_act.get('_err') or ""
-                                if _is_no_retry_err(_err) and ("11703" in str(_err) or "机器人不是群管理员" in str(_err) or "不是群管理员" in str(_err)):
-                                    _no_admin = True
                                 print(f"[辱骂防御] 撤回失败（已重试）: {_err}")
                         except Exception as e:
                             print(f"[辱骂防御] 撤回异常（已静默）: {e}")
-                    # ---------- 第二步：官方禁言 10 分钟（带重试） ----------
-                    try:
-                        _g = _og
-                        _u = _ou
-                        if not _g:
-                            _c = getattr(self, "_official_group_openid_cache", {}) or {}
-                            _g = _c.get(_gid_s)
-                            if not _g:
-                                try:
-                                    import official_bot_adapter
-                                    _g = official_bot_adapter.group_id_map.get(str(int(_gid_s)))
-                                except Exception:
-                                    _g = None
-                        if not _u:
-                            _c = getattr(self, "_user_openid_cache", {}) or {}
-                            _u = _c.get(_uid_s)
-                        if _g and _u:
-                            _mute_ok = await self._official_mute_with_retry(_g, _u, 600)
-                            if _mute_ok:
-                                print(f"[辱骂防御] ✅ 官方禁言成功: {_uid_s} 10分钟")
-                        else:
-                            print(f"[辱骂防御] ⚠️ 缺真实 openid（group={_g} user={_u}），无法官方禁言")
-                    except Exception as e:
-                        _err_s = str(e)
-                        if _is_no_retry_err(_err_s) and ("11703" in _err_s or "机器人不是群管理员" in _err_s or "不是群管理员" in _err_s):
-                            _no_admin = True
-                        print(f"[辱骂防御] 禁言异常（已静默）: {e}")
-                # ---------- 静默降级：机器人不是群管理员（11703）→ 放弃撤回/禁言/拉黑/警告 ----------
-                if _no_admin:
-                    print(f"[辱骂防御] 🔕 机器人非本群管理员（11703），静默降级，跳过拉黑/禁言/警告（群={_gid_s}）")
-                    return
-                # ---------- 第三步：写入黑名单（永久，原因'辱骂系统'） ----------
+                    # ---------- 禁言：已按要求取消 ----------
+                    # 辱骂防御和以前一样「不禁言」，直接拉黑即可（避免 11703 非管理员报错刷屏）
+                # ---------- 第二步：写入黑名单（永久，原因'辱骂系统'） ----------
                 try:
                     _r = self.blacklist.ban_user(_uid_s, "辱骂系统", 0)
                     if _r == "default_admin":
@@ -5400,9 +5366,9 @@ class MessageHandler:
                         print(f"[辱骂防御] 黑名单写入失败或已在其中: {_uid_s}")
                 except Exception as e:
                     print(f"[辱骂防御] 黑名单写入异常: {e}")
-                # ---------- 第四步：官方模式发警告（静默容错） ----------
+                # ---------- 第三步：官方模式发警告（静默容错，不禁言） ----------
                 if is_official:
-                    _warn = f"[CQ:at,qq={_uid_s}] 🚫 检测到辱骂系统言论\n⚠️ 已撤回并禁言 10 分钟\n🔒 你已被拉入黑名单，群管无法解封"
+                    _warn = f"[CQ:at,qq={_uid_s}] 🚫 检测到辱骂系统言论\n⚠️ 已撤回\n🔒 你已被拉入黑名单，群管无法解封"
                     try:
                         await self._send_official_warning(_gid_s, _uid_s, _warn, group_openid=_og, user_openid=_ou)
                     except Exception as e:
@@ -6352,13 +6318,14 @@ class MessageHandler:
                             _g_openid = None
                 if _g_openid:
                     try:
-                        import official_bot_adapter
-                        ok, err = await official_bot_adapter.restrict_group_member(
+                        # 走统一禁言入口：内部已带重试；遇 11703「机器人不是群管理员」等
+                        # 确定性错误立即放弃、不自动重试（_is_no_retry_err 已覆盖 11703）。
+                        ok = await self._official_mute_with_retry(
                             _g_openid, official_user_openid, mute_duration)
                         if ok:
                             print(f"[{source}] 🔨 官方禁言成功: {mute_duration}秒")
                         else:
-                            print(f"[{source}] ❌ 官方禁言失败: {err}")
+                            print(f"[{source}] ❌ 官方禁言失败（无重试必要或无权限，已放弃）")
                     except Exception as e:
                         print(f"[{source}] 官方禁言异常: {e}")
                 else:
@@ -6692,11 +6659,10 @@ class MessageHandler:
 
     async def _do_official_mute(self, group_openid: str, member_openid: str,
                                 duration: int, gid=None, uid=None):
-        """官方禁言（mute_expire_at），带提示"""
+        """官方禁言（mute_expire_at），带提示
+        走统一重试入口：遇 11703「机器人不是群管理员」等确定性错误立即放弃、不自动重试。"""
         try:
-            import official_bot_adapter
-            ok, err = await official_bot_adapter.restrict_group_member(
-                group_openid, member_openid, duration)
+            ok = await self._official_mute_with_retry(group_openid, member_openid, duration)
             if ok:
                 print(f"[刷屏检测] 🔨 官方禁言 {uid or member_openid} {duration}s 成功")
                 # 禁言后发提示（异步、静默容错）
@@ -6706,7 +6672,7 @@ class MessageHandler:
                         gid, uid, tip,
                         group_openid=group_openid, user_openid=member_openid)
             else:
-                print(f"[刷屏检测] ❌ 官方禁言失败: {err}")
+                print(f"[刷屏检测] ❌ 官方禁言失败（无权限或无需重试，已放弃）")
         except Exception as e:
             print(f"[刷屏检测] ❌ 官方禁言异常: {e}")
     
