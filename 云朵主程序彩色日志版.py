@@ -15810,7 +15810,8 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                                             "_official_group_openid": _goid,
                                             "_official_user_openid": _mid,
                                         }
-                                        await handler._handle_group_increase(_notice)
+                                        # _handle_group_increase 是同步函数，不能 await
+                                        handler._handle_group_increase(_notice)
                                 except Exception as _e:
                                     print(f"[适配器] ⚠️ 群成员加入事件处理异常: {_e}")
                                 continue
