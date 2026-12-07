@@ -2216,11 +2216,13 @@ async def upload_media_image(image_data: bytes, filename: str = "welcome.png") -
         return None
 
 
-async def send_group_markdown(group_openid: str, markdown_content: str, msg_id: str = None) -> tuple:
+async def send_group_markdown(group_openid: str, markdown_content: str, msg_id: str = None,
+                              keyboard: dict = None) -> tuple:
     """发送群聊 Markdown 消息（msg_type=2）。
 
     请求体按官方规范：{"msg_type": 2, "markdown": {"content": "<md>"}}
     markdown 内可含公网图片或 qqbot-media:// 引用，实现图文同条消息。
+    keyboard: 可选，按钮组件（实测官方群聊接受 "keyboard" 字段）。
     返回 (success, error)。
     """
     token = ensure_token()
@@ -2234,6 +2236,8 @@ async def send_group_markdown(group_openid: str, markdown_content: str, msg_id: 
     url = f"https://api.bot.qq.com/v2/groups/{group_openid}/messages"
     headers = {"Authorization": f"QQBot {token}", "Content-Type": "application/json"}
     payload = {"msg_type": 2, "markdown": {"content": markdown_content}}
+    if keyboard:
+        payload["keyboard"] = keyboard
     if msg_id:
         payload["msg_id"] = msg_id
         seq = _msg_seq_counter.get(msg_id, 0) + 1

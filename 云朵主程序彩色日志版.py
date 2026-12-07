@@ -5236,7 +5236,8 @@ class MessageHandler:
                 "请点击下方按钮 / 发送「验证」完成人机验证后即可发言。"
             )
             try:
-                _ok = await 发送图文入群欢迎(str(group_openid), str(user_openid), 附加提示=_验证提示)
+                _ok = await 发送图文入群欢迎(str(group_openid), str(user_openid),
+                                            附加提示=_验证提示, 带验证按钮=True)
                 if not _ok:
                     print("[防人机] ⚠️ 验证图文发送失败，继续尝试禁言")
             except Exception as _e1:
@@ -14775,10 +14776,28 @@ async def delete_official_group_message(group_openid: str, message_id: str) -> t
         return False, f"异常[{type(e).__name__}] {e}"
 
 
+# ==================== 防人机验证按钮（官方群聊实测支持 keyboard 字段） ====================
+验证按钮组件 = {
+    "rows": [{
+        "buttons": [{
+            "id": "verify_success",
+            "render_data": {"label": "点击验证人机", "visited_label": "已验证", "style": 1},
+            "action": {
+                "type": 2,
+                "permission": {"type": 2},
+                "data": "verify_success",
+                "unsupport_tips": "当前版本不支持，请升级QQ",
+            },
+        }]
+    }]
+}
+
+
 async def 发送图文入群欢迎(群openid: str, 新人openid: str,
                        图片路径: str = None,
                        自定义文案: str = None,
-                       附加提示: str = None) -> bool:
+                       附加提示: str = None,
+                       带验证按钮: bool = False) -> bool:
     """发送「图文」入群欢迎（QQ 官方 API）
 
     流程（全程 aiohttp 异步，绝无同步阻塞库）：
@@ -14876,7 +14895,8 @@ async def 发送图文入群欢迎(群openid: str, 新人openid: str,
         try:
             import official_bot_adapter as _oba
             _ok, _err = await asyncio.wait_for(
-                _oba.send_group_markdown(群openid, _图文markdown, None),
+                _oba.send_group_markdown(群openid, _图文markdown, None,
+                                         keyboard=(验证按钮组件 if 带验证按钮 else None)),
                 timeout=40
             )
             if _ok:
@@ -14894,7 +14914,8 @@ async def 发送图文入群欢迎(群openid: str, 新人openid: str,
         _ok, _err = await _oba.send_group_markdown(
             群openid,
             _markdown文本 + (f"\n\n{附加提示}" if 附加提示 else ""),
-            None)
+            None,
+            keyboard=(验证按钮组件 if 带验证按钮 else None))
         if _ok:
             print("[图文欢迎] ✅ 已降级发送 Markdown 文字欢迎（无图）")
             return True
