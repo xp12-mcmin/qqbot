@@ -5146,21 +5146,33 @@ class MessageHandler:
 
     # ==================== 防人机验证：按钮交互 ====================
     async def _回传按钮交互(self, interaction_id: str, code: int = 0) -> bool:
-        """PUT /interactions/{interaction_id} 回传 {"code": 0}（官方要求 3 秒内响应）。"""
+        """PUT /interactions/{interaction_id} 回传 {"code": 0}。
+
+        官方要点：
+          · interaction_id 取自事件的 d.id，**不能带 "INTERACTION_CREATE:" 前缀**
+          · 仅 type=11(消息按钮)/12(快捷菜单) 需回传，且必须在有效时间内完成
+          · 同一 interaction_id 只能回应一次
+        code: 0=成功 1=操作失败 2=操作频繁 3=重复操作 4=没有权限 5=仅管理员操作
+        """
         if not interaction_id:
             return False
         try:
             import aiohttp as _ah
+            _iid = str(interaction_id)
+            # 去掉可能残留的事件名前缀（官方明确说 ID 不带该前缀）
+            if _iid.startswith("INTERACTION_CREATE:"):
+                _iid = _iid[len("INTERACTION_CREATE:"):]
             _tok = ensure_token()
             if not _tok:
+                print("[防人机] ⚠️ 无 Token，无法回传按钮交互")
                 return False
-            _url = f"https://api.sgroup.qq.com/interactions/{interaction_id}"
+            _url = f"https://api.sgroup.qq.com/interactions/{_iid}"
             _headers = {"Authorization": f"Bot {_tok}", "Content-Type": "application/json"}
             async with _ah.ClientSession() as _s:
                 async with _s.put(_url, json={"code": code}, headers=_headers,
                                   timeout=_ah.ClientTimeout(total=3)) as _r:
                     if _r.status in (200, 204):
-                        print(f"[防人机] ✅ 已回传按钮交互 code={code}")
+                        print(f"[防人机] ✅ 已回传按钮交互 code={code} (id={_iid})")
                         return True
                     _b = await _r.text()
                     print(f"[防人机] ⚠️ 回传按钮交互失败: HTTP {_r.status} - {_b[:200]}")
@@ -16055,8 +16067,9 @@ async def official_bot_main(handler):
     # ===== 5. 双 WebSocket 独立并发：群聊 + 频道 各自独立连接/心跳/重连，互不干扰 =====
     # 群聊连接：Intents 群聊+私聊(1<<25) | 群成员事件(1<<24)
     # 频道连接：Intents 频道消息 PUBLIC_GUILD_MESSAGES(1<<30)
-    GROUP_INTENTS = (1 << 25) | (1 << 24)
-    CHANNEL_INTENTS = (1 << 30)
+    # INTERACTION(1<<26) 必须订阅，否则收不到按钮点击事件（防人机验证依赖）
+    GROUP_INTENTS = (1 << 25) | (1 << 24) | (1 << 26)
+    CHANNEL_INTENTS = (1 << 30) | (1 << 26)
     print(f"🚨 群聊 Intents={GROUP_INTENTS} (bin {bin(GROUP_INTENTS)}), "
           f"频道 Intents={CHANNEL_INTENTS} (bin {bin(CHANNEL_INTENTS)})")
     print(f"🚨 群聊与频道共用同一网关: {gateway_url}")
@@ -16243,26 +16256,30 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                                     print(f"[适配器] ⚠️ 群成员加入事件处理异常: {_e}")
                                 continue
                             # ===== 按钮交互事件（INTERACTION_CREATE）→ 防人机验证解禁 =====
+                            # 官方字段：id, type(11=消息按钮), scene, group_openid, group_member_openid,
+                            #          data.resolved.button_data / button_id
                             if _evt_type == "INTERACTION_CREATE":
                                 try:
                                     _d = data.get("d", {}) or {}
-                                    _iid = _d.get("id", "") or _d.get("interaction_id", "")
-                                    _bd = _d.get("button_data", "") or ""
-                                    _uoid = ""
-                                    try:
-                                        _uoid = ((_d.get("data") or {}).get("resolved") or {}).get("user_id", "") \
-                                                or _d.get("user_openid", "") or ""
-                                    except Exception:
-                                        _uoid = _d.get("user_openid", "") or ""
-                                    _goid_i = _d.get("group_openid", "") or _d.get("chat_id", "") or ""
-                                    print(f"[防人机] 🔘 收到按钮交互: interaction_id={_iid} button_data={_bd} user={_uoid}")
-                                    if _bd == "verify_success":
-                                        asyncio.create_task(
-                                            handler._处理验证通过(_iid, _uoid, _goid_i))
-                                    else:
-                                        # 非验证按钮：仅回传 code=0 确认
-                                        asyncio.create_task(
-                                            handler._回传按钮交互(_iid, code=0))
+                                    _iid = str(_d.get("id", "") or "")
+                                    _itype = _d.get("type", 0)
+                                    _resolved = ((_d.get("data") or {}).get("resolved") or {})
+                                    _bd = str(_resolved.get("button_data", "") or "")
+                                    _bid = str(_resolved.get("button_id", "") or "")
+                                    # 群聊场景取 group_member_openid；单聊兜底 user_openid
+                                    _uoid = (str(_d.get("group_member_openid", "") or "")
+                                             or str(_d.get("user_openid", "") or ""))
+                                    _goid_i = str(_d.get("group_openid", "") or "")
+                                    print(f"[防人机] 🔘 收到互动事件: id={_iid} type={_itype} "
+                                          f"button_id={_bid} button_data={_bd} user={_uoid[:10]}... group={_goid_i[:10]}...")
+                                    # 只有 type=11(消息按钮) / 12(快捷菜单) 需要回传，其余类型仅记录
+                                    if _itype in (11, 12):
+                                        if _bd == "verify_success" or _bid == "verify_success":
+                                            asyncio.create_task(
+                                                handler._处理验证通过(_iid, _uoid, _goid_i))
+                                        else:
+                                            asyncio.create_task(
+                                                handler._回传按钮交互(_iid, code=0))
                                 except Exception as _e:
                                     print(f"[适配器] ⚠️ 按钮交互事件异常: {_e}")
                                 continue
