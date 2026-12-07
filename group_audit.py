@@ -34,6 +34,7 @@ class GroupAudit:
             ],
             "reject_message": "抱歉，你的加群申请未通过审核。",
             "blacklist_message": "你已被本机器人拉黑，无法加群。",
+            "anti_bot": {},                # {群openid: true/false} 防人机验证开关
         }
         self.records: List[Dict] = []
         
@@ -52,8 +53,38 @@ class GroupAudit:
                     saved = json.load(f)
                 for k, v in saved.items():
                     self.config[k] = v
+            if not isinstance(self.config.get("anti_bot"), dict):
+                self.config["anti_bot"] = {}
         except Exception as e:
             print(f"[进群审核] 配置加载失败: {e}")
+
+    # ==================== 防人机验证开关 ====================
+    def set_anti_bot(self, group_openid: str, enabled: bool) -> bool:
+        """设置某群防人机验证开关（按群 openid 持久化）。返回是否成功。"""
+        gid = str(group_openid or "").strip()
+        if not gid:
+            return False
+        try:
+            if not isinstance(self.config.get("anti_bot"), dict):
+                self.config["anti_bot"] = {}
+            self.config["anti_bot"][gid] = bool(enabled)
+            self._save_config()
+            print(f"[进群审核] 🔐 防人机验证 group_openid={gid} -> {'开启' if enabled else '关闭'}")
+            return True
+        except Exception as e:
+            print(f"[进群审核] 防人机开关保存失败: {e}")
+            return False
+
+    def is_anti_bot(self, group_openid: str) -> bool:
+        """查询某群是否开启防人机验证。"""
+        gid = str(group_openid or "").strip()
+        if not gid:
+            return False
+        try:
+            _m = self.config.get("anti_bot") or {}
+            return bool(_m.get(gid, False))
+        except Exception:
+            return False
     
     def _save_config(self):
         try:

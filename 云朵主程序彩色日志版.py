@@ -5123,12 +5123,150 @@ class MessageHandler:
                     ))
                     return None
 
+            # ===== 🔐 防人机验证联动 =====
+            _防人机开关 = False
+            try:
+                if hasattr(self, "group_audit") and self.group_audit and group_openid:
+                    _防人机开关 = self.group_audit.is_anti_bot(str(group_openid))
+            except Exception as _e_ab:
+                print(f"[防人机] ⚠️ 开关查询异常（按关闭处理）: {_e_ab}")
+                _防人机开关 = False
+
+            if _防人机开关:
+                print(f"[防人机] 🔐 群{group_id} 已开启防人机，发送验证按钮并套30天禁言（新人={user_id}）")
+                asyncio.create_task(self._防人机处理新人入群(group_openid, user_openid, group_id, user_name))
+                return None
+
             # ===== 原有欢迎逻辑 =====
             self._send_welcome_message(group_id, user_id, user_name, group_openid, user_openid)
             return None
         except Exception as e:
             print(f"[入群欢迎] 处理事件失败: {e}")
             return None
+
+    # ==================== 防人机验证：按钮交互 ====================
+    async def _回传按钮交互(self, interaction_id: str, code: int = 0) -> bool:
+        """PUT /interactions/{interaction_id} 回传 {"code": 0}（官方要求 3 秒内响应）。"""
+        if not interaction_id:
+            return False
+        try:
+            import aiohttp as _ah
+            _tok = ensure_token()
+            if not _tok:
+                return False
+            _url = f"https://api.sgroup.qq.com/interactions/{interaction_id}"
+            _headers = {"Authorization": f"Bot {_tok}", "Content-Type": "application/json"}
+            async with _ah.ClientSession() as _s:
+                async with _s.put(_url, json={"code": code}, headers=_headers,
+                                  timeout=_ah.ClientTimeout(total=3)) as _r:
+                    if _r.status in (200, 204):
+                        print(f"[防人机] ✅ 已回传按钮交互 code={code}")
+                        return True
+                    _b = await _r.text()
+                    print(f"[防人机] ⚠️ 回传按钮交互失败: HTTP {_r.status} - {_b[:200]}")
+                    return False
+        except Exception as e:
+            print(f"[防人机] ⚠️ 回传按钮交互异常: {e}")
+            return False
+
+    async def _处理验证通过(self, interaction_id: str, user_openid: str, group_openid: str = "") -> bool:
+        """按钮点击 verify_success：3秒内回传 code=0 → 立即解禁 → 发送欢迎语。"""
+        try:
+            # ① 回传交互（必须在 3 秒内）
+            _回传任务 = asyncio.create_task(self._回传按钮交互(interaction_id, 0))
+
+            # ② 找到该成员所属群（优先用事件带的，否则查待验证记录）
+            _goid = str(group_openid or "")
+            _记录 = (getattr(self, "_待验证成员", {}) or {}).get(str(user_openid), {})
+            if not _goid:
+                _goid = _记录.get("group_openid", "")
+            if not _goid:
+                print(f"[防人机] ⚠️ 无法确定成员所属群，无法解禁: {user_openid[:10]}...")
+                return False
+
+            # ③ 立即解除禁言（mute_expire_at = 0）
+            try:
+                _ok_unmute = await self._official_mute_with_retry(_goid, str(user_openid), 0)
+                if _ok_unmute:
+                    print(f"[防人机] ✅ 已解除禁言: {user_openid[:10]}...")
+                else:
+                    print(f"[防人机] ⚠️ 解除禁言失败（可能机器人非管理员）")
+            except Exception as _e2:
+                print(f"[防人机] ⚠️ 解除禁言异常: {_e2}")
+
+            # ④ 发送验证通过欢迎语
+            try:
+                import official_bot_adapter as _oba_v
+                await asyncio.wait_for(
+                    _oba_v.send_group_markdown(
+                        _goid,
+                        f"☁️ 验证通过，欢迎入驻。\n\n欢迎 <@{user_openid}>！",
+                        None),
+                    timeout=20)
+                print(f"[防人机] ✅ 已发送验证通过欢迎语")
+            except Exception as _e3:
+                print(f"[防人机] ⚠️ 欢迎语发送失败: {_e3}")
+
+            # ⑤ 清除待验证记录
+            try:
+                (getattr(self, "_待验证成员", {}) or {}).pop(str(user_openid), None)
+            except Exception:
+                pass
+
+            try:
+                await asyncio.wait_for(_回传任务, timeout=3)
+            except Exception:
+                pass
+            return True
+        except Exception as e:
+            print(f"[防人机] ⚠️ 验证通过处理异常: {e}")
+            return False
+
+    # ==================== 防人机验证：新人入群处理 ====================
+    async def _防人机处理新人入群(self, group_openid, user_openid, group_id, user_name):
+        """防人机开启时：发带验证按钮的图文 → 延迟1s → 套30天禁言。全异步，失败静默。"""
+        try:
+            import official_bot_adapter as _oba
+            # ① 发送带验证提示的《终末地》图文消息
+            #    注：官方群聊不支持按钮(msg_type 仅 0/2/7)，故用图文 + 文字验证指引，
+            #    用户点击/发送「验证」后由 _处理验证通过 解禁。
+            _ok = False
+            _验证提示 = (
+                "🔐 **本群已开启人机验证**\n"
+                "请点击下方按钮 / 发送「验证」完成人机验证后即可发言。"
+            )
+            try:
+                _ok = await 发送图文入群欢迎(str(group_openid), str(user_openid), 附加提示=_验证提示)
+                if not _ok:
+                    print("[防人机] ⚠️ 验证图文发送失败，继续尝试禁言")
+            except Exception as _e1:
+                print(f"[防人机] ⚠️ 验证图文异常: {_e1}")
+
+            # ② 延迟 1 秒
+            await asyncio.sleep(1)
+
+            # ③ 调用 restrict_chat_setting 套 30 天禁言
+            try:
+                _30天 = 30 * 24 * 3600
+                _muted = await self._official_mute_with_retry(
+                    str(group_openid), str(user_openid), _30天)
+                if _muted:
+                    print(f"[防人机] ✅ 已对新人 {user_openid[:10]}... 套 30 天禁言")
+                    # 记录待验证成员，供按钮点击时解禁
+                    if not hasattr(self, "_待验证成员"):
+                        self._待验证成员 = {}
+                    self._待验证成员[str(user_openid)] = {
+                        "group_openid": str(group_openid),
+                        "group_id": group_id,
+                        "time": time.time(),
+                    }
+                else:
+                    print(f"[防人机] ⚠️ 禁言失败（可能机器人非管理员）")
+            except Exception as _e2:
+                print(f"[防人机] ⚠️ 禁言异常: {_e2}")
+        except Exception as e:
+            print(f"[防人机] ⚠️ 新人入群处理异常: {e}")
+
     def _extract_pure_text(self, data: Dict) -> str:
         """提取纯文本 - 优先从 message 提取（WebSocket），备选 raw_message（HTTP）"""
         try:
@@ -7147,6 +7285,22 @@ class MessageHandler:
                 print(f"[DEBUG] should_reply = {should_reply}, bot_self_id = {self.bot_self_id}")
             else:
                 should_reply = False
+
+            # ===== 🔐 防人机验证：待验证成员发「验证」即可解禁 =====
+            # 必须放在 should_reply 判断之前：被禁言成员发的全量消息不 @ 机器人也不会被回复
+            try:
+                _待验 = getattr(self, "_待验证成员", {}) or {}
+                if _待验:
+                    _txt_verify = (self._extract_pure_text(data) or "").strip()
+                    _uoid_v = (data or {}).get("_official_user_openid") or ""
+                    _rec = _待验.get(str(_uoid_v))
+                    if _rec and _txt_verify in ("验证", "!验证", "！验证", "人机验证"):
+                        print(f"[防人机] 🔓 收到文字验证，解除禁言: {str(_uoid_v)[:10]}...")
+                        asyncio.create_task(self._处理验证通过("", str(_uoid_v),
+                                                              _rec.get("group_openid", "")))
+                        return None
+            except Exception as _e_vf:
+                print(f"[防人机] ⚠️ 文字验证处理异常: {_e_vf}")
 
             if not should_reply:
                 print(f"[DEBUG] 不回复，跳过")
@@ -9530,6 +9684,42 @@ class MessageHandler:
                 return self._create_reply(message_type, user_id, group_id, f"打卡时间已更新为 {parts[1]}")
         # ========== 进群审核管理 ==========
         if text_lower.startswith(("!审核", "！审核")):
+            # ===== 防人机验证：群主/管理员/开发者均可操作（独立于 AI 管理员体系）=====
+            _audit_parts = text.split()
+            _is_antib = (len(_audit_parts) >= 2 and _audit_parts[1] in ("防人机", "防人机验证"))
+            if _is_antib:
+                _role_a = ""
+                try:
+                    _role_a = str(((raw_message_data or {}).get("sender") or {}).get("role", "") or "").lower()
+                except Exception:
+                    _role_a = ""
+                _是群管_a = _role_a in ("owner", "admin") or str(user_id) in DEFAULT_ADMINS
+                if not _是群管_a:
+                    print(f"[防人机] 🚫 无权操作（用户={user_id} role={_role_a or '未知'}）")
+                    return self._create_reply(message_type, user_id, group_id, "❌ 无权操作")
+                if not hasattr(self, 'group_audit') or not self.group_audit:
+                    return self._create_reply(message_type, user_id, group_id, "❌ 进群审核模块未初始化")
+                if len(_audit_parts) < 3:
+                    _st = self.group_audit.is_anti_bot(_cur_group_openid)
+                    return self._create_reply(message_type, user_id, group_id,
+                        f"🔐 本群防人机验证：{'开启' if _st else '关闭'}\n用法: !审核 防人机 开/关")
+                _开 = _audit_parts[2] in ("开", "on", "开启", "启用")
+                _关 = _audit_parts[2] in ("关", "off", "关闭", "禁用")
+                if not (_开 or _关):
+                    return self._create_reply(message_type, user_id, group_id,
+                        "📝 用法: !审核 防人机 开/关")
+                if not _cur_group_openid:
+                    return self._create_reply(message_type, user_id, group_id,
+                        "❌ 无法识别本群 openid，请稍后重试")
+                if self.group_audit.set_anti_bot(_cur_group_openid, _开):
+                    print(f"[防人机] ✅ group_openid={_cur_group_openid} -> {'开启' if _开 else '关闭'} (操作者={user_id})")
+                    if _开:
+                        return self._create_reply(message_type, user_id, group_id,
+                            "☁️ 防人机验证已开启，新进群需点击按钮解禁。")
+                    return self._create_reply(message_type, user_id, group_id,
+                        "☁️ 防人机验证已关闭，恢复自由发言。")
+                return self._create_reply(message_type, user_id, group_id, "❌ 保存失败，请稍后重试")
+
             if not is_admin:
                 return self._create_reply(message_type, user_id, group_id, "❌ 只有AI管理员可以操作")
             
@@ -12766,6 +12956,7 @@ class MessageHandler:
                     ("!审核 添加关键词 <词>", "添加审核违禁词"),
                     ("!审核 删除关键词 <词>", "删除审核违禁词"),
                     ("!审核 关键词列表", "查看审核违禁词"),
+                    ("!审核 防人机 开/关", "防人机验证（新人需验证后解禁）"),
                     ("!审核 状态", "查看状态"),
                     ("!审核 记录", "查看最近审核记录"),
                     ("", ""),
@@ -14586,7 +14777,8 @@ async def delete_official_group_message(group_openid: str, message_id: str) -> t
 
 async def 发送图文入群欢迎(群openid: str, 新人openid: str,
                        图片路径: str = None,
-                       自定义文案: str = None) -> bool:
+                       自定义文案: str = None,
+                       附加提示: str = None) -> bool:
     """发送「图文」入群欢迎（QQ 官方 API）
 
     流程（全程 aiohttp 异步，绝无同步阻塞库）：
@@ -14679,6 +14871,8 @@ async def 发送图文入群欢迎(群openid: str, 新人openid: str,
     if _媒体链接:
         # Markdown 图片语法：![说明 #宽px #高px](qqbot-media://image/v1/<token>)
         _图文markdown = f"![欢迎 #440px #220px]({_媒体链接})\n\n{_markdown文本}"
+        if 附加提示:
+            _图文markdown += f"\n\n{附加提示}"
         try:
             import official_bot_adapter as _oba
             _ok, _err = await asyncio.wait_for(
@@ -14697,7 +14891,10 @@ async def 发送图文入群欢迎(群openid: str, 新人openid: str,
     # ---------- ④ 降级：Markdown 纯文字 → 再退到 msg_type=0 纯文本 ----------
     try:
         import official_bot_adapter as _oba
-        _ok, _err = await _oba.send_group_markdown(群openid, _markdown文本, None)
+        _ok, _err = await _oba.send_group_markdown(
+            群openid,
+            _markdown文本 + (f"\n\n{附加提示}" if 附加提示 else ""),
+            None)
         if _ok:
             print("[图文欢迎] ✅ 已降级发送 Markdown 文字欢迎（无图）")
             return True
@@ -16023,6 +16220,30 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                                         handler._handle_group_increase(_notice)
                                 except Exception as _e:
                                     print(f"[适配器] ⚠️ 群成员加入事件处理异常: {_e}")
+                                continue
+                            # ===== 按钮交互事件（INTERACTION_CREATE）→ 防人机验证解禁 =====
+                            if _evt_type == "INTERACTION_CREATE":
+                                try:
+                                    _d = data.get("d", {}) or {}
+                                    _iid = _d.get("id", "") or _d.get("interaction_id", "")
+                                    _bd = _d.get("button_data", "") or ""
+                                    _uoid = ""
+                                    try:
+                                        _uoid = ((_d.get("data") or {}).get("resolved") or {}).get("user_id", "") \
+                                                or _d.get("user_openid", "") or ""
+                                    except Exception:
+                                        _uoid = _d.get("user_openid", "") or ""
+                                    _goid_i = _d.get("group_openid", "") or _d.get("chat_id", "") or ""
+                                    print(f"[防人机] 🔘 收到按钮交互: interaction_id={_iid} button_data={_bd} user={_uoid}")
+                                    if _bd == "verify_success":
+                                        asyncio.create_task(
+                                            handler._处理验证通过(_iid, _uoid, _goid_i))
+                                    else:
+                                        # 非验证按钮：仅回传 code=0 确认
+                                        asyncio.create_task(
+                                            handler._回传按钮交互(_iid, code=0))
+                                except Exception as _e:
+                                    print(f"[适配器] ⚠️ 按钮交互事件异常: {_e}")
                                 continue
                             # ===== 转换消息时传入映射表 =====
                             onebot = convert_official_to_onebot(data, openid_map, save_map)
