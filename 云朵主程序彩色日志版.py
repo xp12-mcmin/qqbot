@@ -10110,6 +10110,8 @@ class MessageHandler:
                 if not _g:
                     print(f"[发送] ⚠️ 官方模式缺 group_openid（群{group_id}），无法发送")
                     return False
+                if hasattr(_oba, "清洗群openid"):
+                    _g = _oba.清洗群openid(_g)
                 _ok, _err = await _oba.send_group_text(int(group_id) if str(group_id).isdigit() else 0,
                                                        _msg, group_openid=_g)
                 if not _ok:
@@ -10141,6 +10143,8 @@ class MessageHandler:
                 if not _g:
                     print(f"[发送] ⚠️ 官方模式缺 group_openid（群{group_id}），无法发图")
                     return False
+                if hasattr(_oba, "清洗群openid"):
+                    _g = _oba.清洗群openid(_g)
                 try:
                     _ok, _err = await _oba.send_message_official(_cq, group_openid=_g)
                     if _ok:
@@ -14433,6 +14437,14 @@ async def 发送图文入群欢迎(群openid: str, 新人openid: str,
     if not 群openid:
         print("[图文欢迎] ❌ 缺少 group_openid，无法发送")
         return False
+
+    # 清洗 group_ 前缀（旧缓存污染会导致发送 11321）
+    try:
+        import official_bot_adapter as _oba0
+        if hasattr(_oba0, "清洗群openid"):
+            群openid = _oba0.清洗群openid(群openid)
+    except Exception:
+        pass
 
     print(f"[图文欢迎] 📨 目标群={群openid[:12]}... 新人={新人openid[:12]}... 图片={图片路径}")
 

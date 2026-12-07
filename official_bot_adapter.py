@@ -1904,9 +1904,22 @@ _last_group_msg_id = {}  # fake_group_id (str) -> last official msg_id (str)
 _last_user_msg_id = {}   # fake_user_id (str) -> last official msg_id (str)
 _msg_seq_counter = {}    # msg_id (str) -> int，同一 msg_id 的回复计数
 
+def 清洗群openid(group_openid: str) -> str:
+    """清洗 group_openid：去掉旧版/手工写入留下的 'group_' 前缀。
+    官方真实 openid 形如 915FB96394BA9717C4DE5806A48588ED（无前缀），
+    带 'group_' 前缀调用发送接口会返回 11321 请求Query参数group_id无效。"""
+    if not group_openid:
+        return group_openid
+    _s = str(group_openid).strip()
+    if _s.lower().startswith("group_") and len(_s) > 6:
+        return _s[6:]
+    return _s
+
+
 def register_group_mapping(fake_group_id: str, group_openid: str):
     """注册群映射，供 send_group_text 使用"""
     if fake_group_id and group_openid:
+        group_openid = 清洗群openid(group_openid)
         group_id_map[str(fake_group_id)] = group_openid
         print(f"[官方适配] 📝 注册群映射: {fake_group_id} -> {group_openid[:10]}...")
 
@@ -1976,6 +1989,8 @@ async def send_group_text(group_id: int, text: str, msg_id: str = None,
     if not group_openid:
         print(f"[官方适配] ❌ 群 {group_id} 无 OpenID 映射且未传入 group_openid")
         return False, f"未找到群 {group_id} 的 OpenID 映射"
+    # 清洗可能残留的 group_ 前缀（否则发送会 11321）
+    group_openid = 清洗群openid(group_openid)
     # 现场补建映射（供后续发送复用）
     if not group_id_map.get(str(group_id)):
         register_group_mapping(str(group_id), group_openid)
@@ -2209,6 +2224,7 @@ async def send_group_markdown(group_openid: str, markdown_content: str, msg_id: 
         return False, "无有效 Token"
     if not group_openid:
         return False, "缺少 group_openid"
+    group_openid = 清洗群openid(group_openid)
     if not markdown_content or not markdown_content.strip():
         return False, "缺少 markdown 内容"
     url = f"https://api.bot.qq.com/v2/groups/{group_openid}/messages"
