@@ -13154,6 +13154,26 @@ class MessageHandler:
                 except Exception:
                     _mm_nick = ""
 
+                # ===== 在任务外先算好群 openid（避免闭包里访问 data 导致 NameError） =====
+                _mm_gid_open = ""
+                try:
+                    _d_ref = data if isinstance(data, dict) else {}
+                    _mm_gid_open = _d_ref.get("_official_group_openid") or ""
+                    if not _mm_gid_open and group_id:
+                        _cache_go_m = getattr(self, "_official_group_openid_cache", {}) or {}
+                        _mm_gid_open = _cache_go_m.get(str(group_id), "") or ""
+                    if _mm_gid_open:
+                        try:
+                            import official_bot_adapter as _oba_m0
+                            if hasattr(_oba_m0, "清洗群openid"):
+                                _mm_gid_open = _oba_m0.清洗群openid(_mm_gid_open)
+                        except Exception:
+                            pass
+                except Exception as _e_gid:
+                    print(f"[记忆库] ⚠️ 解析群 openid 失败（将跳过白名单限制）: {_e_gid}")
+                    _mm_gid_open = ""
+                _mm_group_id = group_id
+
                 async def _memory_update_bg():
                     try:
                         mm = getattr(self, 'memory_manager', None)
@@ -13169,22 +13189,14 @@ class MessageHandler:
                         except Exception as e:
                             print(f"[记忆库] ⚠️ 对话总结失败（仍会记录互动次数）: {e}")
                         # ===== 记忆写入前置校验：群必须在白名单，且文本须通过违禁词检测 =====
-                        _gid_open = (data or {}).get("_official_group_openid") or ""
-                        if not _gid_open and group_id:
-                            _gid_open = (getattr(self, "_official_group_openid_cache", {}) or {}).get(str(group_id), "")
-                        try:
-                            import official_bot_adapter as _oba_m
-                            if _gid_open and hasattr(_oba_m, "清洗群openid"):
-                                _gid_open = _oba_m.清洗群openid(_gid_open)
-                        except Exception:
-                            pass
+                        _gid_open = _mm_gid_open
                         _允许, _原因 = True, "未启用培养白名单限制"
                         try:
                             import ai培养 as _ai培养_m
                             _允许, _原因 = _ai培养_m.允许写记忆(
                                 _gid_open, _mm_user_msg,
                                 getattr(self, "banned_word_detector", None),
-                                group_id=group_id, user_id=_mm_uid)
+                                group_id=_mm_group_id, user_id=_mm_uid)
                         except Exception as _e0:
                             print(f"[记忆库] ⚠️ 培养白名单校验异常（放行）: {_e0}")
                         if not _允许:
