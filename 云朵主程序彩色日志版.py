@@ -4112,6 +4112,16 @@ class MessageHandler:
             print(f"[记忆库] ⚠️ 记忆管理器加载失败（动态人格禁用）: {e}")
         # ===== 运行时长起点（/状态 指令用） =====
         self._bot_start_time = time.time()
+        # ===== 运行环境标记：官方 API 模式（1_1/1_2/1_3）为 True，OneBot(2) 为 False =====
+        # 用于「指令按环境隔离」：被踢通知等 OneBot 专属指令在官方模式下直接拒绝
+        # 取值约定（与 main() 中一致）："2"=OneBot, "1_1"/"1_2"/"1_3"=官方 API
+        try:
+            self._运行模式值 = str(CONFIG.get("BOT_MODE", "") or "").strip()
+            self._官方模式 = (self._运行模式值 != "2")
+        except Exception:
+            self._官方模式 = False
+            self._运行模式值 = ""
+        print(f"[环境] 模式={self._运行模式值 or '未知'} 官方API={self._官方模式}")
         self.auto_unmute = AutoUnmuteManager()
         self.blacklist = SimpleBlacklist("data/blacklist.json")
         # ===== 刷屏检测器 =====
@@ -9901,8 +9911,15 @@ class MessageHandler:
                     status = "开启" if self.favorability.config.get("ai_enabled", True) else "关闭"
                     return self._create_reply(message_type, user_id, group_id, f"🤖 好感度AI分析状态: {status}")
             return self._create_reply(message_type, user_id, group_id, "格式: !好感度AI 开/关/状态")
-        # ========== 被踢通知 / 退群群发 ==========
-        if is_admin:
+        # ========== 被踢通知 / 退群群发（仅 OneBot 模式可用） ==========
+        # 这两个功能依赖 OneBot 的群成员减少(notice)事件与 WebSocket 私聊，官方 API 模式无此能力
+        if text_lower.startswith(("被踢通知", "!被踢通知", "！被踢通知",
+                                  "退群群发", "!退群群发", "！退群群发")):
+            if getattr(self, "_官方模式", False):
+                print(f"[指令隔离] 🚫 官方 API 模式拒绝 OneBot 专属指令（用户={user_id}）: {text_lower[:20]}")
+                return self._create_reply(message_type, user_id, group_id,
+                    "☁️ 抱歉，当前为官方 API 模式，该指令仅限 OneBot 框架使用。")
+        if is_admin and not getattr(self, "_官方模式", False):
             handled, reply = self.kick_notify.handle_command(
                 text, group_id=group_id, user_id=user_id, is_admin=True
             )
@@ -12752,9 +12769,12 @@ class MessageHandler:
                     ("!审核 状态", "查看状态"),
                     ("!审核 记录", "查看最近审核记录"),
                     ("", ""),
+                    # 「被踢通知」依赖 OneBot 群成员减少事件，官方 API 模式下不显示
+                ] + ([] if getattr(self, "_官方模式", False) else [
                     ("--- 被踢通知 ---", ""),
-                    ("被踢通知","显示被踢通知帮助菜单"),
+                    ("被踢通知", "显示被踢通知帮助菜单"),
                     ("", ""),
+                ]) + [
                     ("--- 刷屏检测（管理员）---", ""),
                     ("!刷屏检测 启用", "开启本群刷屏检测"),
                     ("!刷屏检测 禁用", "关闭本群刷屏检测"),
@@ -12811,7 +12831,6 @@ class MessageHandler:
                     ("--- 视频解析 ---", ""),
                     ("!视频解析 开/关", "开启/关闭视频解析"),
                     ("!视频解析 群发/私聊", "设置发送方式"),
-                    ("被踢通知","被踢通知帮助"),
                     ("", ""),
                     ("--- B站视频 ---", ""),
                     ("搜视频 <关键词>", "搜索B站视频，回复数字选择；≤10分钟自动下载发送，>10分钟直接发链接"),
@@ -15757,6 +15776,8 @@ async def official_bot_main(handler):
     
     # ===== 关键修复：设置官方适配器模式标志 =====
     handler._official_mode = True
+    # 同步「指令按环境隔离」标记（被踢通知等 OneBot 专属指令将被拒绝）
+    handler._官方模式 = True
     print("[适配器] ✅ 已设置官方适配器模式")
     """官方适配器主函数"""
     global BOT_QQ, ACCESS_TOKEN, TOKEN_EXPIRE_TIME
