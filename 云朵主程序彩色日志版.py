@@ -5245,11 +5245,14 @@ class MessageHandler:
             _ok = False
             _验证提示 = (
                 "🔐 **本群已开启人机验证**\n"
-                "请点击下方按钮 / 发送「验证」完成人机验证后即可发言。"
+                "请在群里发送「**验证**」两个字完成人机验证，验证后即可正常发言。"
             )
             try:
+                # 注：官方 QQ 群聊接口不支持 keyboard 字段（msg_type=0/2 携带均返回
+                # 40034124 markdown消息参数错误），故用图文 + 文字验证指引，
+                # 新成员发送「验证」后由 _处理验证通过 解禁。
                 _ok = await 发送图文入群欢迎(str(group_openid), str(user_openid),
-                                            附加提示=_验证提示, 带验证按钮=True)
+                                            附加提示=_验证提示)
                 if not _ok:
                     print("[防人机] ⚠️ 验证图文发送失败，继续尝试禁言")
             except Exception as _e1:
@@ -14788,20 +14791,27 @@ async def delete_official_group_message(group_openid: str, message_id: str) -> t
         return False, f"异常[{type(e).__name__}] {e}"
 
 
-# ==================== 防人机验证按钮（官方群聊实测支持 keyboard 字段） ====================
+# ==================== 防人机验证按钮（官方群聊支持 keyboard 字段） ====================
+# 官方结构：keyboard = { id, content: { rows: [ { buttons: [...] } ] } }
 验证按钮组件 = {
-    "rows": [{
-        "buttons": [{
-            "id": "verify_success",
-            "render_data": {"label": "点击验证人机", "visited_label": "已验证", "style": 1},
-            "action": {
-                "type": 2,
-                "permission": {"type": 2},
-                "data": "verify_success",
-                "unsupport_tips": "当前版本不支持，请升级QQ",
-            },
+    "id": "antib_bot_verify_kb",
+    "content": {
+        "rows": [{
+            "buttons": [{
+                "id": "verify_success",
+                "render_data": {"label": "点击验证人机", "visited_label": "已验证", "style": 1},
+                "action": {
+                    "type": 2,
+                    "permission": {"type": 2, "specify_role_ids": [], "specify_user_ids": []},
+                    "click_limit": 1,
+                    "data": "verify_success",
+                    "at_bot_show_channel_list": False,
+                    "reply": True,
+                    "enter": True,
+                },
+            }]
         }]
-    }]
+    },
 }
 
 
