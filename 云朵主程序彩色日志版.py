@@ -7576,6 +7576,92 @@ class MessageHandler:
         print(f"[命令调试] 是否以'!设置欢迎'开头: {text_lower.startswith('!设置欢迎')}")
         print(f"[命令] 收到: {text_lower}")
       
+        # ========== 0. AI 性格培养（申请 / 审批） ==========
+        # 取当前群的真实 openid（官方模式从上下文，OneBot 模式退化用群号）
+        _cur_group_openid = ""
+        try:
+            _cur_group_openid = (raw_message_data or {}).get("_official_group_openid") or ""
+            if not _cur_group_openid and message_type == "group" and group_id:
+                _cache_go = getattr(self, "_official_group_openid_cache", {}) or {}
+                _cur_group_openid = _cache_go.get(str(group_id), "") or ""
+            if _cur_group_openid:
+                try:
+                    import official_bot_adapter as _oba_g
+                    if hasattr(_oba_g, "清洗群openid"):
+                        _cur_group_openid = _oba_g.清洗群openid(_cur_group_openid)
+                except Exception:
+                    pass
+        except Exception:
+            _cur_group_openid = ""
+
+        # ---- 群管申请 ----
+        if text_lower in ("!申请ai性格培养", "！申请ai性格培养", "申请ai性格培养"):
+            # 群管判定：官方 author.member_role（owner=群主 / admin=管理员），或开发者本人
+            _role = ""
+            try:
+                _role = str(((raw_message_data or {}).get("sender") or {}).get("role", "") or "").lower()
+            except Exception:
+                _role = ""
+            _是群管 = _role in ("owner", "admin") or is_admin or str(user_id) in DEFAULT_ADMINS
+            if not _是群管:
+                return self._create_reply(message_type, user_id, group_id,
+                    "❌ 权限不足，只有群管才能申请")
+            try:
+                import ai培养 as _ai培养
+                _回复 = _ai培养.提交申请(_cur_group_openid)
+                # 把审批通知推给开发者（DEFAULT_ADMINS 私聊）
+                if _回复.startswith("☁️ 申请已提交，"):
+                    self._通知开发者培养申请(_cur_group_openid, group_id, raw_message_data)
+                return self._create_reply(message_type, user_id, group_id, _回复)
+            except Exception as e:
+                print(f"[AI培养] 申请异常: {e}")
+                return self._create_reply(message_type, user_id, group_id, "❌ 申请失败，请稍后重试")
+
+        # ---- 开发者同意 ----
+        if text_lower in ("!同意ai培养", "！同意ai培养", "同意ai培养"):
+            if str(user_id) not in DEFAULT_ADMINS:
+                return self._create_reply(message_type, user_id, group_id,
+                    "❌ 权限不足：只有开发者才能审批")
+            try:
+                import ai培养 as _ai培养
+                return self._create_reply(message_type, user_id, group_id,
+                    _ai培养.审批通过(_cur_group_openid))
+            except Exception as e:
+                print(f"[AI培养] 审批通过异常: {e}")
+                return self._create_reply(message_type, user_id, group_id, "❌ 审批失败")
+
+        # ---- 开发者拒绝 ----
+        if text_lower in ("!拒绝ai培养", "！拒绝ai培养", "拒绝ai培养"):
+            if str(user_id) not in DEFAULT_ADMINS:
+                return self._create_reply(message_type, user_id, group_id,
+                    "❌ 权限不足：只有开发者才能审批")
+            try:
+                import ai培养 as _ai培养
+                return self._create_reply(message_type, user_id, group_id,
+                    _ai培养.审批拒绝(_cur_group_openid))
+            except Exception as e:
+                print(f"[AI培养] 审批拒绝异常: {e}")
+                return self._create_reply(message_type, user_id, group_id, "❌ 操作失败")
+
+        # ---- 开发者查看待审批列表 ----
+        if text_lower in ("!培养申请列表", "！培养申请列表", "培养申请列表"):
+            if str(user_id) not in DEFAULT_ADMINS:
+                return self._create_reply(message_type, user_id, group_id,
+                    "❌ 权限不足：只有开发者才能查看")
+            try:
+                import ai培养 as _ai培养
+                _待 = _ai培养.待审批列表()
+                if not _待:
+                    return self._create_reply(message_type, user_id, group_id, "📋 暂无待审批的培养申请")
+                _行 = [f"📋 待审批申请（共 {len(_待)} 个）", "━━━━━━━━━━━━━━━━━━"]
+                for _i, (_gido, _tm) in enumerate(_待[:20], 1):
+                    _行.append(f"{_i}. {_gido}\n   申请时间：{_tm or '未知'}")
+                _行.append("\n📌 在对应群内发送 !同意ai培养 / !拒绝ai培养")
+                return self._create_reply(message_type, user_id, group_id, "\n".join(_行))
+            except Exception as e:
+                print(f"[AI培养] 列表异常: {e}")
+                return self._create_reply(message_type, user_id, group_id, "❌ 查询失败")
+
         # ========== 1. 帮助命令 ==========
         # ========== 1. 帮助命令 ==========
         if text_lower in ["帮助", "help", "菜单", "功能"] or text_lower.startswith(("!帮助", "！帮助")):
@@ -12189,7 +12275,7 @@ class MessageHandler:
         """发送文本帮助（备用方案）"""
         is_admin = self.admin_manager.is_admin(user_id)
         
-        help_text = """📌 XP12 机器人帮助菜单
+        help_text = """📌 云朵 机器人帮助菜单
 
     1️⃣ 基础功能   2️⃣ 打卡系统
     3️⃣ 防撤回系统 4️⃣ 好感度系统
@@ -12200,6 +12286,7 @@ class MessageHandler:
     1️⃣3️⃣ 点歌功能   1️⃣4️⃣ AI绘画
     1️⃣7️⃣ B站视频
     1️⃣8️⃣ B站自动解析
+    1️⃣9️⃣ AI性格培养
     """
         if is_admin:
             help_text += "1️⃣5️⃣ 管理员命令\n1️⃣6️⃣ 其他功能\n"
@@ -12428,6 +12515,26 @@ class MessageHandler:
                     return None
                 return self._get_text_help(message_type, user_id, group_id)
             
+            # ========== 19. AI 性格培养 ==========
+            if category_str in ["19", "培养", "ai培养", "ai性格培养", "性格培养"]:
+                commands = [
+                    ("!申请ai性格培养", "群管申请开启本群AI培养（需管理员）"),
+                    ("", "💡 申请后等待开发者审批"),
+                ]
+                if is_admin:
+                    commands.append(("!培养申请列表", "查看待审批申请"))
+                if str(user_id) in DEFAULT_ADMINS:
+                    commands.append(("!同意ai培养", "开发者：通过本群培养申请"))
+                    commands.append(("!拒绝ai培养", "开发者：拒绝并清空申请"))
+                img = generator.create_help_page("AI性格培养", "【🪐 AI 性格培养】", commands, is_admin)
+                filepath = generator.save_to_temp(img)
+                if filepath:
+                    result = await self._send_help_image_async(message_type, user_id, group_id, filepath)
+                    if result:
+                        return result
+                    return None
+                return self._get_text_help(message_type, user_id, group_id)
+
             # ========== 10. 入群欢迎 ==========
             if category_str in ["10", "入群欢迎", "欢迎"]:
                 commands = [
@@ -12708,6 +12815,9 @@ class MessageHandler:
                     ("", ""),
                     ("--- B站视频 ---", ""),
                     ("搜视频 <关键词>", "搜索B站视频，回复数字选择；≤10分钟自动下载发送，>10分钟直接发链接"),
+                    ("", ""),
+                    ("--- 运行状态 ---", ""),
+                    ("!状态 / /状态", "查看机器人运行状态（管理员显示完整面板）"),
                 ]
                 img = generator.create_help_page("其他功能", "【🔧 其他功能】", commands, is_admin)
                 filepath = generator.save_to_temp(img)
@@ -12834,6 +12944,28 @@ class MessageHandler:
                                 _summary = _s.strip()
                         except Exception as e:
                             print(f"[记忆库] ⚠️ 对话总结失败（仍会记录互动次数）: {e}")
+                        # ===== 记忆写入前置校验：群必须在白名单，且文本须通过违禁词检测 =====
+                        _gid_open = (data or {}).get("_official_group_openid") or ""
+                        if not _gid_open and group_id:
+                            _gid_open = (getattr(self, "_official_group_openid_cache", {}) or {}).get(str(group_id), "")
+                        try:
+                            import official_bot_adapter as _oba_m
+                            if _gid_open and hasattr(_oba_m, "清洗群openid"):
+                                _gid_open = _oba_m.清洗群openid(_gid_open)
+                        except Exception:
+                            pass
+                        _允许, _原因 = True, "未启用培养白名单限制"
+                        try:
+                            import ai培养 as _ai培养_m
+                            _允许, _原因 = _ai培养_m.允许写记忆(
+                                _gid_open, _mm_user_msg,
+                                getattr(self, "banned_word_detector", None),
+                                group_id=group_id, user_id=_mm_uid)
+                        except Exception as _e0:
+                            print(f"[记忆库] ⚠️ 培养白名单校验异常（放行）: {_e0}")
+                        if not _允许:
+                            print(f"[记忆库] 🚫 跳过记忆写入：{_原因}（群={_gid_open}）")
+                            return
                         # ② 更新记忆：互动次数 +1、摘要、状态自动升级
                         mm.record_interaction(_mm_uid, summary=_summary, user_name=_mm_nick or None)
                         print(f"[记忆库] 📝 已复盘并更新用户 {_mm_uid} 的记忆")
@@ -12851,7 +12983,53 @@ class MessageHandler:
             traceback.print_exc()
         return self._create_reply(message_type, user_id, group_id, "🔧 服务暂时不可用")
 
-    
+    # ==================== AI 培养：给开发者推送审批通知 ====================
+    def _通知开发者培养申请(self, 群openid: str, group_id, raw_message_data: dict = None):
+        """把培养申请（含群openid、可用指令）私聊推送给 DEFAULT_ADMINS。全程后台异步，不阻塞。"""
+        try:
+            import ai培养 as _ai培养
+            _昵称 = ""
+            try:
+                _s = (raw_message_data or {}).get("sender") or {}
+                _昵称 = _s.get("nickname") or _s.get("card") or ""
+            except Exception:
+                _昵称 = ""
+            _msg = _ai培养.构造审批消息(str(群openid), _昵称, str(group_id or ""))
+            _devs = list(DEFAULT_ADMINS)
+
+            async def _推送():
+                try:
+                    import official_bot_adapter as _oba
+                    for _dev in _devs:
+                        # 尝试把开发者 QQ 换成真实 openid（若有缓存）
+                        _dev_openid = (getattr(self, "_user_openid_cache", {}) or {}).get(str(_dev)) or ""
+                        try:
+                            if _dev_openid:
+                                await _oba.send_message_official(_msg, user_openid=_dev_openid)
+                            elif getattr(self, "_official_mode", False):
+                                # 官方模式无 openid 映射时，用 user_id_map 兜底
+                                _u = (getattr(_oba, "user_id_map", {}) or {}).get(str(_dev))
+                                if _u:
+                                    await _oba.send_message_official(_msg, user_openid=_u)
+                                else:
+                                    print(f"[AI培养] ⚠️ 开发者 {_dev} 无私聊 openid，跳过私聊推送")
+                            else:
+                                # OneBot 模式：用 websocket 私聊
+                                if getattr(self, "websocket", None) is not None:
+                                    await self.websocket.send(json.dumps({
+                                        "action": "send_private_msg",
+                                        "params": {"user_id": int(_dev), "message": _msg}
+                                    }))
+                        except Exception as _e:
+                            print(f"[AI培养] ⚠️ 推送给开发者 {_dev} 失败: {_e}")
+                except Exception as _e:
+                    print(f"[AI培养] ⚠️ 开发者推送任务异常: {_e}")
+
+            asyncio.create_task(_推送())
+            print(f"[AI培养] 📤 已向 {len(_devs)} 位开发者推送审批通知")
+        except Exception as e:
+            print(f"[AI培养] ⚠️ 构造审批通知失败: {e}")
+
     def _create_reply(self, message_type: str, user_id: str, group_id: str, message: str) -> Dict:
         """创建回复消息 - 保持原有逻辑"""
         import time
