@@ -14791,7 +14791,11 @@ async def delete_official_group_message(group_openid: str, message_id: str) -> t
 
 # ==================== 防人机验证按钮（官方群聊规范） ====================
 # 官方 Keyboard：id（模板ID）与 content（自定义布局）**互斥**，二者只能传一个。
-# 这里用自定义布局 content.rows；action 里 click_limit 已废弃，enter/reply 仅单聊生效，故不传。
+# action.type 取值：
+#   0=跳转按钮  1=回调按钮（回调后台接口，平台推送 INTERACTION_CREATE）
+#   2=指令按钮（点击后在输入框插入 "@bot data"，需用户手动发送 → 不符合"点击即验证"）
+# 防人机验证用 type=1：用户点一下直接触发回调，无需发消息。
+# click_limit 已废弃；enter/reply 仅单聊生效，群聊不传。
 验证按钮组件 = {
     "content": {
         "rows": [{
@@ -14799,8 +14803,8 @@ async def delete_official_group_message(group_openid: str, message_id: str) -> t
                 "id": "verify_success",
                 "render_data": {"label": "点击验证", "visited_label": "已验证", "style": 1},
                 "action": {
-                    "type": 2,
-                    "permission": {"type": 2},
+                    "type": 1,                      # 回调按钮：点击直接回调后台
+                    "permission": {"type": 2},      # 2=所有人可点
                     "data": "verify_success",
                     "unsupport_tips": "当前版本不支持，请升级QQ",
                 },
