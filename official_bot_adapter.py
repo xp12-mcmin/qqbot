@@ -370,7 +370,10 @@ async def upload_image_official_group(group_openid: str, image_data: bytes, file
             print(f"[官方适配] ✅ 群聊预上传成功，upload_id: {upload_id}")
         
         try:
-            async with session.put(presigned_url, data=image_data, headers={"Content-Type": "application/octet-stream"}) as put_resp:
+            # 内容 PUT 到预签名地址：2MB 图片需给足超时（WinError 121 多为超时太短）
+            async with session.put(presigned_url, data=image_data,
+                                   headers={"Content-Type": "application/octet-stream"},
+                                   timeout=aiohttp.ClientTimeout(total=120, connect=20, sock_read=60)) as put_resp:
                 if put_resp.status not in [200, 204]:
                     text = await put_resp.text()
                     print(f"[官方适配] ❌ 群聊上传文件内容失败: {put_resp.status} - {text[:200]}")
@@ -2107,6 +2110,135 @@ async def send_channel_text(channel_id: str, text: str, msg_id: str = None) -> t
 def get_channel_id(fake_group_id) -> str:
     """按内部 fake group_id 反查真实 channel_id"""
     return channel_id_map.get(str(fake_group_id))
+
+# ========== 素材管理（Markdown 内嵌图片用）==========
+async def upload_media_image(image_data: bytes, filename: str = "welcome.png") -> Optional[str]:
+    """把图片上传到官方「素材管理」，返回 Markdown 可引用的 qqbot-media:// 链接。
+
+    流程（官方文档 Markdown > 素材管理）：
+      1. POST /v2/media-images/prepare   → upload_id + presigned_url
+      2. PUT  <presigned_url>            → 直传二进制（Content-Type 必须与声明一致）
+      3. POST /v2/media-images/complete  → url = qqbot-media://image/v1/<token>
+    返回 qqbot-media:// 链接；任一步失败返回 None（不抛出）。
+    """
+    token = ensure_token()
+    if not token:
+        print("[素材管理] ❌ 无有效 Token")
+        return None
+    try:
+        import mimetypes
+        _ct = mimetypes.guess_type(filename)[0] or "image/png"
+        _md5 = calc_md5(image_data)
+        _sha1 = calc_sha1(image_data)
+        headers = {"Authorization": f"QQBot {token}", "Content-Type": "application/json"}
+
+        async with aiohttp.ClientSession() as session:
+            # ① prepare
+            _prep = {
+                "file_name": filename,
+                "file_size": len(image_data),
+                "content_type": _ct,
+                "md5": _md5,
+                "sha1": _sha1,
+            }
+            async with session.post(
+                "https://api.bot.qq.com/v2/media-images/prepare",
+                json=_prep, headers=headers,
+                timeout=aiohttp.ClientTimeout(total=30, connect=15)
+            ) as resp:
+                _body = await resp.text()
+                if resp.status != 200:
+                    print(f"[素材管理] ❌ prepare 失败: HTTP {resp.status} - {_body[:200]}")
+                    return None
+                _d = json.loads(_body) if _body else {}
+                _upload_id = _d.get("upload_id")
+                _presigned = _d.get("presigned_url")
+                if not _upload_id or not _presigned:
+                    print(f"[素材管理] ❌ prepare 返回缺字段: {_d}")
+                    return None
+                print(f"[素材管理] ✅ prepare 成功 upload_id={_upload_id}")
+
+            # ② PUT 直传（Content-Type 与声明一致，否则 COS 403）
+            async with session.put(
+                _presigned, data=image_data,
+                headers={"Content-Type": _ct},
+                timeout=aiohttp.ClientTimeout(total=120, connect=20, sock_read=60)
+            ) as put_resp:
+                if put_resp.status not in (200, 204):
+                    _t = await put_resp.text()
+                    print(f"[素材管理] ❌ PUT 失败: HTTP {put_resp.status} - {_t[:200]}")
+                    return None
+                _etag = (put_resp.headers.get("ETag") or "").strip('"') or _md5
+                print(f"[素材管理] ✅ PUT 成功 ETag={_etag}")
+
+            # ③ complete → 拿 qqbot-media:// 链接
+            async with session.post(
+                "https://api.bot.qq.com/v2/media-images/complete",
+                json={"upload_id": _upload_id, "md5": _etag}, headers=headers,
+                timeout=aiohttp.ClientTimeout(total=30, connect=15)
+            ) as cf_resp:
+                _cb = await cf_resp.text()
+                if cf_resp.status != 200:
+                    print(f"[素材管理] ❌ complete 失败: HTTP {cf_resp.status} - {_cb[:200]}")
+                    return None
+                _cd = json.loads(_cb) if _cb else {}
+                _url = _cd.get("url")
+                if not _url:
+                    print(f"[素材管理] ❌ complete 未返回 url: {_cd}")
+                    return None
+                print(f"[素材管理] ✅ 图片引用就绪: {_url[:60]}...")
+                return _url
+    except asyncio.TimeoutError:
+        print("[素材管理] ⏱️ 上传超时")
+        return None
+    except Exception as e:
+        import traceback
+        print(f"[素材管理] ❌ 上传异常: {type(e).__name__}: {e}\n{traceback.format_exc()}")
+        return None
+
+
+async def send_group_markdown(group_openid: str, markdown_content: str, msg_id: str = None) -> tuple:
+    """发送群聊 Markdown 消息（msg_type=2）。
+
+    请求体按官方规范：{"msg_type": 2, "markdown": {"content": "<md>"}}
+    markdown 内可含公网图片或 qqbot-media:// 引用，实现图文同条消息。
+    返回 (success, error)。
+    """
+    token = ensure_token()
+    if not token:
+        return False, "无有效 Token"
+    if not group_openid:
+        return False, "缺少 group_openid"
+    if not markdown_content or not markdown_content.strip():
+        return False, "缺少 markdown 内容"
+    url = f"https://api.bot.qq.com/v2/groups/{group_openid}/messages"
+    headers = {"Authorization": f"QQBot {token}", "Content-Type": "application/json"}
+    payload = {"msg_type": 2, "markdown": {"content": markdown_content}}
+    if msg_id:
+        payload["msg_id"] = msg_id
+        seq = _msg_seq_counter.get(msg_id, 0) + 1
+        _msg_seq_counter[msg_id] = seq
+        payload["msg_seq"] = seq
+    print(f"[官方适配] 📤 发送群 Markdown: md={markdown_content[:80]!r} msg_id={msg_id}")
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                url, json=payload, headers=headers,
+                timeout=aiohttp.ClientTimeout(total=30, connect=15, sock_read=30)
+            ) as resp:
+                _b = await resp.text()
+                if resp.status == 200:
+                    print("[官方适配] ✅ 群 Markdown 发送成功")
+                    return True, None
+                print(f"[官方适配] ❌ 群 Markdown 发送失败: HTTP {resp.status} - {_b[:300]}")
+                return False, f"HTTP {resp.status} {_b[:300]}"
+    except asyncio.TimeoutError:
+        print("[官方适配] ⏱️ 群 Markdown 发送超时")
+        return False, "超时"
+    except Exception as e:
+        print(f"[官方适配] ❌ 群 Markdown 发送异常: {type(e).__name__}: {e}")
+        return False, f"异常[{type(e).__name__}] {e}"
+
 
 # ========== 频道（Guild）Markdown 发送 ==========
 async def send_channel_markdown(channel_id: str, markdown: str, msg_id: str = None) -> tuple:

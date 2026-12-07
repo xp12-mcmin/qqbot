@@ -14448,75 +14448,73 @@ async def 发送图文入群欢迎(群openid: str, 新人openid: str,
     except Exception as _e:
         print(f"[图文欢迎] ⚠️ 读取图片失败，将降级纯文本: {_e}")
 
-    # ---------- ② 上传富媒体拿 file_info（失败即降级） ----------
-    _file_info = None
+    # ---------- ② 上传到官方「素材管理」拿 qqbot-media:// 引用（失败即降级） ----------
+    _媒体链接 = None
     if _图片数据:
         try:
             import official_bot_adapter as _oba
-            _file_info = await asyncio.wait_for(
-                _oba.upload_image_official_group(群openid, _图片数据, "welcome.png"),
-                timeout=60
+            _媒体链接 = await asyncio.wait_for(
+                _oba.upload_media_image(_图片数据, "welcome.png"),
+                timeout=120
             )
-            if _file_info:
-                print(f"[图文欢迎] ✅ 图片上传成功，file_info 长度={len(str(_file_info))}")
+            if _媒体链接:
+                print(f"[图文欢迎] ✅ 图片素材上传成功，可在 Markdown 内嵌引用")
             else:
-                print("[图文欢迎] ⚠️ 图片上传返回空，将降级纯文本")
+                print("[图文欢迎] ⚠️ 图片素材上传失败，将降级纯文本")
         except asyncio.TimeoutError:
-            print("[图文欢迎] ⏱️ 图片上传超时（60s），降级纯文本")
+            print("[图文欢迎] ⏱️ 图片素材上传超时（120s），降级纯文本")
         except Exception as _e:
-            print(f"[图文欢迎] ⚠️ 图片上传异常，降级纯文本: {_e}")
+            print(f"[图文欢迎] ⚠️ 图片素材上传异常，降级纯文本: {_e}")
 
-    # ---------- ③ 发送图片富媒体消息（msg_type=7） ----------
-    if _file_info:
+    # ---------- ③ 一条 Markdown 消息同时发出「图片 + 文字」（msg_type=2） ----------
+    if _媒体链接:
+        # Markdown 图片语法：![说明 #宽px #高px](qqbot-media://image/v1/<token>)
+        _图文markdown = f"![欢迎 #440px #220px]({_媒体链接})\n\n{_markdown文本}"
         try:
-            _token = ensure_token()
-            if _token:
-                _url = f"https://api.bot.qq.com/v2/groups/{群openid}/messages"
-                _headers = {"Authorization": f"QQBot {_token}", "Content-Type": "application/json"}
-                _payload = {"msg_type": 7, "media": {"file_info": _file_info}}
-                async with _aiohttp.ClientSession() as _sess:
-                    async with _sess.post(
-                        _url, json=_payload, headers=_headers,
-                        timeout=_aiohttp.ClientTimeout(total=30, connect=15, sock_read=30)
-                    ) as _resp:
-                        if _resp.status == 200:
-                            print("[图文欢迎] ✅ 图片消息发送成功")
-                        else:
-                            _body = await _resp.text()
-                            print(f"[图文欢迎] ⚠️ 图片消息发送失败: HTTP {_resp.status} - {_body[:200]}")
+            import official_bot_adapter as _oba
+            _ok, _err = await asyncio.wait_for(
+                _oba.send_group_markdown(群openid, _图文markdown, None),
+                timeout=40
+            )
+            if _ok:
+                print("[图文欢迎] ✅ 图文欢迎已发送（单条 Markdown 含图片）")
+                return True
+            print(f"[图文欢迎] ⚠️ 图文 Markdown 发送失败，降级纯文本: {_err}")
+        except asyncio.TimeoutError:
+            print("[图文欢迎] ⏱️ 图文 Markdown 发送超时，降级纯文本")
         except Exception as _e:
-            print(f"[图文欢迎] ⚠️ 图片消息发送异常（继续发文本）: {_e}")
+            print(f"[图文欢迎] ⚠️ 图文 Markdown 发送异常，降级纯文本: {_e}")
 
-    # ---------- ④ 发送 Markdown / 纯文本欢迎语（msg_type=2 优先，失败退回 0） ----------
-    _token = ensure_token()
-    if not _token:
-        print("[图文欢迎] ❌ 无有效 Token")
-        return False
+    # ---------- ④ 降级：Markdown 纯文字 → 再退到 msg_type=0 纯文本 ----------
+    try:
+        import official_bot_adapter as _oba
+        _ok, _err = await _oba.send_group_markdown(群openid, _markdown文本, None)
+        if _ok:
+            print("[图文欢迎] ✅ 已降级发送 Markdown 文字欢迎（无图）")
+            return True
+        print(f"[图文欢迎] ⚠️ Markdown 文字也失败，退回纯文本: {_err}")
+    except Exception as _e:
+        print(f"[图文欢迎] ⚠️ Markdown 文字发送异常，退回纯文本: {_e}")
 
-    _url = f"https://api.bot.qq.com/v2/groups/{群openid}/messages"
-    _headers = {"Authorization": f"QQBot {_token}", "Content-Type": "application/json"}
-
-    # Markdown 版（msg_type=2）
-    _markdown_payload = {"msg_type": 2, "content": _markdown文本}
-    _文本payload = {"msg_type": 0, "content": _纯文本}
-
-    _候选 = [_markdown_payload, _文本payload]
-    for _idx, _payload in enumerate(_候选):
-        try:
-            async with _aiohttp.ClientSession() as _sess:
-                async with _sess.post(
-                    _url, json=_payload, headers=_headers,
-                    timeout=_aiohttp.ClientTimeout(total=30, connect=15, sock_read=30)
-                ) as _resp:
-                    if _resp.status == 200:
-                        _kind = "Markdown" if _idx == 0 else "纯文本"
-                        print(f"[图文欢迎] ✅ 欢迎语已发送（{_kind}）")
-                        return True
-                    _body = await _resp.text()
-                    print(f"[图文欢迎] ⚠️ 欢迎语发送失败（msg_type={_payload.get('msg_type')}）: "
-                          f"HTTP {_resp.status} - {_body[:200]}")
-        except Exception as _e:
-            print(f"[图文欢迎] ⚠️ 欢迎语发送异常（msg_type={_payload.get('msg_type')}）: {_e}")
+    try:
+        _token = ensure_token()
+        if not _token:
+            print("[图文欢迎] ❌ 无有效 Token")
+            return False
+        _url = f"https://api.bot.qq.com/v2/groups/{群openid}/messages"
+        _headers = {"Authorization": f"QQBot {_token}", "Content-Type": "application/json"}
+        async with _aiohttp.ClientSession() as _sess:
+            async with _sess.post(
+                _url, json={"msg_type": 0, "content": _纯文本}, headers=_headers,
+                timeout=_aiohttp.ClientTimeout(total=30, connect=15, sock_read=30)
+            ) as _resp:
+                if _resp.status == 200:
+                    print("[图文欢迎] ✅ 已降级发送纯文本欢迎")
+                    return True
+                _body = await _resp.text()
+                print(f"[图文欢迎] ❌ 纯文本也失败: HTTP {_resp.status} - {_body[:200]}")
+    except Exception as _e:
+        print(f"[图文欢迎] ❌ 纯文本发送异常（已静默）: {_e}")
 
     print("[图文欢迎] ❌ 所有发送方式均失败（已静默，未抛出）")
     return False
