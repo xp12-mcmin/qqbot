@@ -1,6 +1,7 @@
 # ☁️ 云朵机器人 (YunDuo)
 
 ![GitHub stars](https://img.shields.io/github/stars/xp12-mcmin/qq-robot)
+![GitHub license](https://img.shields.io/github/license/xp12-mcmin/qq-robot)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-blue)
 ![Agnes](https://img.shields.io/badge/AI-Agnes%202.5%20Flash-green)
 ![Zhipu](https://img.shields.io/badge/AI-Zhipu%20CogView-orange)
@@ -339,6 +340,47 @@ python 云朵主程序彩色日志版.py
 6. 请勿滥用本程序，合理使用各项功能。
 
 **使用本程序即表示您已阅读并同意上述条款。**
+
+---
+
+## 📜 开源协议
+
+本项目基于 **MIT License** 开源。
+
+```
+MIT License
+
+Copyright (c) 2026 xp12-mcmin (云朵 YunDuo)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+**简要说明：**
+
+| 允许 ✅ | 要求 ⚠️ | 禁止免责 ❌ |
+|--------|---------|------------|
+| 自由使用、修改、分发 | 必须保留版权声明和许可声明 | 作者不承担任何担保责任 |
+| 商业使用 | 修改后需注明改动 | 作者不对使用后果负责 |
+| 私有/闭源衍生 | — | — |
+| 再授权（sublicense） | — | — |
+
+> 完整协议文本见仓库根目录 [LICENSE](LICENSE) 文件。
 
 ---
 
