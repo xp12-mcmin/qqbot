@@ -5168,22 +5168,62 @@ class MessageHandler:
                 return False
             _url = f"https://api.sgroup.qq.com/interactions/{_iid}"
             _headers = {"Authorization": f"Bot {_tok}", "Content-Type": "application/json"}
-            async with _ah.ClientSession() as _s:
-                async with _s.put(_url, json={"code": code}, headers=_headers,
-                                  timeout=_ah.ClientTimeout(total=3)) as _r:
-                    if _r.status in (200, 204):
-                        print(f"[防人机] ✅ 已回传按钮交互 code={code} (id={_iid})")
-                        return True
-                    _b = await _r.text()
-                    print(f"[防人机] ⚠️ 回传按钮交互失败: HTTP {_r.status} - {_b[:200]}")
-                    return False
+            # 失败重试（官方要求 3 秒内响应，这里总共控制在 3 秒内）
+            _最后错误 = ""
+            for _尝试 in range(1, 3):
+                try:
+                    async with _ah.ClientSession() as _s:
+                        async with _s.put(_url, json={"code": code}, headers=_headers,
+                                          timeout=_ah.ClientTimeout(total=2, connect=1)) as _r:
+                            if _r.status in (200, 204):
+                                print(f"[防人机] ✅ 已回传按钮交互 code={code} (id={_iid})")
+                                return True
+                            _b = await _r.text()
+                            _最后错误 = f"HTTP {_r.status} {_b[:200]}"
+                            print(f"[防人机] ⚠️ 回传按钮交互失败(第{_尝试}次): {_最后错误}")
+                except asyncio.TimeoutError:
+                    _最后错误 = "超时(TimeoutError)"
+                    print(f"[防人机] ⏱️ 回传按钮交互超时(第{_尝试}次)")
+                except Exception as _e:
+                    # 部分网络异常 str(e) 为空，补充类型名，避免打印空洞的"异常:"
+                    _最后错误 = f"{type(_e).__name__}: {_e}" if str(_e) else type(_e).__name__
+                    print(f"[防人机] ⚠️ 回传按钮交互异常(第{_尝试}次): {_最后错误}")
+                if _尝试 < 2:
+                    await asyncio.sleep(0.5)
+            print(f"[防人机] ❌ 回传按钮交互最终失败: {_最后错误} (id={_iid})")
+            return False
         except Exception as e:
-            print(f"[防人机] ⚠️ 回传按钮交互异常: {e}")
+            _msg = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            print(f"[防人机] ⚠️ 回传按钮交互外层异常: {_msg}")
             return False
 
     async def _处理验证通过(self, interaction_id: str, user_openid: str, group_openid: str = "") -> bool:
-        """按钮点击 verify_success：3秒内回传 code=0 → 立即解禁 → 发送欢迎语。"""
+        """按钮点击 verify_success：3秒内回传 code=0 → 立即解禁 → 发送欢迎语。
+
+        幂等保护：同一用户 30 秒内只处理一次（防止 INTERACTION_CREATE 与消息事件重复触发，
+        导致重复解禁 + 重复发送欢迎语）。
+        """
         try:
+            # ===== 幂等去重 =====
+            _gid_key = f"{group_openid}:{user_openid}"
+            _已处理 = getattr(self, "_验证已处理", None)
+            if _已处理 is None:
+                self._验证已处理 = {}
+                _已处理 = self._验证已处理
+            _上次 = _已处理.get(_gid_key, 0)
+            _现在 = time.time()
+            if _现在 - _上次 < 30:
+                print(f"[防人机] ⏭️ 该成员30秒内已验证过，跳过重复处理: {str(user_openid)[:10]}...")
+                # 仍然回传交互，保证客户端不转圈
+                if interaction_id:
+                    asyncio.create_task(self._回传按钮交互(interaction_id, 0))
+                return True
+            _已处理[_gid_key] = _现在
+            # 清理过旧记录，避免无限增长
+            if len(_已处理) > 300:
+                _阈 = _现在 - 3600
+                self._验证已处理 = {k: v for k, v in _已处理.items() if v > _阈}
+
             # ① 回传交互（必须在 3 秒内）
             _回传任务 = asyncio.create_task(self._回传按钮交互(interaction_id, 0))
 
