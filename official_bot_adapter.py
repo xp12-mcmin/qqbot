@@ -2217,12 +2217,16 @@ async def upload_media_image(image_data: bytes, filename: str = "welcome.png") -
 
 
 async def send_group_markdown(group_openid: str, markdown_content: str, msg_id: str = None,
-                              keyboard: dict = None) -> tuple:
+                              keyboard: dict = None, event_id: str = None,
+                              msg_seq: int = None) -> tuple:
     """发送群聊 Markdown 消息（msg_type=2）。
 
-    请求体按官方规范：{"msg_type": 2, "markdown": {"content": "<md>"}}
-    markdown 内可含公网图片或 qqbot-media:// 引用，实现图文同条消息。
-    keyboard: 可选，按钮组件（实测官方群聊接受 "keyboard" 字段）。
+    官方群聊规范（/v2/groups/{group_openid}/messages）：
+      · msg_type=2 时 markdown 必填，且 content/ark 必须为空
+      · keyboard.id 与 keyboard.content 互斥：id=平台模板ID，content=自定义布局
+      · markdown+keyboard 可同时携带（官方示例即如此）
+      · 被动回复需带 msg_id（60分钟内有效，同 msg_id 最多回复5次）或 event_id
+      · msg_seq 与 msg_id 联合使用，避免重复发送
     返回 (success, error)。
     """
     token = ensure_token()
@@ -2235,9 +2239,24 @@ async def send_group_markdown(group_openid: str, markdown_content: str, msg_id: 
         return False, "缺少 markdown 内容"
     url = f"https://api.bot.qq.com/v2/groups/{group_openid}/messages"
     headers = {"Authorization": f"QQBot {token}", "Content-Type": "application/json"}
+    # markdown 模式下 content 必须为空
     payload = {"msg_type": 2, "markdown": {"content": markdown_content}}
     if keyboard:
-        payload["keyboard"] = keyboard
+        # 清洗互斥字段：id 与 content 只能留一个（优先 content 自定义布局）
+        _kb = dict(keyboard)
+        if _kb.get("content"):
+            _kb.pop("id", None)
+        payload["keyboard"] = _kb
+    if event_id:
+        payload["event_id"] = event_id
+    if msg_id:
+        payload["msg_id"] = msg_id
+        if msg_seq is not None:
+            payload["msg_seq"] = msg_seq
+        else:
+            seq = _msg_seq_counter.get(msg_id, 0) + 1
+            _msg_seq_counter[msg_id] = seq
+            payload["msg_seq"] = seq
     if msg_id:
         payload["msg_id"] = msg_id
         seq = _msg_seq_counter.get(msg_id, 0) + 1
