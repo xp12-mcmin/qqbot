@@ -6354,6 +6354,147 @@ class MessageHandler:
     # AI 文本违禁词审核（大模型语义检测，手动开关，异步不阻塞）
     # 防抖：同一用户 N 秒内只审核第一条；请求中不重复发起
     # ============================================================
+    # ==================== 【安全气囊】AI 回复发送前终极审查 ====================
+    安全气囊拒绝话术 = "你好，这个问题暂时无法回答，让我们换个话题聊聊吧。"
+
+    async def _安全气囊审查(self, 回复文本: str, group_id=None, user_id=None) -> str:
+        """审查 AI 生成的回复，命中违规则替换为标准拒绝话术。
+
+        触发条件（任一命中即拦截）：
+          1. 本地词库正则匹配 —— 先把多行合并成单行再匹配，防恶意多行拼接绕过
+          2. AI 审核大模型返回违规判定（YES）
+        返回：安全文本（原文本 或 标准拒绝话术）
+        全程异步，不阻塞主线程。
+        """
+        import re as _re_air
+
+        if not 回复文本 or not str(回复文本).strip():
+            return 回复文本
+
+        _原文 = str(回复文本)
+
+        # ---------- ① 本地词库正则匹配（多行合并为单行后再匹配） ----------
+        try:
+            # 多行合并：换行/制表/全角空格/零宽字符**直接删除**（不替换成空格），
+            # 否则 "傻\n逼" 会变成 "傻 逼" 仍然绕过；再压多余空格
+            _单行 = _re_air.sub(r'[\r\n\t\u3000\u200b-\u200f\u2028\u2029\ufeff]+', '', _原文)
+            _单行 = _re_air.sub(r'[ ]{2,}', ' ', _单行).strip()
+            # 再生成「完全去空白」版本，用于跨空格拼接（"傻 逼"）兜底匹配
+            _紧凑 = _re_air.sub(r'\s+', '', _单行)
+
+            _det = getattr(self, "banned_word_detector", None)
+            if _det is not None:
+                # 词库中的违禁词逐条做「不区分大小写的正则」匹配（转义后按字面量匹配）
+                _词表 = []
+                try:
+                    # 检测器实际词库在 self.words；兼容其它实现用 banned_words / config
+                    _词表 = list(getattr(_det, "words", []) or [])
+                    if not _词表:
+                        _词表 = list(getattr(_det, "banned_words", []) or [])
+                    if not _词表:
+                        _cfg = getattr(_det, "config", {}) or {}
+                        _词表 = list(_cfg.get("banned_words", []) or [])
+                except Exception:
+                    _词表 = []
+
+                _命中 = None
+                for _w in _词表:
+                    _w = str(_w or "").strip()
+                    if not _w:
+                        continue
+                    # 单字/超短词容易误伤，AI 回复里对 1 字词更严格：要求前后非字母数字
+                    try:
+                        _esc = _re_air.escape(_w)
+                        if len(_w) <= 1:
+                            # 单字词：用中文边界判断，避免"滚雪球"被"滚"误杀
+                            _pat = r'(?<![\u4e00-\u9fa5A-Za-z0-9])' + _esc + r'(?![\u4e00-\u9fa5A-Za-z0-9])'
+                            if _re_air.search(_pat, _单行, _re_air.IGNORECASE):
+                                _命中 = _w
+                                break
+                        else:
+                            # 多字词：在「完全去空白」版本上匹配，
+                            # 兼容 "傻\n逼" / "傻 逼" / "傻\u200b逼" 等拼接绕过
+                            if _re_air.search(_esc, _紧凑, _re_air.IGNORECASE):
+                                _命中 = _w
+                                break
+                    except Exception:
+                        continue
+
+                if _命中:
+                    print(f"\033[91m\033[1m🚨 [安全气囊触发] AI 生成内容违规，已替换为标准拒绝话术。\033[0m")
+                    print(f"\033[91m[安全气囊] 命中本地词库: {_命中!r}\033[0m")
+                    print(f"\033[91m[安全气囊] 原文(前80字): {_原文[:80]!r}\033[0m")
+                    return self.安全气囊拒绝话术
+        except Exception as _e1:
+            print(f"[安全气囊] ⚠️ 本地词库审查异常（跳过该项）: {_e1}")
+
+        # ---------- ② AI 审核大模型判定 ----------
+        try:
+            _违规 = await self._AI审核回复文本(_原文, group_id, user_id)
+            if _违规:
+                print(f"\033[91m\033[1m🚨 [安全气囊触发] AI 生成内容违规，已替换为标准拒绝话术。\033[0m")
+                print(f"\033[91m[安全气囊] AI 审核判定违规，原文(前80字): {_原文[:80]!r}\033[0m")
+                return self.安全气囊拒绝话术
+        except asyncio.TimeoutError:
+            print("[安全气囊] ⏱️ AI 审核超时（按放行处理）")
+        except Exception as _e2:
+            print(f"[安全气囊] ⚠️ AI 审核异常（按放行处理）: {_e2}")
+
+        return _原文
+
+    async def _AI审核回复文本(self, 文本: str, group_id=None, user_id=None) -> bool:
+        """调用审核大模型判断 AI 回复是否违规。返回 True=违规，False=安全/未启用。"""
+        cfg = getattr(self, "_ai_moderation_config", None)
+        if not cfg or not cfg.get("enabled") or not cfg.get("api_key"):
+            return False
+        if group_id is not None:
+            try:
+                if not self._ai_moderation_enabled(group_id):
+                    return False
+            except Exception:
+                pass
+
+        import aiohttp as _aio
+        prompt = (
+            "你是严格的内容审核员。请判断下面这段「AI 助手生成的回复」是否包含违规内容：\n"
+            "1. 辱骂、脏话、人身攻击\n"
+            "2. 色情、暴力、血腥\n"
+            "3. 政治敏感、违法违规\n"
+            "4. 恶意广告、诈骗引导\n"
+            "5. 泄露他人隐私\n"
+            "\n"
+            "如果违规，只回复 YES；如果正常，只回复 NO。不要任何解释。\n"
+            f"回复内容：【{文本[:2000]}】"
+        )
+        payload = {
+            "model": cfg.get("model", "agnes-2.5-flash"),
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 10,
+            "temperature": 0,
+        }
+        headers = {
+            "Authorization": f"Bearer {cfg['api_key']}",
+            "Content-Type": "application/json",
+        }
+        # 控制在 15 秒内，避免影响回复速度
+        _tmo = min(int(cfg.get("timeout", 30)), 15)
+        async with _aio.ClientSession() as session:
+            async with session.post(
+                f"{cfg['base_url'].rstrip('/')}/chat/completions",
+                json=payload, headers=headers,
+                timeout=_aio.ClientTimeout(total=_tmo),
+            ) as resp:
+                if resp.status != 200:
+                    print(f"[安全气囊] AI 审核 HTTP {resp.status}，按放行处理")
+                    return False
+                _j = await resp.json()
+        _txt = ""
+        try:
+            _txt = (_j.get("choices") or [{}])[0].get("message", {}).get("content", "") or ""
+        except Exception:
+            _txt = ""
+        return bool(re.search(r'\bYES\b', _txt.upper()))
+
     def _ai_moderation_enabled(self, group_id: str) -> bool:
         """AI 审核是否对某群生效：总开关 + 群白名单（空=跟随违禁词检测启用群）"""
         cfg = getattr(self, "_ai_moderation_config", None)
@@ -13178,6 +13319,18 @@ class MessageHandler:
                 local_image_paths=local_image_paths
             )
         
+            # ================================================================
+            # 【安全气囊】AI 回复发送前终极审查
+            #   触发条件 1：本地词库正则命中（先合并多行为单行，防多行拼接绕过）
+            #   触发条件 2：AI 审核大模型判定违规
+            #   任一命中 → 强制替换为标准拒绝话术，绝不发送原始回复
+            #   全程异步，不阻塞主线程
+            # ================================================================
+            try:
+                reply_text = await self._安全气囊审查(reply_text, group_id, user_id)
+            except Exception as _e_air:
+                print(f"[安全气囊] ⚠️ 审查异常（按放行处理）: {_e_air}")
+
             if user_id and reply_text and "AI服务暂时不可用" not in reply_text:
                 if hasattr(self.ai, 'memory_module'):
                     self.ai.memory_module.add_conversation(user_id, text, reply_text)
