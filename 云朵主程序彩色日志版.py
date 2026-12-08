@@ -5702,15 +5702,20 @@ class MessageHandler:
             _is_variant = _detect_variant_text(text)
 
             if _is_variant:
-                # 情况 B：繁体/生僻/变异文本 → 本地词库大概率匹配不上
-                # 注：AI 审核已改为「只审核机器人自己发出的回复」，不再审用户消息，
-                # 这里直接放行（本地词库已做字符归一化，能覆盖大部分绕过手法）
-                print(f"[违禁词🔍] 🔀 检测到繁体/生僻字符，本地词库放行（AI 审核仅针对机器人回复）")
-                return None   # 不阻塞主流程
-
-            # 情况 A：纯常规简体中文/英文/数字 → 本地词库快速匹配（同步，极快）
-            result = self.banned_word_detector.check_message(group_id, user_id, text)
-            print(f"[违禁词🔍] 检测结果={result}")
+                # 情况 B：繁体/生僻/变异文本
+                # 本地词库照常检测（不能跳过！）；只是不再交给 AI 审核大模型
+                # —— AI 审核只针对「机器人自己发出的回复」，用户请求不进 AI 审核。
+                print(f"[违禁词🔍] 🔀 检测到繁体/生僻字符，仍走本地词库检测（用户消息不进 AI 审核）")
+                result = self.banned_word_detector.check_message(group_id, user_id, text)
+                print(f"[违禁词🔍] 检测结果={result}")
+                if not result:
+                    print(f"[违禁词🔍] 无违禁词")
+                    return None
+                # 命中则继续走下方统一处罚流程
+            else:
+                # 情况 A：纯常规简体中文/英文/数字 → 本地词库快速匹配（同步，极快）
+                result = self.banned_word_detector.check_message(group_id, user_id, text)
+                print(f"[违禁词🔍] 检测结果={result}")
 
             if not result:
                 print(f"[违禁词🔍] 无违禁词")
