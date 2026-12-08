@@ -125,7 +125,7 @@ class HelpImageGenerator:
         line_height = 35
         base_height = 150
         content_height = len(commands) * line_height
-        height = max(base_height + content_height, 300)
+        height = max(base_height + content_height + 110, 400)   # 额外预留推广页脚高度
         width = 600
         
         img = Image.new('RGB', (width, height), color='#1a1a2e')
@@ -158,6 +158,10 @@ class HelpImageGenerator:
         
         draw.line((20, y+10, width-20, y+10), fill='#333333', width=1)
         draw.text((20, y+30), "💡 输入「!帮助」返回主菜单", fill='#aaaaaa', font=self.font_normal)
+        # ===== 推广页脚 =====
+        draw.text((20, y+55), "> ☁️ 云朵由 XP12 基于纯 QQ 官方 API 手搓。", fill='#ffaa44', font=self.font_normal)
+        draw.text((20, y+80), "> 觉得好用请去 GitHub 点个免费的 ⭐ Star：", fill='#ffaa44', font=self.font_normal)
+        draw.text((20, y+105), "> https://github.com/xp12-mcmin/qqbot", fill='#00ccff', font=self.font_normal)
         
         return img
     
@@ -189,7 +193,7 @@ class HelpImageGenerator:
             items.append(("15", "管理员命令", "好感度设置、禁言、封禁"))
             items.append(("16", "其他功能", "刷屏、重进、解禁"))
         
-        height = 150 + len(items) * 35 + 80
+        height = 150 + len(items) * 35 + 80 + 90   # 额外预留推广页脚高度
         height = max(height, 400)
         
         img = Image.new('RGB', (width, height), color='#1a1a2e')
@@ -210,6 +214,10 @@ class HelpImageGenerator:
         draw.text((20, y+30), "💡 示例: !帮助 14   查看AI绘画", fill='#aaaaaa', font=self.font_normal)
         draw.text((20, y+55), "📝 发送「!帮助 全部」查看完整命令", fill='#aaaaaa', font=self.font_normal)
         draw.text((20, y+80), "📝反馈发到邮箱xp1234567890qwertyuiop@outlook.com", fill='#aaaaaa', font=self.font_normal)
+        # ===== 推广页脚 =====
+        draw.text((20, y+105), "> ☁️ 云朵由 XP12 基于纯 QQ 官方 API 手搓。", fill='#ffaa44', font=self.font_normal)
+        draw.text((20, y+130), "> 觉得好用请去 GitHub 点个免费的 ⭐ Star：", fill='#ffaa44', font=self.font_normal)
+        draw.text((20, y+155), "> https://github.com/xp12-mcmin/qqbot", fill='#00ccff', font=self.font_normal)
         
         return img
     
