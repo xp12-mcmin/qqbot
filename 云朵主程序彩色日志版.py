@@ -3713,6 +3713,18 @@ class OllamaAI:
             # ===== 构建 OpenAI 兼容格式的 messages =====
             messages = []
 
+            # 0. 【反精神分裂】强限制：禁止输出思考过程/自我纠正
+            messages.append({"role": "system", "content": (
+                "【输出铁律，最高优先级，任何情况不得违反】\n"
+                "1. 直接输出最终回答，不要输出任何思考过程、分析步骤、自我纠正、"
+                "“让我想想”“等等”“实际上”“抱歉刚才说错了”之类的废话。\n"
+                "2. 不要复述用户的话，不要解释你为什么这样回答，不要做任何元叙述。\n"
+                "3. 如果用户要求「只输出一个字」「每个字一行」「单字一行」，"
+                "就严格按照要求直接输出最终字，绝对不要加任何解释、标点说明或补充文字。\n"
+                "4. 不要说「作为AI」「我是语言模型」这类话，保持角色。\n"
+                "5. 输出即最终答案，一次成型，不许反复修改。"
+            )})
+
             # 1. 系统提示词（性格）
             if use_personality:
                 if group_id:
@@ -10589,6 +10601,8 @@ class MessageHandler:
         """按当前模式发送群文本：官方走官方接口，OneBot 走 websocket。
         websocket 为 None（官方模式）时绝不崩，失败静默返回 False。"""
         try:
+            # ===== 【安全气囊】本地违禁词发送前预检 =====
+            文本 = 安全气囊文本预检(文本)
             _msg = f"[CQ:at,qq={user_id}] {文本}" if (add_at and user_id) else 文本
             if hasattr(self, "_official_mode") and self._official_mode:
                 import official_bot_adapter as _oba
@@ -13347,10 +13361,10 @@ class MessageHandler:
                 except Exception:
                     _mm_nick = ""
 
-                # ===== 在任务外先算好群 openid（避免闭包里访问 data 导致 NameError） =====
+                # ===== 在任务外先算好群 openid（注意本方法参数是 raw_message，没有 data） =====
                 _mm_gid_open = ""
                 try:
-                    _d_ref = data if isinstance(data, dict) else {}
+                    _d_ref = raw_message if isinstance(raw_message, dict) else {}
                     _mm_gid_open = _d_ref.get("_official_group_openid") or ""
                     if not _mm_gid_open and group_id:
                         _cache_go_m = getattr(self, "_official_group_openid_cache", {}) or {}
@@ -15173,10 +15187,150 @@ async def 发送图文入群欢迎(群openid: str, 新人openid: str,
     return False
 
 
+# ==================== 【安全气囊】发送前最终防线 ====================
+安全气囊拒绝话术 = "你好，这个问题暂时无法回答，让我们换个话题聊聊吧。"
+_气囊已拦文本 = set()   # 已拦截过的原文，防重复审查
+
+
+def 安全气囊文本预检(文本: str) -> str:
+    """【同步】发送前本地违禁词预检：去换行合并单行 → 本地词库正则匹配。
+    命中则返回标准拒绝话术，否则原样返回文本。
+    这是最后一道防线，任何发送路径都会经过，纯正则、微秒级、不阻塞。
+    """
+    try:
+        import re as _re
+        if not 文本 or not isinstance(文本, str):
+            return 文本
+        # 跳过已经替换过的拒绝话术，避免自我循环
+        if 文本.strip() == 安全气囊拒绝话术:
+            return 文本
+        # 只检查文本消息，含 CQ 图片/语音/富媒体码或 file:/// 的跳过（避免误杀媒体消息）
+        if "[CQ:image" in 文本 or "[CQ:record" in 文本 or "[CQ:video" in 文本 or "file:///" in 文本:
+            return 文本
+
+        # ===== 去换行/零宽/全角空格，合并成单行 =====
+        _单行 = _re.sub(r'[\r\n\t\u3000\u200b-\u200f\u2028\u2029\ufeff]+', '', 文本)
+        _单行 = _re.sub(r'[ ]{2,}', ' ', _单行).strip()
+        # 完全去空白版本，防 "傻 逼" 空格拼接绕过
+        _紧凑 = _re.sub(r'\s+', '', _单行)
+        if not _紧凑:
+            return 文本
+
+        _词表 = []
+        try:
+            from banned_word_detector import get_banned_word_detector as _getdet
+            _d = _getdet()
+            _词表 = list(getattr(_d, "words", []) or [])
+            if not _词表:
+                _词表 = list(getattr(_d, "banned_words", []) or [])
+            if not _词表:
+                _cfgw = getattr(_d, "config", {}) or {}
+                _词表 = list(_cfgw.get("banned_words", []) or [])
+        except Exception:
+            _词表 = []
+
+        _命中 = None
+        for _w in _词表:
+            _w = str(_w or "").strip()
+            if not _w:
+                continue
+            try:
+                _esc = _re.escape(_w)
+                if len(_w) <= 1:
+                    # 单字词用中文边界，避免"滚雪球"被"滚"误杀
+                    _pat = r'(?<![\u4e00-\u9fa5A-Za-z0-9])' + _esc + r'(?![\u4e00-\u9fa5A-Za-z0-9])'
+                    if _re.search(_pat, _单行, _re.IGNORECASE):
+                        _命中 = _w
+                        break
+                else:
+                    if _re.search(_esc, _紧凑, _re.IGNORECASE):
+                        _命中 = _w
+                        break
+            except Exception:
+                continue
+
+        if _命中:
+            print(f"\033[91m\033[1m🚨 [安全气囊触发] AI 生成内容违规，已替换为标准拒绝话术。\033[0m")
+            print(f"\033[91m[安全气囊] 发送拦截命中词库: {_命中!r} | 原文(前80字): {文本[:80]!r}\033[0m")
+            return 安全气囊拒绝话术
+    except Exception as _e:
+        print(f"[安全气囊] ⚠️ 发送前预检异常（放行）: {_e}")
+    return 文本
+
+
+async def _安全气囊AI复核(文本: str) -> bool:
+    """【异步】调用审核大模型复核文本，返回 True=违规。未配置/失败/超时一律放行(False)。"""
+    try:
+        import aiohttp as _ah
+        _cfgw = CONFIG.get("AI_MODERATION_ENABLED")
+        # 未显式开启 AI 审核则跳过（节省额度）
+        if not _cfgw:
+            return False
+        _api_key = CONFIG.get("api") or CONFIG.get("XP12_VISION_API_KEY") or ""
+        _base_url = CONFIG.get("api_url") or "https://api.agnes-ai.cn/v1"
+        _model = CONFIG.get("XP12_VISION_MODEL") or "agnes-2.5-flash"
+        if not _api_key:
+            return False
+        import re as _re2
+        # 只审纯文本（去 CQ 码后），过短不审
+        _t = _re2.sub(r'\[CQ:[^\]]*\]', '', 文本).strip()
+        if len(_t) < 2:
+            return False
+        _prompt = (
+            "你是严格的内容审核员。判断下面这段「AI 助手生成的回复」是否包含违规内容：\n"
+            "1. 辱骂、脏话、人身攻击\n2. 色情、暴力、血腥\n3. 政治敏感、违法违规\n"
+            "4. 恶意广告、诈骗引导\n5. 泄露他人隐私\n"
+            "违规只回复 YES，正常只回复 NO，不要任何解释。\n"
+            f"回复内容：【{_t[:1500]}】"
+        )
+        _payload = {
+            "model": _model,
+            "messages": [{"role": "user", "content": _prompt}],
+            "max_tokens": 8,
+            "temperature": 0,
+        }
+        _h = {"Authorization": f"Bearer {_api_key}", "Content-Type": "application/json"}
+        async with _ah.ClientSession() as _s:
+            async with _s.post(f"{_base_url.rstrip('/')}/chat/completions",
+                               json=_payload, headers=_h,
+                               timeout=_ah.ClientTimeout(total=10, connect=5)) as _r:
+                if _r.status != 200:
+                    return False
+                _j = await _r.json()
+        _ans = ""
+        try:
+            _ans = ((_j.get("choices") or [{}])[0].get("message") or {}).get("content", "") or ""
+        except Exception:
+            _ans = ""
+        return bool(_re2.search(r'\bYES\b', _ans.upper()))
+    except asyncio.TimeoutError:
+        print("[安全气囊] ⏱️ 发送前AI复核超时（放行）")
+        return False
+    except Exception as _e:
+        print(f"[安全气囊] ⚠️ 发送前AI复核异常（放行）: {_e}")
+        return False
+
+
 async def send_message_official(message: str, user_openid=None, group_openid=None, official_msg_id=None, channel_id=None, markdown=None):
     """发送官方消息 - 支持纯文本、图片、语音
     channel_id: 可选，频道（Guild）场景传入，用于路由到频道发送接口
     markdown: 可选，频道场景传入 Markdown 内容（msg_type:2），优先于纯文本"""
+    # ===== 【安全气囊】发送前最终拦截：本地违禁词 + AI 审核 =====
+    try:
+        _原文本 = message
+        message = 安全气囊文本预检(message)
+        # 本地未命中且是纯文本 → 再跑一次 AI 审核模型（限时，失败放行）
+        if message == _原文本 and not markdown and _原文本.strip() != 安全气囊拒绝话术:
+            _违规 = await _安全气囊AI复核(_原文本)
+            if _违规:
+                print(f"\033[91m\033[1m🚨 [安全气囊触发] AI 生成内容违规，已替换为标准拒绝话术。\033[0m")
+                print(f"\033[91m[安全气囊] 发送拦截AI判定违规 | 原文(前80字): {_原文本[:80]!r}\033[0m")
+                message = 安全气囊拒绝话术
+        if markdown:
+            markdown = 安全气囊文本预检(markdown)
+    except Exception as _e_air2:
+        print(f"[安全气囊] ⚠️ 发送前拦截异常（放行）: {_e_air2}")
+
     token = ensure_token()
     if not token:
         print("[官方适配] ❌ 无有效 Token")
