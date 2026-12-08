@@ -5702,11 +5702,11 @@ class MessageHandler:
             _is_variant = _detect_variant_text(text)
 
             if _is_variant:
-                # 情况 B：繁体/生僻/变异文本 → 本地词库大概率匹配不上，直接交给 AI 异步审核
-                print(f"[违禁词🔍] 🔀 检测到繁体/生僻字符，跳过本地词库，直接走 AI 异步审核")
-                if hasattr(self, "_schedule_ai_moderation"):
-                    self._schedule_ai_moderation(str(group_id), str(user_id), text, data)
-                return None   # 异步处理，不阻塞主流程
+                # 情况 B：繁体/生僻/变异文本 → 本地词库大概率匹配不上
+                # 注：AI 审核已改为「只审核机器人自己发出的回复」，不再审用户消息，
+                # 这里直接放行（本地词库已做字符归一化，能覆盖大部分绕过手法）
+                print(f"[违禁词🔍] 🔀 检测到繁体/生僻字符，本地词库放行（AI 审核仅针对机器人回复）")
+                return None   # 不阻塞主流程
 
             # 情况 A：纯常规简体中文/英文/数字 → 本地词库快速匹配（同步，极快）
             result = self.banned_word_detector.check_message(group_id, user_id, text)
@@ -6524,7 +6524,14 @@ class MessageHandler:
         return detector.is_group_enabled(group_id)
 
     def _schedule_ai_moderation(self, group_id: str, user_id: str, text: str, data: Dict, msg_id: str = None):
-        """把 AI 文本审核放到后台异步执行（不阻塞主聊天流程），并做防抖/并发控制"""
+        """【已停用】原「审核用户消息」入口。
+
+        需求变更：AI 审核只针对机器人自己发出的回复（见 `安全气囊文本预检` / `_安全气囊AI复核`），
+        用户消息不再送 AI 审核——否则正常提问（填空、问答题等）会被误判违规。
+        此方法保留但无调用点，勿再接入用户消息路径。
+        """
+        return
+        # 以下为旧实现，保留备查，永不执行
         try:
             if not text or not text.strip():
                 return
@@ -7373,16 +7380,9 @@ class MessageHandler:
                     # 有违禁词，返回处理结果（撤回/禁言）
                     return banned_result
                 # ===== AI 文本违禁词审核（手动开关，默认关闭；异步不阻塞） =====
-                if hasattr(self, "_schedule_ai_moderation"):
-                    try:
-                        _ai_text = self._extract_pure_text(data)
-                        _has_img = bool(self._extract_image_urls(data))
-                        # 只要包含 http 或 https，无条件跳过 AI 审核（避免误杀 + 防止超频）
-                        if _ai_text and not _has_img and not ("http" in _ai_text.lower() or "https" in _ai_text.lower()):
-                            # 本地词库已放行 + 纯文本消息 → 提交 AI 语义审核（防抖由调度器内部处理）
-                            self._schedule_ai_moderation(str(group_id), str(user_id), _ai_text, data)
-                    except Exception as _e:
-                        print(f"[AI审核] ⚠️ 调度异常: {_e}")
+                # ===== AI 审核已改为「只审核机器人自己发出的回复」，不再审用户消息 =====
+                # 用户消息只走本地违禁词库（已在上面 _check_banned_word 里完成），
+                # 避免正常提问（如填空、问答题）被 AI 误判成违规。
             # ====== 互斥骂人逻辑 ======
             new_system_triggered = False
             scolding_msg = None
@@ -16747,19 +16747,8 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                                                     print(f"[B站视频] 群 {_gs} 未开启自动解析，跳过")
                                     except Exception as e:
                                         print(f"[B站视频] 全量消息自动解析异常: {e}")
-                                    # ③.6 AI 文本违禁词审核（手动开关，默认关闭；异步不阻塞，防抖内）
-                                    try:
-                                        if hasattr(handler, "_schedule_ai_moderation"):
-                                            _ai_text = handler._extract_pure_text(onebot)
-                                            _has_img = bool(handler._extract_image_urls(onebot))
-                                            # 只要包含 http 或 https，无条件跳过 AI 审核（避免误杀 + 防止超频）
-                                            if _ai_text and not _has_img and not ("http" in _ai_text.lower() or "https" in _ai_text.lower()):
-                                                handler._schedule_ai_moderation(
-                                                    str(onebot.get("group_id", "")),
-                                                    str(onebot.get("user_id", "")),
-                                                    _ai_text, onebot)
-                                    except Exception as e:
-                                        print(f"[AI审核] 全量消息调度异常: {e}")
+                                    # ③.6 AI 审核已改为「只审核机器人自己发出的回复」，不再审用户消息
+                                    # （用户消息仅走本地违禁词库，避免正常提问被 AI 误判）
                                     # ④ 无论是否命中，立刻退出，绝不进入 AI 聊天
                                     continue
                                 print(f"[适配器] 📩 收到消息")
@@ -17144,21 +17133,8 @@ async def poll_adapter(handler):
                                     print(f"[B站视频] 全量消息自动解析异常: {e}")
                                 # ③.6 AI 文本违禁词审核（手动开关，默认关闭；异步不阻塞，防抖内）
                                 # 若 ③ 本地词库已命中并处罚过，则跳过 AI 审核，避免重复处罚同一条消息
-                                if _bw_hit:
-                                    print(f"[AI审核] ⏭️ 本地违禁词已处罚该消息，跳过 AI 审核（防重复处罚）")
-                                else:
-                                    try:
-                                        if hasattr(handler, "_schedule_ai_moderation"):
-                                            _ai_text = handler._extract_pure_text(data)
-                                            _has_img = bool(handler._extract_image_urls(data))
-                                            # 只要包含 http 或 https，无条件跳过 AI 审核（避免误杀 + 防止超频）
-                                            if _ai_text and not _has_img and not ("http" in _ai_text.lower() or "https" in _ai_text.lower()):
-                                                handler._schedule_ai_moderation(
-                                                    str(data.get("group_id", "")),
-                                                    str(data.get("user_id", "")),
-                                                    _ai_text, data)
-                                    except Exception as e:
-                                        print(f"[AI审核] 全量消息调度异常: {e}")
+                                # AI 审核已改为「只审核机器人自己发出的回复」，不再审用户消息
+                                # （用户消息仅走本地违禁词库，避免正常提问被 AI 误判）
                                 # ④ 无论是否命中，立刻退出，绝不进入 AI 聊天
                                 continue
                             reply = await handler.handle_message(data)
