@@ -6141,7 +6141,7 @@ class MessageHandler:
                     act["_err"] = "send_message_official 返回 False"
                     return False
             except Exception as e:
-                print(f"[违禁词🔍] ❌ 官方文本发送异常: {e}")
+                print(f"[违禁词🔍] ❌ 官方文本发送异常: {_异常详情(e)}")
                 import traceback
                 traceback.print_exc()
                 act["_err"] = f"异常[{type(e).__name__}] {e}"
@@ -10632,7 +10632,7 @@ class MessageHandler:
             print(f"[发送] ⚠️ websocket 为 None，无法发送（群{group_id}）")
             return False
         except Exception as e:
-            print(f"[发送] ❌ 群文本发送异常: {e}")
+            print(f"[发送] ❌ 群文本发送异常: {_异常详情(e)}")
             return False
 
     async def _发送群图片双模式(self, group_id, user_id, 图片路径: str) -> bool:
@@ -10656,7 +10656,7 @@ class MessageHandler:
                         return True
                     print(f"[发送] ⚠️ 官方图片发送失败: {_err}")
                 except Exception as _e:
-                    print(f"[发送] ⚠️ 官方图片发送异常: {_e}")
+                    print(f"[发送] ⚠️ 官方图片发送异常: {_异常详情(_e)}")
                 return False
             if getattr(self, "websocket", None) is not None:
                 await self.websocket.send(json.dumps({
@@ -10667,7 +10667,7 @@ class MessageHandler:
             print(f"[发送] ⚠️ websocket 为 None，无法发图（群{group_id}）")
             return False
         except Exception as e:
-            print(f"[发送] ❌ 群图片发送异常: {e}")
+            print(f"[发送] ❌ 群图片发送异常: {_异常详情(e)}")
             return False
 
     # ==================== B站视频搜索 ====================
@@ -10733,7 +10733,7 @@ class MessageHandler:
                     if resp.status != 200:
                         print(f"[B站视频] NapCat 发送失败 HTTP {resp.status}: {await resp.text()}")
         except Exception as e:
-            print(f"[B站视频] NapCat 发送异常: {e}")
+            print(f"[B站视频] NapCat 发送异常: {_异常详情(e)}")
 
     # ======================================================================
     # B站视频自动解析：自动检测链接 + 时长限制 + 封面容错 + 权限分级 + 防刷屏
@@ -11240,7 +11240,7 @@ class MessageHandler:
                                 if resp.status != 200:
                                     print(f"[B站视频] 文本提示发送失败 HTTP {resp.status}: {await resp.text()}")
                     except Exception as e:
-                        print(f"[B站视频] 文本提示发送异常: {e}")
+                        print(f"[B站视频] 文本提示发送异常: {_异常详情(e)}")
                     # --- 第 2 条：纯视频（message 里只有 video 一个段，CQ 码格式） ---
                     video_payload = {
                         "group_id": int(group_id),
@@ -11264,7 +11264,7 @@ class MessageHandler:
                                 else:
                                     print(f"[B站视频] ❌ HTTP 失败: {resp.status}")
                     except Exception as e:
-                        print(f"[B站视频] ❌ 发送异常: {e}")
+                        print(f"[B站视频] ❌ 发送异常: {_异常详情(e)}")
                     # 只有发送成功才删本地文件，失败保留用于排查
                     if send_ok:
                         try:
@@ -11488,7 +11488,7 @@ class MessageHandler:
                                     official_msg_id=eff_msg_id,
                                 )
                             except Exception as e:
-                                print(f"[点歌] 文字详情发送异常: {e}")
+                                print(f"[点歌] 文字详情发送异常: {_异常详情(e)}")
                             # 语音（带 msg_id 回复）
                             voice_ok = await official_bot_adapter.send_message_official(
                                 voice_cq,
@@ -11523,7 +11523,7 @@ class MessageHandler:
                         else:
                             print(f"[点歌] 发送失败，保留本地文件: {abs_path}")
                     except Exception as e:
-                        print(f"[点歌] ❌ 官方模式语音发送异常: {e}")
+                        print(f"[点歌] ❌ 官方模式语音发送异常: {_异常详情(e)}")
                         import traceback
                         traceback.print_exc()
                     return
@@ -15195,6 +15195,24 @@ async def 发送图文入群欢迎(群openid: str, 新人openid: str,
 _气囊已拦文本 = set()   # 已拦截过的原文，防重复审查
 
 
+def _异常详情(e: BaseException) -> str:
+    """把异常格式化成可读字符串：始终包含类型名，避免 TimeoutError 等打印为空。"""
+    try:
+        _t = type(e).__name__
+        _m = str(e).strip()
+        # 部分异常（asyncio.TimeoutError / CancelledError）str() 为空
+        if _m:
+            return f"{_t}: {_m}"
+        # 补充 repr，某些异常 repr 里有信息
+        _r = repr(e)
+        if _r and _r != f"{_t}()":
+            return f"{_t}: {_r}"
+        return f"{_t}（无详细错误信息）"
+    except Exception:
+        return "未知异常（格式化失败）"
+
+
+
 def 安全气囊文本预检(文本: str) -> str:
     """【同步】发送前本地违禁词预检：去换行合并单行 → 本地词库正则匹配。
     命中则返回标准拒绝话术，否则原样返回文本。
@@ -16341,7 +16359,9 @@ async def http_send(request):
                     official_msg_id=official_msg_id
                 )
             except Exception as _e:
-                print(f"[适配器] ❌ 后台发送(HTTP)异常: {_e}")
+                import traceback as _tb
+                print(f"[适配器] ❌ 后台发送(HTTP)异常: {_异常详情(_e)}")
+                _tb.print_exc()
         asyncio.create_task(_http_send_bg())
         return web.json_response({"status": "ok"})
             
@@ -16798,7 +16818,9 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                                                     )
                                                     print("[适配器] ✅ 已回复")
                                                 except Exception as _e:
-                                                    print(f"[适配器] ❌ 后台发送回复异常: {_e}")
+                                                    import traceback as _tb2
+                                                    print(f"[适配器] ❌ 后台发送回复异常: {_异常详情(_e)}")
+                                                    _tb2.print_exc()
                                             asyncio.create_task(_send_reply_bg())
                                 except Exception as e:
                                     print(f"[适配器] ❌ handler 异常: {e}")
