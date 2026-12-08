@@ -12694,24 +12694,24 @@ class MessageHandler:
         """发送文本帮助（备用方案）"""
         is_admin = self.admin_manager.is_admin(user_id)
 
-        # 按序号顺序输出：1→14，管理员专属 15/16 插在中间，再到 17→19
-        _行 = [
-            "📌 云朵 机器人帮助菜单",
-            "",
-            "    1️⃣ 基础功能     2️⃣ 打卡系统",
-            "    3️⃣ 防撤回系统   4️⃣ 好感度系统",
-            "    5️⃣ AI性格系统   6️⃣ 阴阳库",
-            "    7️⃣ 黑名单管理   8️⃣ 联网搜索",
-            "    9️⃣ 抽签系统     1️⃣0️⃣ 入群欢迎",
-            "    1️⃣1️⃣ 婚姻系统   1️⃣2️⃣ 改名功能",
-            "    1️⃣3️⃣ 点歌功能   1️⃣4️⃣ AI绘画",
+        # 按序号动态编号：只列出当前用户可见的分类，从 1 开始连续
+        _cats = [
+            "基础功能", "打卡系统", "防撤回系统", "好感度系统",
+            "AI性格系统", "阴阳库", "黑名单管理", "联网搜索",
+            "抽签系统", "入群欢迎", "婚姻系统", "改名功能",
+            "点歌功能", "AI绘画",
         ]
         if is_admin:
-            _行.append("    1️⃣5️⃣ 管理员命令   1️⃣6️⃣ 其他功能")
+            _cats.extend(["管理员命令", "其他功能"])
+        _cats.extend(["B站视频", "B站自动解析", "AI性格培养"])
+
+        _行 = ["📌 云朵 机器人帮助菜单", ""]
+        # 每行两项
+        for _i in range(0, len(_cats), 2):
+            _pair = _cats[_i:_i + 2]
+            _seg = "   ".join(f"{_i + _j + 1}️⃣ {_n}" for _j, _n in enumerate(_pair))
+            _行.append("    " + _seg)
         _行.extend([
-            "    1️⃣7️⃣ B站视频",
-            "    1️⃣8️⃣ B站自动解析",
-            "    1️⃣9️⃣ AI性格培养",
             "",
             "    💡 发送「帮助 分类名」查看详情",
             "    📖 例如: 帮助 好感度",
@@ -12731,6 +12731,9 @@ class MessageHandler:
             # ========== 主菜单 ==========
             if category is None or category == "":
                 img = generator.create_main_menu(is_admin)
+                # 保存「显示序号 → 分类名」映射（create_main_menu 每次渲染都会更新），
+                # 供后续 !帮助 <序号> 正确路由（序号是动态的，会按 is_admin 变化）
+                self._帮助序号映射 = dict(getattr(generator, "_序号映射", {}) or {})
                 filepath = generator.save_to_temp(img)
                 if filepath:
                     result = await self._send_help_image_async(message_type, user_id, group_id, filepath)
@@ -12739,7 +12742,22 @@ class MessageHandler:
                     return None
                 return self._get_text_help(message_type, user_id, group_id)
             
-            category_str = str(category).lower()
+            # ===== 动态序号翻译：把纯数字序号换成对应分类名 =====
+            _cat_raw = str(category).strip()
+            _map = getattr(self, "_帮助序号映射", None) or {}
+            if not _map:
+                # 未建立映射时，按当前 is_admin 现场构建一次
+                try:
+                    generator.create_main_menu(is_admin)
+                    self._帮助序号映射 = dict(getattr(generator, "_序号映射", {}) or {})
+                    _map = self._帮助序号映射
+                except Exception:
+                    _map = {}
+            if _cat_raw.isdigit() and _cat_raw in _map:
+                _cat_raw = _map[_cat_raw]
+                print(f"[帮助] 序号 {category} → 分类「{_cat_raw}」")
+            
+            category_str = _cat_raw.lower()
             
             # ========== 1. 基础功能 ==========
             if category_str in ["1", "基础", "基础功能"]:
