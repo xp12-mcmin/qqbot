@@ -12693,27 +12693,30 @@ class MessageHandler:
     def _get_text_help(self, message_type: str, user_id: str, group_id: str) -> Dict:
         """发送文本帮助（备用方案）"""
         is_admin = self.admin_manager.is_admin(user_id)
-        
-        help_text = """📌 云朵 机器人帮助菜单
 
-    1️⃣ 基础功能   2️⃣ 打卡系统
-    3️⃣ 防撤回系统 4️⃣ 好感度系统
-    5️⃣ AI性格系统 6️⃣ 阴阳库
-    7️⃣ 黑名单管理 8️⃣ 联网搜索
-    9️⃣ 抽签系统   1️⃣0️⃣ 入群欢迎
-    1️⃣1️⃣ 婚姻系统   1️⃣2️⃣ 改名功能
-    1️⃣3️⃣ 点歌功能   1️⃣4️⃣ AI绘画
-    1️⃣7️⃣ B站视频
-    1️⃣8️⃣ B站自动解析
-    1️⃣9️⃣ AI性格培养
-    """
+        # 按序号顺序输出：1→14，管理员专属 15/16 插在中间，再到 17→19
+        _行 = [
+            "📌 云朵 机器人帮助菜单",
+            "",
+            "    1️⃣ 基础功能     2️⃣ 打卡系统",
+            "    3️⃣ 防撤回系统   4️⃣ 好感度系统",
+            "    5️⃣ AI性格系统   6️⃣ 阴阳库",
+            "    7️⃣ 黑名单管理   8️⃣ 联网搜索",
+            "    9️⃣ 抽签系统     1️⃣0️⃣ 入群欢迎",
+            "    1️⃣1️⃣ 婚姻系统   1️⃣2️⃣ 改名功能",
+            "    1️⃣3️⃣ 点歌功能   1️⃣4️⃣ AI绘画",
+        ]
         if is_admin:
-            help_text += "1️⃣5️⃣ 管理员命令\n1️⃣6️⃣ 其他功能\n"
-        
-        help_text += """
-    💡 发送「帮助 分类名」查看详情
-    📖 例如: 帮助 好感度"""
-        
+            _行.append("    1️⃣5️⃣ 管理员命令   1️⃣6️⃣ 其他功能")
+        _行.extend([
+            "    1️⃣7️⃣ B站视频",
+            "    1️⃣8️⃣ B站自动解析",
+            "    1️⃣9️⃣ AI性格培养",
+            "",
+            "    💡 发送「帮助 分类名」查看详情",
+            "    📖 例如: 帮助 好感度",
+        ])
+        help_text = "\n".join(_行)
         return self._create_reply(message_type, user_id, group_id, help_text)
     async def _get_help_reply(self, user_id: str, message_type: str, group_id: str, category: str = None) -> Dict:
         """获取帮助信息 - 图片版（统一使用文件路径）"""
