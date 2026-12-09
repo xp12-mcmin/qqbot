@@ -60,7 +60,43 @@ BOT_QQ = CONFIG.get("QQ_OFFICIAL_BOT_QQ") or ""
 # - SimpleBlacklist.ban_user / _clean_default_admins 用它做"不可封禁"保护
 # - !unban / !解封 用它做"解封权限锁死"：只有下面这些号能解封
 # 开发者如需手动解封，请直接编辑本地 data/blacklist.json 删除对应记录。
-DEFAULT_ADMINS = {"2839325731", "3280406098", "119506158414", "572609394913"}
+# ==================== 【权限体系】分级权限控制（全项目统一入口） ====================
+# 分级：L0 普通用户 < L1 群管(admin/owner) < L2 群主(owner) < L3 超级管理员
+# 所有判定统一走 permissions.check_permission()，见 permissions.py
+try:
+    import permissions as _perm
+    _perm.加载超管()
+    DEFAULT_ADMINS = set(_perm.取超管集合())   # 硬编码 ∪ config.json 的 DEFAULT_ADMINS
+    print(f"[权限] ✅ 权限体系已加载，超级管理员 {len(DEFAULT_ADMINS)} 位")
+except Exception as _e_perm:
+    print(f"[权限] ⚠️ 权限模块加载失败，回退硬编码: {_e_perm}")
+    DEFAULT_ADMINS = {"2839325731", "3280406098", "119506158414", "572609394913"}
+
+
+async def _鉴权(author_data, require_owner: bool = False) -> bool:
+    """主程序内部统一鉴权包装：把事件 sender 适配成官方 author 结构后调用 permissions。"""
+    try:
+        if not isinstance(author_data, dict):
+            return False
+        if author_data.get("member_role") or author_data.get("role"):
+            return await _perm.check_permission(author_data, require_owner=require_owner)
+        _适配 = {
+            "member_openid": author_data.get("user_id") or author_data.get("id") or "",
+            "member_role": author_data.get("role") or "",
+            "user_id": author_data.get("user_id") or "",
+        }
+        return await _perm.check_permission(_适配, require_owner=require_owner)
+    except Exception as _e:
+        print(f"[权限] ⚠️ _鉴权 异常: {_e}")
+        return False
+
+
+async def _是超管(user_id) -> bool:
+    """判断是否为超级管理员（QQ号、假QQ、openid 均可识别）。"""
+    try:
+        return _perm.是超管(user_id)
+    except Exception:
+        return str(user_id) in DEFAULT_ADMINS
 
 # ========== 启动前清理旧连接/会话缓存（防止旧号会话被复用） ==========
 def _clear_old_session_cache():
@@ -4783,6 +4819,36 @@ class MessageHandler:
             print(f"[权限] 异常: {e}")
             return "unknown"
 
+    async def _鉴权防人机(self, author_data, user_id=None, group_openid=None) -> bool:
+        """防人机验证专用鉴权：群主 / 群管理员 / 默认管理员 / AI管理员 均可操作。
+
+        · L3 默认管理员(DEFAULT_ADMINS) → 全局放行
+        · AI管理员(AdminManager)        → 放行
+        · 群主 / 群管理员(member_role)  → 放行（只能作用于本群）
+        """
+        try:
+            _a = dict(author_data or {})
+            if user_id is not None:
+                _a.setdefault("user_id", user_id)
+            # ① 默认管理员
+            try:
+                if _perm.是超管(_a.get("member_openid"), _a.get("user_id"), user_id):
+                    return True
+            except Exception:
+                if str(user_id) in DEFAULT_ADMINS:
+                    return True
+            # ② AI 管理员
+            try:
+                if user_id is not None and self.admin_manager and self.admin_manager.is_admin(str(user_id)):
+                    return True
+            except Exception:
+                pass
+            # ③ 群主 / 群管理员
+            return await _鉴权(_a, require_owner=False, group_openid=group_openid)
+        except Exception as _e:
+            print(f"[权限] ⚠️ _鉴权防人机 异常: {_e}")
+            return False
+
     async def check_group_admin_permission(self, user_id: str, group_id: int) -> bool:
         """检查用户是否有群管理权限（群主/群管理员/AI管理员）"""
         # AI管理员直接通过
@@ -7978,22 +8044,46 @@ class MessageHandler:
         except Exception:
             _cur_group_openid = ""
 
-        # ---- 群管申请 ----
-        if text_lower in ("!申请ai性格培养", "！申请ai性格培养", "申请ai性格培养"):
-            # 群管判定：官方 author.member_role（owner=群主 / admin=管理员），或开发者本人
-            _role = ""
+        # ========== 【权限体系】获取 openid（纯查询，绝无提权后门）==========
+        # 安全设计：
+        #   · 群聊场景 → 绝不回复真实 ID，只提示私聊获取（保护隐私 + 防止群里被冒用）
+        #   · 私聊场景 → 返回用户自己的 ID，并提示手动填 config.json
+        #   · **任何情况都不写 config.json**，加管理员必须开发者手动操作
+        if text_lower in ("!获取openid", "！获取openid", "获取openid", "!获取id", "！获取id",
+                          "!我的id", "！我的id", "!获取管理权限", "！获取管理权限", "获取管理权限"):
             try:
-                _role = str(((raw_message_data or {}).get("sender") or {}).get("role", "") or "").lower()
-            except Exception:
-                _role = ""
-            _是群管 = _role in ("owner", "admin") or is_admin or str(user_id) in DEFAULT_ADMINS
-            if not _是群管:
+                # ===== 群聊：拒绝泄露 ID =====
+                if message_type == "group":
+                    print(f"[权限] 🔒 群聊中拒绝泄露 openid（用户={user_id} 群={group_id}）")
+                    return self._create_reply(message_type, user_id, group_id,
+                        "☁️ 为保护隐私，请私聊我发送 /获取openid 获取您的 ID。")
+
+                # ===== 私聊：返回自己的 ID（只读）=====
+                _real_openid = (raw_message_data or {}).get("_official_user_openid") or ""
+                _映射码 = _real_openid or str(user_id)
+                print(f"[权限] 🔍 私聊查询身份: openid={_real_openid or '-'} fake={user_id}")
+                return self._create_reply(message_type, user_id, group_id,
+                    f"您的专属 ID 是：\n{_映射码}\n\n"
+                    f"👉 如需获取超级管理员权限，请打开 config.json，"
+                    f"将此 ID 填入 DEFAULT_ADMINS 列表，保存并重启机器人。")
+            except Exception as e:
+                print(f"[权限] 获取openid异常: {e}")
+                return self._create_reply(message_type, user_id, group_id, "❌ 查询失败")
+
+        # ---- 群管申请培养（L1/L2：群主或群管）----
+        if text_lower in ("!申请ai性格培养", "！申请ai性格培养", "申请ai性格培养",
+                          "!申请培养", "！申请培养", "申请培养"):
+            _作者 = dict((raw_message_data or {}).get("sender") or {})
+            _作者.setdefault("user_id", user_id)
+            # require_owner=False → 群主/群管均可
+            if not await _鉴权(_作者, require_owner=False, group_openid=_cur_group_openid):
                 return self._create_reply(message_type, user_id, group_id,
                     "❌ 权限不足，只有群管才能申请")
             try:
-                import ai培养 as _ai培养
-                _回复 = _ai培养.提交申请(_cur_group_openid)
-                # 把审批通知推给开发者（DEFAULT_ADMINS 私聊）
+                import permissions as _p3
+                if not _cur_group_openid:
+                    return self._create_reply(message_type, user_id, group_id, "❌ 无法识别本群 openid")
+                _回复 = await _p3.提交培养申请(_cur_group_openid)
                 if _回复.startswith("☁️ 申请已提交，"):
                     self._通知开发者培养申请(_cur_group_openid, group_id, raw_message_data)
                 return self._create_reply(message_type, user_id, group_id, _回复)
@@ -8001,28 +8091,34 @@ class MessageHandler:
                 print(f"[AI培养] 申请异常: {e}")
                 return self._create_reply(message_type, user_id, group_id, "❌ 申请失败，请稍后重试")
 
-        # ---- 开发者同意 ----
-        if text_lower in ("!同意ai培养", "！同意ai培养", "同意ai培养"):
-            if str(user_id) not in DEFAULT_ADMINS:
+        # ---- 超管同意培养（L3：仅超级管理员）----
+        if text_lower in ("!同意ai培养", "！同意ai培养", "同意ai培养",
+                          "!同意培养", "！同意培养", "同意培养"):
+            _作者 = dict((raw_message_data or {}).get("sender") or {})
+            _作者.setdefault("user_id", user_id)
+            if not await _是超管(_作者.get("member_openid") or user_id):
                 return self._create_reply(message_type, user_id, group_id,
-                    "❌ 权限不足：只有开发者才能审批")
+                    "❌ 权限不足：只有超级管理员才能审批培养申请")
             try:
-                import ai培养 as _ai培养
+                import permissions as _p4
                 return self._create_reply(message_type, user_id, group_id,
-                    _ai培养.审批通过(_cur_group_openid))
+                    await _p4.审批培养(_cur_group_openid, True))
             except Exception as e:
                 print(f"[AI培养] 审批通过异常: {e}")
                 return self._create_reply(message_type, user_id, group_id, "❌ 审批失败")
 
-        # ---- 开发者拒绝 ----
-        if text_lower in ("!拒绝ai培养", "！拒绝ai培养", "拒绝ai培养"):
-            if str(user_id) not in DEFAULT_ADMINS:
+        # ---- 超管拒绝培养（L3：仅超级管理员）----
+        if text_lower in ("!拒绝ai培养", "！拒绝ai培养", "拒绝ai培养",
+                          "!拒绝培养", "！拒绝培养", "拒绝培养"):
+            _作者 = dict((raw_message_data or {}).get("sender") or {})
+            _作者.setdefault("user_id", user_id)
+            if not await _是超管(_作者.get("member_openid") or user_id):
                 return self._create_reply(message_type, user_id, group_id,
-                    "❌ 权限不足：只有开发者才能审批")
+                    "❌ 权限不足：只有超级管理员才能审批培养申请")
             try:
-                import ai培养 as _ai培养
+                import permissions as _p5
                 return self._create_reply(message_type, user_id, group_id,
-                    _ai培养.审批拒绝(_cur_group_openid))
+                    await _p5.审批培养(_cur_group_openid, False))
             except Exception as e:
                 print(f"[AI培养] 审批拒绝异常: {e}")
                 return self._create_reply(message_type, user_id, group_id, "❌ 操作失败")
@@ -9158,8 +9254,14 @@ class MessageHandler:
                 return self._create_reply(message_type, user_id, group_id, 
                     f"当前欢迎开关: {'开启' if self.welcome_config.get('enabled', True) else '关闭'}\n使用: !欢迎开关 开/关")
         
-        # 开启本群欢迎
+        # 开启本群欢迎（仅群主）
         if text_lower in ["!开启欢迎", "！开启欢迎"]:
+            _作者 = (raw_message_data or {}).get("sender") or {}
+            _作者2 = dict(_作者)
+            _作者2.setdefault("user_id", user_id)
+            if not await _鉴权(_作者2, require_owner=True):
+                return self._create_reply(message_type, user_id, group_id,
+                    "❌ 权限不足：只有群主才能开启入群欢迎")
             group_id_str = str(group_id)
             if group_id_str not in self.welcome_config["groups"]:
                 self.welcome_config["groups"][group_id_str] = {}
@@ -9167,8 +9269,14 @@ class MessageHandler:
             self._save_welcome_config()
             return self._create_reply(message_type, user_id, group_id, "✅ 本群入群欢迎已开启")
         
-        # 关闭本群欢迎
+        # 关闭本群欢迎（仅群主）
         if text_lower in ["!关闭欢迎", "！关闭欢迎"]:
+            _作者 = (raw_message_data or {}).get("sender") or {}
+            _作者2 = dict(_作者)
+            _作者2.setdefault("user_id", user_id)
+            if not await _鉴权(_作者2, require_owner=True):
+                return self._create_reply(message_type, user_id, group_id,
+                    "❌ 权限不足：只有群主才能关闭入群欢迎")
             group_id_str = str(group_id)
             if group_id_str not in self.welcome_config["groups"]:
                 self.welcome_config["groups"][group_id_str] = {}
@@ -9902,21 +10010,50 @@ class MessageHandler:
             parts = text.split()
             if len(parts) >= 2:
                 return self._create_reply(message_type, user_id, group_id, f"打卡时间已更新为 {parts[1]}")
+        # ========== 【权限体系】防人机验证开关（仅群主） ==========
+        if text_lower in ("!开启防人机", "！开启防人机", "!关闭防人机", "！关闭防人机"):
+            if message_type != "group":
+                return self._create_reply(message_type, user_id, group_id, "❌ 该命令只能在群聊中使用")
+            _作者 = dict((raw_message_data or {}).get("sender") or {})
+            _作者.setdefault("user_id", user_id)
+            if not _cur_group_openid:
+                return self._create_reply(message_type, user_id, group_id, "❌ 无法识别本群 openid，请稍后重试")
+            if not await self._鉴权防人机(_作者, user_id=user_id, group_openid=_cur_group_openid):
+                return self._create_reply(message_type, user_id, group_id,
+                    "❌ 权限不足：只有群主、群管、管理员才能开关防人机验证")
+            _开 = text_lower.startswith(("!开启防人机", "！开启防人机"))
+            try:
+                import permissions as _perm2
+                _ok = await _perm2.写群配置(_cur_group_openid, "anti_bot", _开)
+                if _ok:
+                    # 兼容旧模块 group_audit 的读取
+                    if hasattr(self, "group_audit") and self.group_audit:
+                        try:
+                            self.group_audit.set_anti_bot(_cur_group_openid, _开)
+                        except Exception:
+                            pass
+                    print(f"[权限] 防人机 {'开启' if _开 else '关闭'}: group={_cur_group_openid} by={user_id}")
+                    if _开:
+                        return self._create_reply(message_type, user_id, group_id,
+                            "☁️ 防人机验证已开启，新进群需点击按钮解禁。")
+                    return self._create_reply(message_type, user_id, group_id,
+                        "☁️ 防人机验证已关闭，恢复自由发言。")
+            except Exception as _e:
+                print(f"[权限] 防人机开关异常: {_e}")
+            return self._create_reply(message_type, user_id, group_id, "❌ 保存失败，请稍后重试")
+
         # ========== 进群审核管理 ==========
         if text_lower.startswith(("!审核", "！审核")):
             # ===== 防人机验证：群主/管理员/开发者均可操作（独立于 AI 管理员体系）=====
             _audit_parts = text.split()
             _is_antib = (len(_audit_parts) >= 2 and _audit_parts[1] in ("防人机", "防人机验证"))
             if _is_antib:
-                _role_a = ""
-                try:
-                    _role_a = str(((raw_message_data or {}).get("sender") or {}).get("role", "") or "").lower()
-                except Exception:
-                    _role_a = ""
-                _是群管_a = _role_a in ("owner", "admin") or str(user_id) in DEFAULT_ADMINS
-                if not _是群管_a:
-                    print(f"[防人机] 🚫 无权操作（用户={user_id} role={_role_a or '未知'}）")
-                    return self._create_reply(message_type, user_id, group_id, "❌ 无权操作")
+                _作者_a = dict((raw_message_data or {}).get("sender") or {})
+                _作者_a.setdefault("user_id", user_id)
+                if not await self._鉴权防人机(_作者_a, user_id=user_id, group_openid=_cur_group_openid):
+                    print(f"[防人机] 🚫 无权操作（用户={user_id}）")
+                    return self._create_reply(message_type, user_id, group_id,
+                        "❌ 权限不足：只有群主、群管、管理员才能开关防人机验证")
                 if not hasattr(self, 'group_audit') or not self.group_audit:
                     return self._create_reply(message_type, user_id, group_id, "❌ 进群审核模块未初始化")
                 if len(_audit_parts) < 3:
@@ -17569,6 +17706,14 @@ def main():
     # ===== 读取 config.json（若不存在则为空） =====
     if not CONFIG:
         load_config()
+
+    # ===== 【权限防呆】启动最开始：未配置自己的管理员时，红色提示并阻塞 10 秒 =====
+    try:
+        import permissions as _perm_boot
+        import asyncio as _aio_boot
+        _aio_boot.run(_perm_boot.启动防呆检查())
+    except Exception as _e_boot:
+        print(f"[防呆] 启动检查异常: {_e_boot}")
 
     # ===== 判断是否为开发者热重载模式（读取 config.json，兼容旧环境变量） =====
     is_dev = str(CONFIG.get("DEV_MODE", "") or os.environ.get("DEV_MODE", "")) == "1"
