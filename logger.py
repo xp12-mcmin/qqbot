@@ -93,6 +93,134 @@ except Exception as _e:
     print(f"[logger] 控制台 Handler 初始化失败: {_e}")
 
 
+# ==================== 群消息专用日志（独立文件） ====================
+# 只记录：群号 + 发送者 + 消息内容（含完整图片/文件/视频链接），不落控制台
+群消息日志路径 = os.path.join(os.path.dirname(日志路径), "group_messages.log")
+
+_群消息logger = logging.getLogger("云朵.群消息")
+_群消息logger.setLevel(logging.INFO)
+_群消息logger.propagate = False   # 不冒泡到主 logger，避免进 bot_runtime.log
+try:
+    _群消息Handler = logging.handlers.RotatingFileHandler(
+        群消息日志路径, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
+    )
+    _群消息Handler.setLevel(logging.INFO)
+    # 单行格式，便于 grep / 统计分析
+    _群消息Handler.setFormatter(logging.Formatter(
+        "%(asctime)s | %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
+    ))
+    _群消息logger.addHandler(_群消息Handler)
+except Exception as _e:
+    print(f"[logger] 群消息日志 Handler 初始化失败: {_e}")
+
+
+def 展开消息内容(内容) -> str:
+    """把消息内容（CQ 码字符串 或 OneBot 段数组）展开成可读文本，保留完整链接。
+
+    · 段数组：[{"type":"image","data":{"url":...}}] → "[图片] https://..."
+    · CQ 字符串：[CQ:image,file=x,url=https://...] → "[图片] https://..."
+    """
+    try:
+        import re as _re
+
+        # ===== 段数组 =====
+        if isinstance(内容, list):
+            _parts = []
+            for _seg in 内容:
+                if not isinstance(_seg, dict):
+                    if isinstance(_seg, str):
+                        _parts.append(_seg)
+                    continue
+                _ty = str(_seg.get("type", ""))
+                _d = _seg.get("data", {}) or {}
+                if _ty == "text":
+                    _parts.append(str(_d.get("text", "")))
+                elif _ty == "at":
+                    _q = _d.get("qq") or _d.get("user_id") or ""
+                    _parts.append(f"@{_q}" if _q else "@")
+                elif _ty == "image":
+                    _u = str(_d.get("url") or _d.get("file") or "")
+                    if _u.startswith("data:"):
+                        _parts.append(f"[图片] <base64 数据，长度 {len(_u)}>")
+                    elif _u:
+                        _parts.append(f"[图片] {_u}")
+                    else:
+                        _parts.append("[图片]")
+                elif _ty in ("file",):
+                    _u = str(_d.get("url") or _d.get("file") or "")
+                    _n = str(_d.get("name") or _d.get("file_name") or "")
+                    _parts.append(f"[文件] {_u or _n}" if (_u or _n) else "[文件]")
+                elif _ty in ("video",):
+                    _u = str(_d.get("url") or _d.get("file") or "")
+                    _parts.append(f"[视频] {_u}" if _u else "[视频]")
+                elif _ty in ("record",):
+                    _u = str(_d.get("url") or _d.get("file") or "")
+                    _parts.append(f"[语音] {_u}" if _u else "[语音]")
+                elif _ty == "face":
+                    _parts.append("[表情]")
+                elif _ty == "reply":
+                    pass
+                else:
+                    _parts.append(f"[{_ty}]")
+            return "".join(_parts).replace("\r", " ").replace("\n", " \\n ").strip()
+
+        # ===== CQ 码字符串 =====
+        _t = str(内容 or "")
+
+        def _展开(m):
+            _全 = m.group(0)
+            _类型 = m.group(1)
+            _mu = _re.search(r'[,]url=([^,\]]+)', _全)
+            _url = _mu.group(1) if _mu else ""
+            _mf = _re.search(r'file=([^,\]]+)', _全)
+            _file = _mf.group(1) if _mf else ""
+            _链接 = _url or _file
+
+            if _类型 == "image":
+                _tag = "[图片]"
+            elif _类型 == "file":
+                _tag = "[文件]"
+            elif _类型 == "video":
+                _tag = "[视频]"
+            elif _类型 == "record":
+                _tag = "[语音]"
+            elif _类型 == "at":
+                _mq = _re.search(r'qq=([^,\]]+)', _全)
+                return f"@{_mq.group(1)}" if _mq else "@"
+            elif _类型 == "face":
+                return "[表情]"
+            elif _类型 == "reply":
+                return ""
+            else:
+                _tag = f"[{_类型}]"
+
+            if not _链接:
+                return _tag
+            if _链接.startswith("data:"):
+                return f"{_tag} <base64 数据，长度 {len(_链接)}>"
+            return f"{_tag} {_链接}"
+
+        _t = _re.sub(r'\[CQ:([a-zA-Z_]+)((?:,[^\]]*)?)\]', _展开, _t)
+        return _t.replace("\r", " ").replace("\n", " \\n ").strip()
+    except Exception as _e:
+        print(f"[logger] 展开消息内容失败: {_e}")
+        return str(内容 or "")[:200]
+
+
+def 群消息日志(群号, 发送者: str, 内容) -> None:
+    """记录一条群消息到 data/logs/group_messages.log。
+
+    格式：时间 | 群号 | 发送者 | 内容（含完整图片/文件/视频链接）
+    """
+    try:
+        _t = 展开消息内容(内容)
+        if not _t:
+            _t = "（空消息）"
+        _群消息logger.info(f"群={群号} | 发送者={发送者} | 内容={_t}")
+    except Exception as _e:
+        print(f"[logger] 群消息日志写入失败: {_e}")
+
+
 # ==================== 中文便捷接口 ====================
 def 信息(msg: str) -> None:
     """INFO（绿色）。"""

@@ -7347,6 +7347,14 @@ class MessageHandler:
                     display_message = str(raw_msg) if raw_msg else ""
                 
                 print(ColoredLogger.format_group_message(str(group_id), str(user_id), nickname, display_message))
+                # ===== 群消息日志（写入 data/logs/group_messages.log，保留完整图片/文件/视频链接）=====
+                try:
+                    from logger import 群消息日志 as _群消息日志
+                    # 优先用原始 message（含完整 CQ 码/段数组），拿不到再用 display_message
+                    _raw_for_log = data.get("message") or data.get("raw_message") or display_message
+                    _群消息日志(str(group_id), f"{nickname}({user_id})", _raw_for_log)
+                except Exception as _e_lg:
+                    pass
             
             elif message_type == "private":
                 sender_info = data.get("sender", {})
@@ -14227,6 +14235,13 @@ async def handle_message_event(websocket, handler, data, bot_self_id):
         print(ColoredLogger.format_private_message(user_id, nickname, display_message))
     else:
         print(ColoredLogger.format_group_message(group_id, user_id, nickname, display_message))
+        # ===== 群消息日志（保留完整图片/文件/视频链接）=====
+        try:
+            from logger import 群消息日志 as _群消息日志
+            _raw_for_log = data.get("message") or data.get("raw_message") or display_message
+            _群消息日志(str(group_id), f"{nickname}({user_id})", _raw_for_log)
+        except Exception:
+            pass
     
     # 处理消息
     reply = await handler.handle_message(data)
@@ -16715,6 +16730,13 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                                         _log_nick = (onebot.get("sender") or {}).get("nickname", "") or _log_uid
                                         _log_text = onebot.get("message", "")
                                         print(ColoredLogger.format_group_message(_log_gid, _log_uid, _log_nick, _log_text))
+                                        # ===== 群消息日志（保留完整图片/文件/视频链接）=====
+                                        try:
+                                            from logger import 群消息日志 as _群消息日志
+                                            _raw_for_log = onebot.get("message") or onebot.get("raw_message") or _log_text
+                                            _群消息日志(_log_gid, f"{_log_nick}({_log_uid})", _raw_for_log)
+                                        except Exception:
+                                            pass
                                     except Exception:
                                         pass
                                     # ② 记录防撤回
@@ -17116,6 +17138,13 @@ async def poll_adapter(handler):
                                     _log_nick = (data.get("sender") or {}).get("nickname", "") or _log_uid
                                     _log_text = data.get("message", "")
                                     print(ColoredLogger.format_group_message(_log_gid, _log_uid, _log_nick, _log_text))
+                                    # ===== 群消息日志（保留完整图片/文件/视频链接）=====
+                                    try:
+                                        from logger import 群消息日志 as _群消息日志
+                                        _raw_for_log = data.get("message") or data.get("raw_message") or _log_text
+                                        _群消息日志(_log_gid, f"{_log_nick}({_log_uid})", _raw_for_log)
+                                    except Exception:
+                                        pass
                                 except Exception:
                                     pass
                                 # ② 记录防撤回
