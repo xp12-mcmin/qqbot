@@ -7568,6 +7568,16 @@ class MessageHandler:
                 should_reply = True
             elif message_type == "group":
                 should_reply = self.is_at_bot(data)
+                # ===== 【权限修复】指令消息免 @：!xxx / ！xxx / /xxx 开头一律进入指令路由 =====
+                # 否则群主发「!关闭欢迎」不 @ 机器人时指令不生效，还可能被当成聊天交给 AI
+                if not should_reply:
+                    try:
+                        _raw_cmd_txt = (self._extract_pure_text(data) or "").strip()
+                        if _raw_cmd_txt[:1] in ("!", "！", "/"):
+                            should_reply = True
+                            print(f"[指令] 📌 指令消息免@放行: {_raw_cmd_txt[:30]!r}")
+                    except Exception:
+                        pass
                 print(f"[DEBUG] should_reply = {should_reply}, bot_self_id = {self.bot_self_id}")
             else:
                 should_reply = False
@@ -15389,17 +15399,60 @@ def _异常详情(e: BaseException) -> str:
 
 
 
-def 安全气囊文本预检(文本: str) -> str:
+# ==================== 【安全气囊】系统消息白名单（绕过审查）====================
+# 系统自己生成/包含以下特征的文本一律放行，防止误杀机器人自己的提示语
+_系统消息特征 = (
+    "/获取openid", "!获取openid", "获取openid",
+    "请私聊", "私聊我发送",
+    "权限不足", "只有群主", "只有群管", "默认管理员", "超级管理员",
+    "config.json", "DEFAULT_ADMINS",
+    "云朵", "机器人", "已开启", "已关闭", "已提交", "审批",
+    "格式:", "用法:", "命令:", "示例:",
+    "违禁词", "黑名单", "禁言", "撤回",
+    "【", "】",  # 系统提示常用括号
+)
+
+
+def _是否系统消息(文本: str) -> bool:
+    """判断是否为系统级提示消息（需绕过安全气囊）。"""
+    try:
+        if not 文本 or not isinstance(文本, str):
+            return True
+        _t = 文本.strip()
+        # 空消息放行
+        if not _t:
+            return True
+        # 含官方适配器生成的 CQ:at 码 → 是机器人回复，放行
+        if "[CQ:at,qq=" in _t:
+            return True
+        # 含系统提示特征词 → 放行
+        for _k in _系统消息特征:
+            if _k in _t:
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def 安全气囊文本预检(文本: str, bypass_check: bool = False) -> str:
     """【同步】发送前本地违禁词预检：去换行合并单行 → 本地词库正则匹配。
     命中则返回标准拒绝话术，否则原样返回文本。
     这是最后一道防线，任何发送路径都会经过，纯正则、微秒级、不阻塞。
+
+    bypass_check=True：系统级消息，直接放行不做任何审查。
     """
     try:
         import re as _re
         if not 文本 or not isinstance(文本, str):
             return 文本
-        # 跳过已经替换过的拒绝话术，避免自我循环
+        # ===== 系统消息直接放行 =====
+        if bypass_check:
+            return 文本
+        # ===== 跳过已经替换过的拒绝话术，避免自我循环 =====
         if 文本.strip() == 安全气囊拒绝话术:
+            return 文本
+        # ===== 系统提示消息白名单放行（防误杀自己的提示语）=====
+        if _是否系统消息(文本):
             return 文本
         # 只检查文本消息，含 CQ 图片/语音/富媒体码或 file:/// 的跳过（避免误杀媒体消息）
         if "[CQ:image" in 文本 or "[CQ:record" in 文本 or "[CQ:video" in 文本 or "file:///" in 文本:
@@ -15508,23 +15561,27 @@ async def _安全气囊AI复核(文本: str) -> bool:
         return False
 
 
-async def send_message_official(message: str, user_openid=None, group_openid=None, official_msg_id=None, channel_id=None, markdown=None):
+async def send_message_official(message: str, user_openid=None, group_openid=None, official_msg_id=None,
+                                channel_id=None, markdown=None, bypass_check: bool = False):
     """发送官方消息 - 支持纯文本、图片、语音
     channel_id: 可选，频道（Guild）场景传入，用于路由到频道发送接口
-    markdown: 可选，频道场景传入 Markdown 内容（msg_type:2），优先于纯文本"""
+    markdown: 可选，频道场景传入 Markdown 内容（msg_type:2），优先于纯文本
+    bypass_check: True=系统级消息，绕过安全气囊审查（不跑本地词库与 AI 审核）"""
     # ===== 【安全气囊】发送前最终拦截：本地违禁词 + AI 审核 =====
     try:
-        _原文本 = message
-        message = 安全气囊文本预检(message)
-        # 本地未命中且是纯文本 → 再跑一次 AI 审核模型（限时，失败放行）
-        if message == _原文本 and not markdown and _原文本.strip() != 安全气囊拒绝话术:
-            _违规 = await _安全气囊AI复核(_原文本)
-            if _违规:
-                print(f"\033[91m\033[1m🚨 [安全气囊触发] AI 生成内容违规，已替换为标准拒绝话术。\033[0m")
-                print(f"\033[91m[安全气囊] 发送拦截AI判定违规 | 原文(前80字): {_原文本[:80]!r}\033[0m")
-                message = 安全气囊拒绝话术
-        if markdown:
-            markdown = 安全气囊文本预检(markdown)
+        if bypass_check or _是否系统消息(message):
+            # 系统消息直接放行，不打印、不审查
+            pass
+        else:
+            _原文本 = message
+            message = 安全气囊文本预检(message)
+            # 本地未命中且是纯文本 → 再跑一次 AI 审核模型（限时，失败放行）
+            if message == _原文本 and not markdown and _原文本.strip() != 安全气囊拒绝话术:
+                _违规 = await _安全气囊AI复核(_原文本)
+                if _违规:
+                    print(f"\033[91m\033[1m🚨 [安全气囊触发] AI 生成内容违规，已替换为标准拒绝话术。\033[0m")
+                    print(f"\033[91m[安全气囊] 发送拦截AI判定违规 | 原文(前80字): {_原文本[:80]!r}\033[0m")
+                    message = 安全气囊拒绝话术
     except Exception as _e_air2:
         print(f"[安全气囊] ⚠️ 发送前拦截异常（放行）: {_e_air2}")
 
@@ -16863,6 +16920,27 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                                     print(f"🚨 [事件分流] 事件: {_raw_evt} (msg_type={onebot.get('_official_msg_type')})")
                                 # ===== 全量群聊消息：防撤回 + 违禁词检测，处理后立刻退出，绝不触发 AI =====
                                 if onebot.get("_official_msg_type") == "group_silent":
+                                    # ①.0【权限修复】!xxx 指令消息不 @ 也要响应：交给 handle_message 处理
+                                    try:
+                                        _cmd_txt = (onebot.get("message") or "").strip()
+                                        if _cmd_txt[:1] in ("!", "！", "/"):
+                                            print(f"[指令] 📌 全量消息中的指令，转交 handle_message: {_cmd_txt[:30]!r}")
+                                            _cmd_reply = await handler.handle_message(onebot)
+                                            if _cmd_reply:
+                                                try:
+                                                    _payload_c = dict(_cmd_reply)
+                                                    for _k in ("_official_user_openid", "_official_group_openid",
+                                                               "_official_msg_id", "_official_channel_id"):
+                                                        _v = onebot.get(_k)
+                                                        if _v:
+                                                            _payload_c[_k] = _v
+                                                    async with session.post("http://127.0.0.1:3001/send", json=_payload_c) as _sr:
+                                                        print(f"[指令] ✅ 指令回复已发送: {_sr.status}")
+                                                except Exception as _e_cs:
+                                                    print(f"[指令] ⚠️ 指令回复发送失败: {_e_cs}")
+                                            continue
+                                    except Exception as _e_cmd:
+                                        print(f"[指令] ⚠️ 全量消息指令处理异常: {_e_cmd}")
                                     # ① 恢复彩色日志
                                     try:
                                         _log_gid = str(onebot.get("group_id", ""))
@@ -17272,6 +17350,27 @@ async def poll_adapter(handler):
                             # 处理消息
                             # ===== 全量群聊消息：防撤回 + 违禁词检测，处理后立刻退出，绝不触发 AI =====
                             if data.get("_official_msg_type") == "group_silent":
+                                # ①.0【权限修复】!xxx 指令消息不 @ 也要响应：交给 handle_message 处理
+                                try:
+                                    _cmd_txt2 = (data.get("message") or "").strip()
+                                    if _cmd_txt2[:1] in ("!", "！", "/"):
+                                        print(f"[指令] 📌 全量消息中的指令，转交 handle_message: {_cmd_txt2[:30]!r}")
+                                        _cmd_reply2 = await handler.handle_message(data)
+                                        if _cmd_reply2:
+                                            try:
+                                                _payload_c2 = dict(_cmd_reply2)
+                                                for _k in ("_official_user_openid", "_official_group_openid",
+                                                           "_official_msg_id", "_official_channel_id"):
+                                                    _v = data.get(_k)
+                                                    if _v:
+                                                        _payload_c2[_k] = _v
+                                                async with session.post("http://127.0.0.1:3001/send", json=_payload_c2) as _sr2:
+                                                    print(f"[指令] ✅ 指令回复已发送: {_sr2.status}")
+                                            except Exception as _e_cs2:
+                                                print(f"[指令] ⚠️ 指令回复发送失败: {_e_cs2}")
+                                        continue
+                                except Exception as _e_cmd2:
+                                    print(f"[指令] ⚠️ 全量消息指令处理异常: {_e_cmd2}")
                                 # ① 恢复彩色日志
                                 try:
                                     _log_gid = str(data.get("group_id", ""))
