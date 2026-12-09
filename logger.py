@@ -207,15 +207,53 @@ def 展开消息内容(内容) -> str:
         return str(内容 or "")[:200]
 
 
-def 群消息日志(群号, 发送者: str, 内容) -> None:
+def 群消息日志(群号, 发送者: str, 内容, 附件=None) -> None:
     """记录一条群消息到 data/logs/group_messages.log。
 
     格式：时间 | 群号 | 发送者 | 内容（含完整图片/文件/视频链接）
+    附件：官方模式 attachments 数组（图片/文件/视频的真实链接在这里，不在 content 里）
     """
     try:
         _t = 展开消息内容(内容)
+
+        # ===== 官方 mode：从 attachments 补全媒体链接（content 里只有 <faceType=..> 之类占位）=====
+        _媒体段 = []
+        try:
+            if isinstance(附件, list):
+                for _att in 附件:
+                    if not isinstance(_att, dict):
+                        continue
+                    _ct = str(_att.get("content_type", "") or "")
+                    _url = str(_att.get("url", "") or "")
+                    _fname = str(_att.get("filename", "") or "")
+                    if not _url:
+                        continue
+                    # 只保留 http(s) 链接（掉线/失效的除外）
+                    if _ct.startswith("image/"):
+                        _类型 = "图片"
+                    elif _ct.startswith("video/"):
+                        _类型 = "视频"
+                    elif _ct in ("voice", "audio/"):
+                        _类型 = "语音"
+                    elif _ct == "file" or _fname:
+                        _类型 = "文件"
+                    else:
+                        _类型 = "附件"
+                    _媒体段.append(f"[{_类型}] {_url}")
+        except Exception:
+            pass
+
+        # 去掉内容里的空占位（如只剩 faceType 标签 → 视为空）
+        import re as _re2
+        _纯 = _re2.sub(r'<[^>]+>', '', _t).strip()
+        if not _纯 and _媒体段:
+            _t = ""
+        if _媒体段:
+            _尾 = " ".join(_媒体段)
+            _t = f"{_t} {_尾}".strip() if _t else _尾
         if not _t:
             _t = "（空消息）"
+
         _群消息logger.info(f"群={群号} | 发送者={发送者} | 内容={_t}")
     except Exception as _e:
         print(f"[logger] 群消息日志写入失败: {_e}")
