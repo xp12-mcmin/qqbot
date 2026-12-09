@@ -14,38 +14,24 @@ from typing import Optional
 
 # ==================== 授权验证 ====================
 def _verify_module():
-    """验证模块授权"""
+    """验证模块授权（静默，仅失败时报错）"""
     module_name = "spam_detector"
-    
     try:
         license_key = getattr(builtins, 'XP12_LICENSE_KEY', '')
-        print(f"[调试] 从 builtins 读取密钥: {license_key}")
-    except Exception as e:
-        print(f"[调试] 读取 builtins 异常: {e}")
-        license_key = ''
-    
-    expected_key = ''
-    try:
+        expected_key = ''
         if os.path.exists("data/.module_license"):
             with open("data/.module_license", "r") as f:
-                data = json.load(f)
-                expected_key = data.get("license_key", '')
-                print(f"[调试] 从文件读取密钥: {expected_key}")
-    except Exception as e:
-        print(f"[调试] 读取文件异常: {e}")
-        pass
-    
-    print(f"[调试] 对比: license_key={license_key}, expected_key={expected_key}")
-    
-    if license_key != expected_key or not expected_key:
-        print(f"❌ 模块 [{module_name}] 授权失败！")
-        print(f"   请通过主程序调用本模块")
+                expected_key = json.load(f).get("license_key", '')
+        if license_key != expected_key or not expected_key:
+            print(f"❌ 模块 [{module_name}] 授权失败！请通过主程序调用本模块")
+            sys.exit(1)
+    except SystemExit:
+        raise
+    except Exception:
+        print(f"❌ 模块 [{module_name}] 授权校验异常，请通过主程序调用本模块")
         sys.exit(1)
-    
-    print(f"✅ 模块 [{module_name}] 授权通过")
 
 _verify_module()
-
 # ==================== 正常代码 ====================
 """
 模块名：spam_detector
