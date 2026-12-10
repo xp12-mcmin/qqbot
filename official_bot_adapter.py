@@ -1486,8 +1486,11 @@ def convert_official_to_onebot(data):
                 "self_id": BOT_QQ,
                 "sender": {
                     "user_id": fake_user_id,
-                    "nickname": d.get("author", {}).get("username", "")
+                    "nickname": d.get("author", {}).get("username", ""),
+                    # 官方 author.member_role: member=普通成员, admin=管理员, owner=群主
+                    "role": (d.get("author", {}) or {}).get("member_role", "") or "member"
                 },
+                "_member_role": (d.get("author", {}) or {}).get("member_role", "") or "member",
                 "_official_user_openid": user_openid,
                 "_official_group_openid": group_openid,
                 "_official_msg_id": msg_id,
@@ -1611,6 +1614,7 @@ def convert_official_to_onebot(data):
                     # 官方 author.member_role: member=普通成员, admin=管理员, owner=群主
                     "role": author.get("member_role", "") or "member"
                 },
+                "_member_role": author.get("member_role", "") or "member",
                 "_official_user_openid": member_openid,
                 "_official_group_openid": group_openid,
                 "_official_msg_id": msg_id,

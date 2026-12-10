@@ -73,19 +73,26 @@ except Exception as _e_perm:
     DEFAULT_ADMINS = {"2839325731", "3280406098", "119506158414", "572609394913"}
 
 
-async def _鉴权(author_data, require_owner: bool = False) -> bool:
-    """主程序内部统一鉴权包装：把事件 sender 适配成官方 author 结构后调用 permissions。"""
+async def _鉴权(author_data, require_owner: bool = False, group_openid: str = None,
+                user_id=None) -> bool:
+    """主程序内部统一鉴权包装：兼容官方 author / 内部 sender / 顶层 _member_role 三种结构。"""
     try:
-        if not isinstance(author_data, dict):
-            return False
-        if author_data.get("member_role") or author_data.get("role"):
-            return await _perm.check_permission(author_data, require_owner=require_owner)
-        _适配 = {
-            "member_openid": author_data.get("user_id") or author_data.get("id") or "",
-            "member_role": author_data.get("role") or "",
-            "user_id": author_data.get("user_id") or "",
-        }
-        return await _perm.check_permission(_适配, require_owner=require_owner)
+        if isinstance(author_data, dict):
+            # 优先：顶层 _member_role（适配器透传），其次 sender.role / author.member_role
+            _role = (author_data.get("_member_role")
+                     or author_data.get("member_role")
+                     or author_data.get("role") or "")
+            _openid = (author_data.get("_official_user_openid")
+                       or author_data.get("member_openid")
+                       or author_data.get("id")
+                       or author_data.get("user_openid") or "")
+            _uid = user_id if user_id is not None else author_data.get("user_id")
+            return await _perm.check_permission(
+                author_data, require_owner=require_owner,
+                group_openid=group_openid, user_id=_uid, member_role=_role or None)
+        # 非 dict：只按 user_id 判超管
+        return await _perm.check_permission(None, require_owner=require_owner,
+                                            group_openid=group_openid, user_id=user_id)
     except Exception as _e:
         print(f"[权限] ⚠️ _鉴权 异常: {_e}")
         return False
@@ -8047,6 +8054,14 @@ class MessageHandler:
 
             _作者_兜底 = dict((raw_message_data or {}).get("sender") or {})
             _作者_兜底.setdefault("user_id", user_id)
+            # ===== 显式取出 member_role（适配器有时只放顶层 _member_role，sender.role 可能缺失）=====
+            _role_兜底 = str(
+                (raw_message_data or {}).get("_member_role")
+                or _作者_兜底.get("role")
+                or _作者_兜底.get("member_role")
+                or ""
+            ).strip().lower()
+            print(f"[权限] 🔍 开关欢迎鉴权: user={user_id} role={_role_兜底 or '（空）'}")
             _gid_open_兜底 = ""
             try:
                 _gid_open_兜底 = (raw_message_data or {}).get("_official_group_openid") or ""
@@ -8060,12 +8075,16 @@ class MessageHandler:
             try:
                 import permissions as _pb
                 _有权限_兜底 = await _pb.check_permission(
-                    _作者_兜底, require_owner=True, group_openid=_gid_open_兜底 or None)
+                    _作者_兜底, require_owner=True,
+                    group_openid=_gid_open_兜底 or None,
+                    user_id=user_id, member_role=_role_兜底)
             except Exception as _e_pb:
                 print(f"[权限] ⚠️ 兜底鉴权异常: {_e_pb}")
 
             if not _有权限_兜底:
-                print(f"[权限] 🚫 开关欢迎权限不足: user={user_id}")
+                print(f"[权限] 🚫 开关欢迎权限不足: user={user_id} member_role={repr(_role_兜底)} "
+                      f"openid={_作者_兜底.get('member_openid') or _作者_兜底.get('id') or '-'} "
+                      f"in_admins={str(user_id) in DEFAULT_ADMINS}")
                 return self._create_reply(message_type, user_id, group_id,
                     "❌ 权限不足：只有群主才能开关入群欢迎")
 

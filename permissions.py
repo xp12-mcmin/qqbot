@@ -113,60 +113,56 @@ def 是超管(*候选) -> bool:
 
 
 # ==================== 核心鉴权 ====================
-async def check_permission(author_data, require_owner: bool = False,
-                           group_openid: str = None) -> bool:
+async def check_permission(author_data=None, require_owner: bool = False,
+                           group_openid: str = None,
+                           user_id=None, member_role: str = None) -> bool:
     """全项目统一鉴权入口（分级权限控制）。
 
-    author_data: 官方事件里的 d.author 字典（或内部等结构 dict）
-                 需包含 member_openid / member_role
-    require_owner: True=仅群主；False=群主或管理员
-    group_openid: 目标群 openid（超级管理员全权，群主只能管本群）
+    参数（两种用法都支持）：
+      · author_data: 官方事件 d.author 字典 / 内部 sender 字典
+      · user_id + member_role: 显式传参（推荐，避免结构体丢字段）
 
-    分级规则：
-      · L3 超级管理员（DEFAULT_ADMINS）→ **全局最高权限**，任意群、任意模块一律 True
-      · L2 群主(owner)                → 只能管理**自己所在群**，require_owner=True 才通过
-      · L1 群管(admin)                → 只能管理**自己所在群**，require_owner=False 时通过
-      · L0 普通用户(member)           → 一律 False
+    require_owner: True=仅群主；False=群主或管理员
+    group_openid: 目标群 openid（群主/群管只能管本群；超管全权）
+
+    判定：
+      L3 超级管理员(DEFAULT_ADMINS) → 无条件 True（全局最高权限）
+      L2 群主 owner + require_owner=True → True
+      L1 admin/owner + require_owner=False → True
+      L0 其余 → False
     """
     try:
-        if not isinstance(author_data, dict):
-            return False
-
-        # ① 提取身份信息（兼容多种字段名）
+        # 组织身份信息
+        _a = author_data if isinstance(author_data, dict) else {}
         _openid = str(
-            author_data.get("member_openid")
-            or author_data.get("id")
-            or author_data.get("user_openid")
-            or ""
+            (member_role is not None and user_id) or
+            _a.get("member_openid") or _a.get("id") or _a.get("user_openid") or
+            _a.get("user_id") or user_id or ""
         ).strip()
         _role = str(
-            author_data.get("member_role")
-            or author_data.get("role")
-            or ""
+            member_role if member_role is not None else
+            (_a.get("member_role") or _a.get("role") or "")
         ).strip().lower()
-        _alien_id = str(author_data.get("user_id") or "").strip()
+        _alien_id = str(user_id if user_id is not None else _a.get("user_id") or "").strip()
 
-        # ② L3 超级管理员：全局最高权限，无条件放行（不受群限制）
-        if 是超管(_openid, _alien_id):
+        # ① L3 超级管理员：全局最高权限，无条件放行
+        if 是超管(_a.get("member_openid"), _a.get("id"), _alien_id, user_id):
             return True
 
-        # ③ 群身份校验：群主/群管只能作用于本群
-        #    调用方传入 group_openid 时，要求 author 确实来自该群
+        # ② 群身份校验：群主/群管只能作用于本群
         if group_openid:
-            _作者群 = str(author_data.get("group_openid") or
-                          author_data.get("group_id") or "").strip()
+            _作者群 = str(_a.get("group_openid") or _a.get("group_id") or "").strip()
             if _作者群 and _作者群 != str(group_openid).strip():
-                # 群不匹配 → 越权，拒绝
-                return False
+                return False   # 跨群越权
 
-        # ④ 空角色直接拒绝
+        # ③ 空角色拒绝
         if not _role:
             return False
 
-        # ⑤ L2/L1 判断
+        # ④ 分级判断
         if require_owner:
-            return _role == "owner"      # 仅群主
-        return _role in ("admin", "owner")   # 群主或群管
+            return _role == "owner"
+        return _role in ("admin", "owner")
     except Exception as e:
         错误(f"[权限] check_permission 异常: {e}")
         return False
