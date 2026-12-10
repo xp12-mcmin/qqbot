@@ -105,6 +105,10 @@ async def _是超管(user_id) -> bool:
     except Exception:
         return str(user_id) in DEFAULT_ADMINS
 
+
+# ========== 版本标记（用于确认是否重启成功 / 跑的哪版代码）==========
+权限体系版本 = "perm-v3-owner-role-2026-12-10"
+
 # ========== 启动前清理旧连接/会话缓存（防止旧号会话被复用） ==========
 def _clear_old_session_cache():
     """清理旧的 openid 映射与本地会话缓存，避免旧号连接被复用"""
@@ -8044,6 +8048,26 @@ class MessageHandler:
         print(f"[命令] 收到: {text_lower}")
 
         # ============================================================
+        # 【防重复处理】同一 msg_id 的指令只处理一次（多路径转交会导致重复回复）
+        # ============================================================
+        try:
+            _msg_id_dedup = str((raw_message_data or {}).get("_official_msg_id")
+                                or (raw_message_data or {}).get("message_id") or "")
+            if _msg_id_dedup:
+                if not hasattr(self, "_已处理指令msg_id"):
+                    self._已处理指令msg_id = set()
+                if _msg_id_dedup in self._已处理指令msg_id:
+                    print(f"[命令] ⏭️ 该消息已处理过，跳过重复执行: {_msg_id_dedup[:40]}")
+                    return {"_handled": True}
+                self._已处理指令msg_id.add(_msg_id_dedup)
+                # 限长，避免内存无限增长
+                if len(self._已处理指令msg_id) > 500:
+                    self._已处理指令msg_id = set(list(self._已处理指令msg_id)[-300:])
+        except Exception as _e_dedup:
+            print(f"[命令] ⚠️ 去重检查异常: {_e_dedup}")
+
+
+        # ============================================================
         # 【权限修复·指令兜底拦截】群主/管理员 开关欢迎（最高优先级，紧贴日志打印）
         # 之前该指令会掉进 AI 聊天分支，原因是匹配分支被条件挡掉或提前返回。
         # 这里用最直接的判定：只要文本是关闭/开启欢迎，就地处理并 return。
@@ -8061,7 +8085,8 @@ class MessageHandler:
                 or _作者_兜底.get("member_role")
                 or ""
             ).strip().lower()
-            print(f"[权限] 🔍 开关欢迎鉴权: user={user_id} role={_role_兜底 or '（空）'}")
+            print(f"[权限] 🔍 开关欢迎鉴权({权限体系版本}): user={user_id} role={_role_兜底 or '（空）'} "
+                  f"openid={_作者_兜底.get('member_openid') or _作者_兜底.get('id') or (raw_message_data or {}).get('_official_user_openid') or '-'}")
             _gid_open_兜底 = ""
             try:
                 _gid_open_兜底 = (raw_message_data or {}).get("_official_group_openid") or ""
