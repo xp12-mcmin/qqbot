@@ -8121,7 +8121,17 @@ class MessageHandler:
         if text_lower.startswith(("!清除全部刷屏记录", "！清除全部刷屏记录", "!清全部记录", "！清全部记录")):
             print(f"[命令] 匹配到清除全部刷屏记录")
             _作者刷 = dict((raw_message_data or {}).get("sender") or {})
+
             _作者刷.setdefault("user_id", user_id)
+            _身份_作者刷 = _取作者身份(raw_message_data, getattr(self, "_真实作者身份映射", None))
+
+            if _身份_作者刷["member_role"]:
+                _作者刷["member_role"] = _身份_作者刷["member_role"]
+
+                _作者刷["role"] = _身份_作者刷["member_role"]
+
+            if _身份_作者刷["member_openid"]:
+                _作者刷["member_openid"] = _身份_作者刷["member_openid"]
             if not await self._鉴权群管或管理员(_作者刷, user_id=user_id):
                 return self._create_reply(message_type, user_id, group_id, "❌ 权限不足：只有群主、群管或管理员可以操作")
             
@@ -8151,7 +8161,17 @@ class MessageHandler:
         if text_lower.startswith(("!清除刷屏记录", "！清除刷屏记录", "!清记录", "！清记录")):
             print(f"[命令] 匹配到清除刷屏记录")
             _作者 = dict((raw_message_data or {}).get("sender") or {})
+
             _作者.setdefault("user_id", user_id)
+            _身份_作者 = _取作者身份(raw_message_data, getattr(self, "_真实作者身份映射", None))
+
+            if _身份_作者["member_role"]:
+                _作者["member_role"] = _身份_作者["member_role"]
+
+                _作者["role"] = _身份_作者["member_role"]
+
+            if _身份_作者["member_openid"]:
+                _作者["member_openid"] = _身份_作者["member_openid"]
             if not await self._鉴权群管或管理员(_作者, user_id=user_id):
                 return self._create_reply(message_type, user_id, group_id, "❌ 权限不足：只有群主、群管或管理员可以操作")
             
@@ -8338,7 +8358,17 @@ class MessageHandler:
         if text_lower in ("!申请ai性格培养", "！申请ai性格培养", "申请ai性格培养",
                           "!申请培养", "！申请培养", "申请培养"):
             _作者 = dict((raw_message_data or {}).get("sender") or {})
+
             _作者.setdefault("user_id", user_id)
+            _身份_作者 = _取作者身份(raw_message_data, getattr(self, "_真实作者身份映射", None))
+
+            if _身份_作者["member_role"]:
+                _作者["member_role"] = _身份_作者["member_role"]
+
+                _作者["role"] = _身份_作者["member_role"]
+
+            if _身份_作者["member_openid"]:
+                _作者["member_openid"] = _身份_作者["member_openid"]
             # require_owner=False → 群主/群管均可
             if not await _鉴权(_作者, require_owner=False, group_openid=_cur_group_openid):
                 return self._create_reply(message_type, user_id, group_id,
@@ -8359,7 +8389,17 @@ class MessageHandler:
         if text_lower in ("!同意ai培养", "！同意ai培养", "同意ai培养",
                           "!同意培养", "！同意培养", "同意培养"):
             _作者 = dict((raw_message_data or {}).get("sender") or {})
+
             _作者.setdefault("user_id", user_id)
+            _身份_作者 = _取作者身份(raw_message_data, getattr(self, "_真实作者身份映射", None))
+
+            if _身份_作者["member_role"]:
+                _作者["member_role"] = _身份_作者["member_role"]
+
+                _作者["role"] = _身份_作者["member_role"]
+
+            if _身份_作者["member_openid"]:
+                _作者["member_openid"] = _身份_作者["member_openid"]
             if not await _是超管(_作者.get("member_openid") or user_id):
                 return self._create_reply(message_type, user_id, group_id,
                     "❌ 权限不足：只有超级管理员才能审批培养申请")
@@ -8375,7 +8415,17 @@ class MessageHandler:
         if text_lower in ("!拒绝ai培养", "！拒绝ai培养", "拒绝ai培养",
                           "!拒绝培养", "！拒绝培养", "拒绝培养"):
             _作者 = dict((raw_message_data or {}).get("sender") or {})
+
             _作者.setdefault("user_id", user_id)
+            _身份_作者 = _取作者身份(raw_message_data, getattr(self, "_真实作者身份映射", None))
+
+            if _身份_作者["member_role"]:
+                _作者["member_role"] = _身份_作者["member_role"]
+
+                _作者["role"] = _身份_作者["member_role"]
+
+            if _身份_作者["member_openid"]:
+                _作者["member_openid"] = _身份_作者["member_openid"]
             if not await _是超管(_作者.get("member_openid") or user_id):
                 return self._create_reply(message_type, user_id, group_id,
                     "❌ 权限不足：只有超级管理员才能审批培养申请")
@@ -8854,7 +8904,17 @@ class MessageHandler:
             
             # 检查权限（群主/群管/管理员均可）
             _作者名 = dict((raw_message_data or {}).get("sender") or {})
+
             _作者名.setdefault("user_id", user_id)
+            _身份_作者名 = _取作者身份(raw_message_data, getattr(self, "_真实作者身份映射", None))
+
+            if _身份_作者名["member_role"]:
+                _作者名["member_role"] = _身份_作者名["member_role"]
+
+                _作者名["role"] = _身份_作者名["member_role"]
+
+            if _身份_作者名["member_openid"]:
+                _作者名["member_openid"] = _身份_作者名["member_openid"]
             if not await self._鉴权群管或管理员(_作者名, user_id=user_id):
                 return self._create_reply(message_type, user_id, group_id, "❌ 权限不足：只有群主、群管或管理员可以修改机器人名字")
             
@@ -8885,7 +8945,17 @@ class MessageHandler:
         # ========== AI 文本违禁词审核（手动开关） ==========
         if text_lower.startswith(("!ai审核", "！ai审核", "!AI审核", "！AI审核")):
             _作者AI = dict((raw_message_data or {}).get("sender") or {})
+
             _作者AI.setdefault("user_id", user_id)
+            _身份_作者AI = _取作者身份(raw_message_data, getattr(self, "_真实作者身份映射", None))
+
+            if _身份_作者AI["member_role"]:
+                _作者AI["member_role"] = _身份_作者AI["member_role"]
+
+                _作者AI["role"] = _身份_作者AI["member_role"]
+
+            if _身份_作者AI["member_openid"]:
+                _作者AI["member_openid"] = _身份_作者AI["member_openid"]
             if not await self._鉴权群管或管理员(_作者AI, user_id=user_id):
                 return self._create_reply(message_type, user_id, group_id, "❌ 权限不足：只有群主、群管或管理员可以管理AI审核")
             parts = text.split()
@@ -8948,7 +9018,17 @@ class MessageHandler:
         # ========== 违禁词检测管理 ==========
         if text_lower.startswith(("!违禁词", "！违禁词")):
             _作者违 = dict((raw_message_data or {}).get("sender") or {})
+
             _作者违.setdefault("user_id", user_id)
+            _身份_作者违 = _取作者身份(raw_message_data, getattr(self, "_真实作者身份映射", None))
+
+            if _身份_作者违["member_role"]:
+                _作者违["member_role"] = _身份_作者违["member_role"]
+
+                _作者违["role"] = _身份_作者违["member_role"]
+
+            if _身份_作者违["member_openid"]:
+                _作者违["member_openid"] = _身份_作者违["member_openid"]
             if not await self._鉴权群管或管理员(_作者违, user_id=user_id):
                 return self._create_reply(message_type, user_id, group_id, "❌ 权限不足：只有群主、群管或管理员可以管理违禁词")
 
@@ -9529,6 +9609,17 @@ class MessageHandler:
             _作者 = (raw_message_data or {}).get("sender") or {}
             _作者2 = dict(_作者)
             _作者2.setdefault("user_id", user_id)
+            _身份2 = _取作者身份(raw_message_data, getattr(self, "_真实作者身份映射", None))
+
+            if _身份2["member_role"]:
+
+                _作者2["member_role"] = _身份2["member_role"]
+
+                _作者2["role"] = _身份2["member_role"]
+
+            if _身份2["member_openid"]:
+
+                _作者2["member_openid"] = _身份2["member_openid"]
             if not await self._鉴权群管或管理员(_作者2, user_id=user_id):
                 return self._create_reply(message_type, user_id, group_id,
                     "❌ 权限不足：只有群主、群管或管理员才能开启入群欢迎")
@@ -9544,6 +9635,17 @@ class MessageHandler:
             _作者 = (raw_message_data or {}).get("sender") or {}
             _作者2 = dict(_作者)
             _作者2.setdefault("user_id", user_id)
+            _身份2 = _取作者身份(raw_message_data, getattr(self, "_真实作者身份映射", None))
+
+            if _身份2["member_role"]:
+
+                _作者2["member_role"] = _身份2["member_role"]
+
+                _作者2["role"] = _身份2["member_role"]
+
+            if _身份2["member_openid"]:
+
+                _作者2["member_openid"] = _身份2["member_openid"]
             if not await self._鉴权群管或管理员(_作者2, user_id=user_id):
                 return self._create_reply(message_type, user_id, group_id,
                     "❌ 权限不足：只有群主、群管或管理员才能关闭入群欢迎")
@@ -9949,7 +10051,17 @@ class MessageHandler:
             
             # 检查是否有权限禁言（群主/群管/管理员均可，仅限本群）
             _作者禁 = dict((raw_message_data or {}).get("sender") or {})
+
             _作者禁.setdefault("user_id", user_id)
+            _身份_作者禁 = _取作者身份(raw_message_data, getattr(self, "_真实作者身份映射", None))
+
+            if _身份_作者禁["member_role"]:
+                _作者禁["member_role"] = _身份_作者禁["member_role"]
+
+                _作者禁["role"] = _身份_作者禁["member_role"]
+
+            if _身份_作者禁["member_openid"]:
+                _作者禁["member_openid"] = _身份_作者禁["member_openid"]
             if not await self._鉴权群管或管理员(_作者禁, user_id=user_id):
                 return self._create_reply(message_type, user_id, group_id, "❌ 权限不足：只有群主、群管或管理员可以禁言")
             
@@ -10373,7 +10485,17 @@ class MessageHandler:
             if message_type != "group":
                 return self._create_reply(message_type, user_id, group_id, "❌ 该命令只能在群聊中使用")
             _作者 = dict((raw_message_data or {}).get("sender") or {})
+
             _作者.setdefault("user_id", user_id)
+            _身份_作者 = _取作者身份(raw_message_data, getattr(self, "_真实作者身份映射", None))
+
+            if _身份_作者["member_role"]:
+                _作者["member_role"] = _身份_作者["member_role"]
+
+                _作者["role"] = _身份_作者["member_role"]
+
+            if _身份_作者["member_openid"]:
+                _作者["member_openid"] = _身份_作者["member_openid"]
             if not _cur_group_openid:
                 return self._create_reply(message_type, user_id, group_id, "❌ 无法识别本群 openid，请稍后重试")
             if not await self._鉴权防人机(_作者, user_id=user_id, group_openid=_cur_group_openid):
@@ -10435,9 +10557,20 @@ class MessageHandler:
                         "☁️ 防人机验证已关闭，恢复自由发言。")
                 return self._create_reply(message_type, user_id, group_id, "❌ 保存失败，请稍后重试")
 
+            # ===== 统一鉴权：注入源头截胡拿到的真实 member_role =====
+            _身份审 = _取作者身份(raw_message_data, getattr(self, "_真实作者身份映射", None))
             _作者审 = dict((raw_message_data or {}).get("sender") or {})
             _作者审.setdefault("user_id", user_id)
+            if _身份审["member_role"]:
+                _作者审["member_role"] = _身份审["member_role"]
+                _作者审["role"] = _身份审["member_role"]
+            if _身份审["member_openid"]:
+                _作者审["member_openid"] = _身份审["member_openid"]
+            print(f"[审核鉴权] 🔍 user={user_id} role={_身份审['member_role'] or '（空）'} "
+                  f"openid={(_身份审['member_openid'] or '-')[:20]}")
             if not await self._鉴权群管或管理员(_作者审, user_id=user_id, group_openid=_cur_group_openid or None):
+                print(f"[审核鉴权] 🚫 权限不足: user={user_id} role={_身份审['member_role']!r} "
+                      f"in_admins={str(user_id) in DEFAULT_ADMINS}")
                 return self._create_reply(message_type, user_id, group_id, "❌ 权限不足：只有群主、群管或管理员可以操作")
             
             if not hasattr(self, 'group_audit') or not self.group_audit:
