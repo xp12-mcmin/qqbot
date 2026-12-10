@@ -1984,6 +1984,85 @@ def consume_channel_msg_id(fake_group_id: str):
     _last_channel_msg_id.pop(str(fake_group_id), None)
 
 # ========== 群聊文本发送 ==========
+async def 发送群消息_显式seq(group_openid: str, msg_id: str, msg_seq: int,
+                          msg_type: int = 0, content: str = "",
+                          file_info: str = None,
+                          event_id: str = None) -> tuple:
+    """底层统一发送：显式指定 msg_id + msg_seq，避免默认 msg_seq=1 被去重(40054005)。
+
+    官方被动消息规则：
+      · 同一 msg_id（或 event_id）60 分钟内可多次回复
+      · 普通用户最多 5 次，群管理员最多 50 次
+      · msg_id + msg_seq 必须唯一，否则 40054005 消息被去重
+
+    msg_type: 0=文本 2=Markdown 7=富媒体
+    file_info: msg_type=7 时的上传凭证（来自 /files 接口）
+    返回 (success, error)
+    """
+    token = ensure_token()
+    if not token:
+        return False, "无有效 Token"
+    if not group_openid:
+        return False, "缺少 group_openid"
+    group_openid = 清洗群openid(group_openid)
+    url = f"https://api.bot.qq.com/v2/groups/{group_openid}/messages"
+    headers = {"Authorization": f"QQBot {token}", "Content-Type": "application/json"}
+
+    payload = {"msg_type": msg_type}
+    if msg_type == 7:
+        if not file_info:
+            return False, "富媒体消息缺少 file_info"
+        payload["media"] = {"file_info": file_info}
+    elif msg_type == 2:
+        payload["markdown"] = {"content": content}
+    else:
+        payload["content"] = content
+
+    # 被动回复：msg_id + msg_seq
+    if msg_id:
+        payload["msg_id"] = msg_id
+        payload["msg_seq"] = int(msg_seq)
+    elif event_id:
+        payload["event_id"] = event_id
+        payload["msg_seq"] = int(msg_seq)
+
+    print(f"[官方适配] 📤 发送 msg_type={msg_type} msg_seq={msg_seq} "
+          f"msg_id={str(msg_id)[:24] if msg_id else '-'}")
+
+    import asyncio as _as
+    last_err = ""
+    for _try in range(1, 4):
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    url, json=payload, headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=30, connect=15, sock_read=30)
+                ) as resp:
+                    body = await resp.text()
+                    if resp.status == 200:
+                        # 记录已用 seq，供后续消息递增
+                        if msg_id:
+                            _msg_seq_counter[msg_id] = max(
+                                _msg_seq_counter.get(msg_id, 0), int(msg_seq))
+                        return True, None
+                    last_err = f"HTTP {resp.status} {body[:200]}"
+                    # 去重/过期/无权限 → 不重试
+                    if any(k in last_err for k in ("40054005", "40034005", "40034024",
+                                                    "40034105", "40034128", "40034026")):
+                        print(f"[官方适配] 🚫 不可重试错误: {last_err}")
+                        return False, last_err
+                    print(f"[官方适配] ⚠️ 第{_try}次失败: {last_err}")
+        except _as.TimeoutError:
+            last_err = "TimeoutError"
+            print(f"[官方适配] ⏱️ 发送超时(第{_try}次)")
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            print(f"[官方适配] ❌ 发送异常(第{_try}次): {last_err}")
+        if _try < 3:
+            await _as.sleep(1)
+    return False, last_err
+
+
 async def send_group_text(group_id: int, text: str, msg_id: str = None,
                           group_openid: str = None) -> tuple:
     """通过官方 API 发送群聊文本消息

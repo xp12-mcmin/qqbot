@@ -15757,6 +15757,161 @@ async def _安全气囊AI复核(文本: str) -> bool:
         return False
 
 
+async def 发送点歌结果(群openid: str, 触发事件id: str, 歌曲信息: dict) -> bool:
+    """【点歌结果分条发送】绑定同一 msg_id/event_id，msg_seq 递增避免 40054005 去重。
+
+    官方被动消息规则（/v2/groups/{group_openid}/messages）：
+      · 同一 msg_id（或 event_id）60 分钟内可多次回复
+      · 普通用户最多 5 次，群管理员最多 50 次
+      · msg_id + msg_seq 组合必须唯一，否则报 40054005「消息被去重」
+
+    参数：
+      群openid   ：真实 group_openid
+      触发事件id ：触发点歌的原始消息 id（events[0].id 或 message_id）
+      歌曲信息   ：{
+          "title": 歌名,
+          "artist": 歌手（可选）,
+          "cover_path": 封面本地路径（可选）,
+          "audio_path": 音频本地路径（必须，m4a/mp3/silk）,
+          "duration": 时长秒（可选）
+      }
+
+    发送顺序：
+      msg_seq=1 → msg_type=0 文本「☁️ 正在为您提取歌曲，请稍候...」
+      msg_seq=2 → msg_type=7 封面图（富媒体；无封面则跳过并顺延 seq）
+      msg_seq=3 → msg_type=7 语音条（富媒体，media.file_info 填音频上传凭证）
+
+    返回 True 表示语音已成功发出。
+    """
+    import asyncio as _as
+    import official_bot_adapter as _oba
+
+    _gid = str(群openid or "").strip()
+    _mid = str(触发事件id or "").strip()
+    _info = 歌曲信息 or {}
+    _title = str(_info.get("title") or "未知歌曲")
+    _artist = str(_info.get("artist") or "")
+    _cover = _info.get("cover_path") or ""
+    _audio = _info.get("audio_path") or ""
+
+    if not _gid:
+        print("[点歌] ❌ 缺少 group_openid")
+        return False
+    if not _mid:
+        print("[点歌] ⚠️ 缺少触发事件id，无法被动回复（可能被去重）")
+
+    print(f"[点歌] 🎬 开始发送: 群={_gid[:12]}... msg_id={_mid[:24] if _mid else '-'} 歌曲={_title}")
+
+    # ===== msg_seq 统一计数器（本函数内严格递增，不依赖全局，避免并发错乱）=====
+    _seq = 0
+    async def _下一条():
+        nonlocal _seq
+        _seq += 1
+        return _seq
+
+    _某个成功 = False
+
+    # ---------- ① 文本提示：msg_type=0, msg_seq=1 ----------
+    try:
+        _s1 = await _下一条()
+        _ok1, _err1 = await _oba.发送群消息_显式seq(
+            _gid, _mid, _s1, msg_type=0,
+            content="☁️ 正在为您提取歌曲，请稍候...")
+        if _ok1:
+            print(f"[点歌] ✅ ① 文本提示已发送 (seq={_s1})")
+        else:
+            print(f"[点歌] ⚠️ ① 文本提示失败: {_err1}")
+    except Exception as _e1:
+        print(f"[点歌] ⚠️ ① 文本提示异常: {_异常详情(_e1)}")
+
+    # ---------- ② 封面图：msg_type=7, msg_seq=2 ----------
+    _封面已发 = False
+    if _cover and os.path.exists(_cover):
+        try:
+            with open(_cover, "rb") as _f:
+                _cover_data = _f.read()
+            _cover_name = os.path.basename(_cover) or "cover.jpg"
+            # 上传封面拿 file_info
+            _cover_fi = await _as.wait_for(
+                _oba.upload_image_official_group(_gid, _cover_data, _cover_name),
+                timeout=60)
+            if _cover_fi:
+                _s2 = await _下一条()
+                _ok2, _err2 = await _oba.发送群消息_显式seq(
+                    _gid, _mid, _s2, msg_type=7, file_info=_cover_fi)
+                if _ok2:
+                    _封面已发 = True
+                    print(f"[点歌] ✅ ② 封面图已发送 (seq={_s2})")
+                else:
+                    print(f"[点歌] ⚠️ ② 封面图发送失败: {_err2}")
+            else:
+                print("[点歌] ⚠️ ② 封面上传失败，跳过（seq 不占用）")
+        except _as.TimeoutError:
+            print("[点歌] ⏱️ ② 封面上传超时，跳过")
+        except Exception as _e2:
+            print(f"[点歌] ⚠️ ② 封面处理异常: {_异常详情(_e2)}")
+    else:
+        print("[点歌] ℹ️ 无封面或封面不存在，跳过封面（seq 顺延）")
+
+    # ---------- ③ 语音条：msg_type=7, msg_seq=3 ----------
+    if not _audio or not os.path.exists(_audio):
+        print(f"[点歌] ❌ ③ 音频文件不存在: {_audio}")
+        # 语音失败 → 降级发一条文本告知
+        try:
+            _s3 = await _下一条()
+            await _oba.发送群消息_显式seq(
+                _gid, _mid, _s3, msg_type=0,
+                content=f"❌ 《{_title}》提取失败，请稍后再试~")
+        except Exception:
+            pass
+        return False
+
+    try:
+        with open(_audio, "rb") as _f:
+            _audio_data = _f.read()
+        _audio_name = os.path.basename(_audio) or "song.m4a"
+        print(f"[点歌] 🎵 音频大小: {len(_audio_data)} bytes")
+
+        # 上传语音拿 file_info
+        _audio_fi = await _as.wait_for(
+            _oba.upload_voice_official_group(_gid, _audio_data, _audio_name),
+            timeout=120)
+        if not _audio_fi:
+            print("[点歌] ❌ ③ 语音上传失败")
+            try:
+                _s3 = await _下一条()
+                await _oba.发送群消息_显式seq(
+                    _gid, _mid, _s3, msg_type=0,
+                    content=f"❌ 《{_title}》语音发送失败，请稍后再试~")
+            except Exception:
+                pass
+            return False
+
+        _s3 = await _下一条()
+        _ok3, _err3 = await _oba.发送群消息_显式seq(
+            _gid, _mid, _s3, msg_type=7, file_info=_audio_fi)
+        if _ok3:
+            _某个成功 = True
+            print(f"[点歌] ✅ ③ 语音条已发送 (seq={_s3})")
+        else:
+            print(f"[点歌] ❌ ③ 语音条发送失败: {_err3}")
+            try:
+                _s3b = await _下一条()
+                await _oba.发送群消息_显式seq(
+                    _gid, _mid, _s3b, msg_type=0,
+                    content=f"❌ 《{_title}》语音发送失败: {_err3[:60]}")
+            except Exception:
+                pass
+    except _as.TimeoutError:
+        print("[点歌] ⏱️ ③ 语音上传超时")
+    except Exception as _e3:
+        print(f"[点歌] ❌ ③ 语音处理异常: {_异常详情(_e3)}")
+
+    print(f"[点歌] 📊 发送完成: 封面={'成功' if _封面已发 else '跳过'} 语音={'成功' if _某个成功 else '失败'} "
+          f"共使用 {_seq} 个 msg_seq")
+    return _某个成功
+
+
 async def send_message_official(message: str, user_openid=None, group_openid=None, official_msg_id=None,
                                 channel_id=None, markdown=None, bypass_check: bool = False):
     """发送官方消息 - 支持纯文本、图片、语音
