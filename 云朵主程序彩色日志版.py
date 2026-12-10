@@ -4938,35 +4938,41 @@ class MessageHandler:
             print(f"[权限] 异常: {e}")
             return "unknown"
 
-    async def _鉴权防人机(self, author_data, user_id=None, group_openid=None) -> bool:
-        """防人机验证专用鉴权：群主 / 群管理员 / 默认管理员 / AI管理员 均可操作。
+    async def _鉴权群管或管理员(self, author_data, user_id=None, group_openid=None) -> bool:
+        """通用群级鉴权：群主 / 群管理员 / 默认管理员 / AI管理员 均可操作。
 
         · L3 默认管理员(DEFAULT_ADMINS) → 全局放行
-        · AI管理员(AdminManager)        → 放行
+        · AI管理员(AdminManager)        → 放行（全局，不限群）
         · 群主 / 群管理员(member_role)  → 放行（只能作用于本群）
+
+        用于：欢迎开关、防人机开关等「群管或 AI 管理员都能用」的功能。
         """
         try:
             _a = dict(author_data or {})
             if user_id is not None:
                 _a.setdefault("user_id", user_id)
-            # ① 默认管理员
+            # ① 默认管理员（硬编码 / config.json）
             try:
-                if _perm.是超管(_a.get("member_openid"), _a.get("user_id"), user_id):
+                if _perm.是超管(_a.get("member_openid"), _a.get("id"), _a.get("user_id"), user_id):
                     return True
             except Exception:
                 if str(user_id) in DEFAULT_ADMINS:
                     return True
-            # ② AI 管理员
+            # ② AI 管理员（AdminManager）
             try:
                 if user_id is not None and self.admin_manager and self.admin_manager.is_admin(str(user_id)):
                     return True
             except Exception:
                 pass
-            # ③ 群主 / 群管理员
+            # ③ 群主 / 群管理员（member_role，只能本群）
             return await _鉴权(_a, require_owner=False, group_openid=group_openid)
         except Exception as _e:
-            print(f"[权限] ⚠️ _鉴权防人机 异常: {_e}")
+            print(f"[权限] ⚠️ _鉴权群管或管理员 异常: {_e}")
             return False
+
+    # 兼容旧名
+    async def _鉴权防人机(self, author_data, user_id=None, group_openid=None) -> bool:
+        return await self._鉴权群管或管理员(author_data, user_id=user_id, group_openid=group_openid)
 
     async def check_group_admin_permission(self, user_id: str, group_id: int) -> bool:
         """检查用户是否有群管理权限（群主/群管理员/AI管理员）"""
@@ -8109,8 +8115,10 @@ class MessageHandler:
         # ============================================================
         if text_lower.startswith(("!清除刷屏记录", "！清除刷屏记录", "!清记录", "！清记录")):
             print(f"[命令] 匹配到清除刷屏记录")
-            if not self.admin_manager.is_admin(user_id):
-                return self._create_reply(message_type, user_id, group_id, "❌ 只有AI管理员可以操作")
+            _作者 = dict((raw_message_data or {}).get("sender") or {})
+            _作者.setdefault("user_id", user_id)
+            if not await self._鉴权群管或管理员(_作者, user_id=user_id):
+                return self._create_reply(message_type, user_id, group_id, "❌ 权限不足：只有群主、群管或管理员可以操作")
             
             if message_type != "group" or not group_id:
                 return self._create_reply(message_type, user_id, group_id, "❌ 该命令只能在群聊中使用")
@@ -8207,11 +8215,9 @@ class MessageHandler:
             _开_兜底 = text_lower in ("!开启欢迎", "！开启欢迎")
             _有权限_兜底 = False
             try:
-                import permissions as _pb
-                _有权限_兜底 = await _pb.check_permission(
-                    _作者_兜底, require_owner=True,
-                    group_openid=_gid_open_兜底 or None,
-                    user_id=user_id, member_role=_role_兜底)
+                # 统一鉴权：群主 / 群管 / 默认管理员 / AI管理员（仅限本群）
+                _有权限_兜底 = await self._鉴权群管或管理员(
+                    _作者_兜底, user_id=user_id, group_openid=_gid_open_兜底 or None)
             except Exception as _e_pb:
                 print(f"[权限] ⚠️ 兜底鉴权异常: {_e_pb}")
 
@@ -8220,7 +8226,7 @@ class MessageHandler:
                       f"openid={_作者_兜底.get('member_openid') or _作者_兜底.get('id') or '-'} "
                       f"in_admins={str(user_id) in DEFAULT_ADMINS}")
                 return self._create_reply(message_type, user_id, group_id,
-                    "❌ 权限不足：只有群主才能开关入群欢迎")
+                    "❌ 权限不足：只有群主、群管或管理员才能开关入群欢迎")
 
             # 写入状态：新版 group_config.json（异步锁）+ 旧版 welcome_config（兼容）
             try:
@@ -9477,14 +9483,14 @@ class MessageHandler:
                 return self._create_reply(message_type, user_id, group_id, 
                     f"当前欢迎开关: {'开启' if self.welcome_config.get('enabled', True) else '关闭'}\n使用: !欢迎开关 开/关")
         
-        # 开启本群欢迎（仅群主）
+        # 开启本群欢迎（群主/群管/管理员）
         if text_lower in ["!开启欢迎", "！开启欢迎"]:
             _作者 = (raw_message_data or {}).get("sender") or {}
             _作者2 = dict(_作者)
             _作者2.setdefault("user_id", user_id)
-            if not await _鉴权(_作者2, require_owner=True):
+            if not await self._鉴权群管或管理员(_作者2, user_id=user_id):
                 return self._create_reply(message_type, user_id, group_id,
-                    "❌ 权限不足：只有群主才能开启入群欢迎")
+                    "❌ 权限不足：只有群主、群管或管理员才能开启入群欢迎")
             group_id_str = str(group_id)
             if group_id_str not in self.welcome_config["groups"]:
                 self.welcome_config["groups"][group_id_str] = {}
@@ -9492,14 +9498,14 @@ class MessageHandler:
             self._save_welcome_config()
             return self._create_reply(message_type, user_id, group_id, "✅ 本群入群欢迎已开启")
         
-        # 关闭本群欢迎（仅群主）
+        # 关闭本群欢迎（群主/群管/管理员）
         if text_lower in ["!关闭欢迎", "！关闭欢迎"]:
             _作者 = (raw_message_data or {}).get("sender") or {}
             _作者2 = dict(_作者)
             _作者2.setdefault("user_id", user_id)
-            if not await _鉴权(_作者2, require_owner=True):
+            if not await self._鉴权群管或管理员(_作者2, user_id=user_id):
                 return self._create_reply(message_type, user_id, group_id,
-                    "❌ 权限不足：只有群主才能关闭入群欢迎")
+                    "❌ 权限不足：只有群主、群管或管理员才能关闭入群欢迎")
             group_id_str = str(group_id)
             if group_id_str not in self.welcome_config["groups"]:
                 self.welcome_config["groups"][group_id_str] = {}
