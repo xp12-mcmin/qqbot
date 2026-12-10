@@ -110,13 +110,14 @@ async def _是超管(user_id) -> bool:
 权限体系版本 = "perm-v4-deep-author-2026-12-10"
 
 
-def _取作者身份(raw_message_data) -> dict:
+def _取作者身份(raw_message_data, 身份映射=None) -> dict:
     """多层级提取作者身份（member_openid / member_role / user_id）。
 
-    兼容三种结构：
-      ① 官方原始事件外层包装：{"d": {"author": {"member_openid":..., "member_role":...}}}
-      ② 适配器拍平：          {"author": {"member_openid":..., "member_role":...}}
-      ③ 内部 sender 结构：    {"sender": {"user_id":..., "role":...}, "_member_role":...}
+    优先级：
+      0. 源头截胡映射表（最可靠）：按 msg_id 反查 WS 循环从原始 JSON 抠出的 author
+      1. 官方原始事件外层包装：{"d": {"author": {...}}}
+      2. 适配器拍平：          {"author": {...}}
+      3. 内部 sender 结构：    {"sender": {...}} + 顶层 _member_role
 
     返回统一 dict：{"member_openid":..., "member_role":"owner"/"admin"/"member", "user_id":...}
     """
@@ -125,6 +126,29 @@ def _取作者身份(raw_message_data) -> dict:
         if not isinstance(raw_message_data, dict):
             return _结果
         _rt = raw_message_data
+
+        # ===== 0. 源头截胡映射表（按 msg_id 反查，最可靠）=====
+        try:
+            if not isinstance(身份映射, dict):
+                _h = raw_message_data.get("_handler")
+                身份映射 = getattr(_h, "_真实作者身份映射", None) if _h else 身份映射
+            if isinstance(身份映射, dict) and 身份映射:
+                _mid_candidates = []
+                for _k in ("_official_msg_id", "message_id", "id"):
+                    _v = str(_rt.get(_k) or "").strip()
+                    if _v:
+                        _mid_candidates.append(_v)
+                        if ":" in _v:
+                            _mid_candidates.append(_v.split(":", 1)[-1])
+                for _mid in _mid_candidates:
+                    _hit = 身份映射.get(_mid)
+                    if isinstance(_hit, dict) and (_hit.get("member_role") or _hit.get("member_openid")):
+                        _结果["member_role"] = str(_hit.get("member_role") or "").strip().lower()
+                        _结果["member_openid"] = str(_hit.get("member_openid") or "").strip()
+                        _结果["user_id"] = str(_rt.get("user_id") or "").strip()
+                        return _结果
+        except Exception as _e0:
+            print(f"[权限] ⚠️ 源头映射反查异常: {_e0}")
 
         # ===== 收集所有可能的 author 字典（按优先级）=====
         _候选作者 = []
@@ -149,9 +173,8 @@ def _取作者身份(raw_message_data) -> dict:
                     break
             if _role:
                 break
-        # 顶层兜底字段
         if not _role:
-            for _k in ("_member_role", "member_role", "role"):
+            for _k in ("_real_member_role", "_member_role", "member_role", "role"):
                 _v = str(_rt.get(_k) or "").strip().lower()
                 if _v:
                     _role = _v
@@ -168,13 +191,13 @@ def _取作者身份(raw_message_data) -> dict:
             if _openid:
                 break
         if not _openid:
-            for _k in ("_official_user_openid", "member_openid", "user_openid"):
+            for _k in ("_real_member_openid", "_official_user_openid", "member_openid", "user_openid"):
                 _v = str(_rt.get(_k) or "").strip()
                 if _v:
                     _openid = _v
                     break
 
-        # ===== 提取 user_id（伪QQ/真实QQ）=====
+        # ===== 提取 user_id =====
         _uid = ""
         for _a in _候选作者:
             _v = str(_a.get("user_id") or "").strip()
@@ -4253,6 +4276,9 @@ class MessageHandler:
             print(f"[记忆库] ⚠️ 记忆管理器加载失败（动态人格禁用）: {e}")
         # ===== 运行时长起点（/状态 指令用） =====
         self._bot_start_time = time.time()
+        # ===== 【源头截胡】msg_id → 原始 author 身份（member_role/member_openid） =====
+        # 由 WS 循环从原始 JSON 直接写入，避免 convert 丢 author 导致下游拿不到群主身份
+        self._真实作者身份映射 = {}
         # ===== 运行环境标记：官方 API 模式（1_1/1_2/1_3）为 True，OneBot(2) 为 False =====
         # 用于「指令按环境隔离」：被踢通知等 OneBot 专属指令在官方模式下直接拒绝
         # 取值约定（与 main() 中一致）："2"=OneBot, "1_1"/"1_2"/"1_3"=官方 API
@@ -8158,8 +8184,8 @@ class MessageHandler:
             if message_type != "group":
                 return self._create_reply(message_type, user_id, group_id, "❌ 该命令只能在群聊中使用")
 
-            # ===== 【修复】多层级提取作者身份（兼容 d.author / author / sender 三种结构）=====
-            _身份_兜底 = _取作者身份(raw_message_data)
+            # ===== 【源头截胡】优先按 msg_id 从映射表反查原始 author 身份 =====
+            _身份_兜底 = _取作者身份(raw_message_data, getattr(self, "_真实作者身份映射", None))
             _role_兜底 = _身份_兜底["member_role"]
             _作者_兜底 = {
                 "member_openid": _身份_兜底["member_openid"] or (raw_message_data or {}).get("_official_user_openid") or "",
@@ -17172,6 +17198,39 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                                 print(f"🚨 [频道原始包] {json.dumps(data, ensure_ascii=False)[:600]}")
                             else:
                                 print(f"🚨 [{label}][WS原始数据] {json.dumps(data, ensure_ascii=False)[:500]}")
+                            # ============================================================
+                            # 【源头截胡】在原始 JSON 里直接把 author.member_role / member_openid 抠出来，
+                            # 存进全局映射表，供下游（convert 后的 handle_message）按 msg_id 反查。
+                            # 因为 convert_official_to_onebot 会丢掉 author 字典，下游永远捞不到。
+                            # ============================================================
+                            try:
+                                _orig_d = data.get("d", {}) or {}
+                                _orig_author = _orig_d.get("author", {}) or {}
+                                _orig_role = str(_orig_author.get("member_role", "") or "")
+                                _orig_openid = str(
+                                    _orig_author.get("member_openid", "")
+                                    or _orig_author.get("id", "") or ""
+                                )
+                                # 事件 id：convert 用的是**内层 d.id**（无前缀），
+                                # 所以映射 key 必须用 d.id；顶层 id 带 "GROUP_MESSAGE_CREATE:" 前缀，也存一份兜底
+                                _orig_mid_inner = str(_orig_d.get("id", "") or "")
+                                _orig_mid_top = str(data.get("id", "") or "")
+                                _orig_mid_bare = _orig_mid_top.split(":", 1)[-1] if ":" in _orig_mid_top else _orig_mid_top
+                                _map_keys = [k for k in (_orig_mid_inner, _orig_mid_bare, _orig_mid_top) if k]
+                                if _orig_role or _orig_openid:
+                                    for _mk in _map_keys:
+                                        handler._真实作者身份映射[_mk] = {
+                                            "member_role": _orig_role,
+                                            "member_openid": _orig_openid,
+                                        }
+                                    # 限长
+                                    if len(handler._真实作者身份映射) > 1000:
+                                        _keys = list(handler._真实作者身份映射.keys())[-600:]
+                                        handler._真实作者身份映射 = {k: handler._真实作者身份映射[k] for k in _keys}
+                                    print(f"[源头截胡] 🎯 已记录 role={_orig_role or '（空）'} "
+                                          f"openid={_orig_openid[:16] or '-'} keys={[k[:20] for k in _map_keys]}")
+                            except Exception as _e_orig:
+                                print(f"[源头截胡] ⚠️ 提取原始author失败: {_e_orig}")
                         if op == 0:
                             # ===== 官方模式入群审批事件监听（不转换消息，直接审批） =====
                             _evt_type = data.get("t", "")
