@@ -8035,6 +8035,66 @@ class MessageHandler:
         print(f"[命令调试] 是否以'！设置欢迎'开头: {text_lower.startswith('！设置欢迎')}")
         print(f"[命令调试] 是否以'!设置欢迎'开头: {text_lower.startswith('!设置欢迎')}")
         print(f"[命令] 收到: {text_lower}")
+
+        # ============================================================
+        # 【权限修复·指令兜底拦截】群主/管理员 开关欢迎（最高优先级，紧贴日志打印）
+        # 之前该指令会掉进 AI 聊天分支，原因是匹配分支被条件挡掉或提前返回。
+        # 这里用最直接的判定：只要文本是关闭/开启欢迎，就地处理并 return。
+        # ============================================================
+        if text_lower in ("!关闭欢迎", "！关闭欢迎", "!开启欢迎", "！开启欢迎"):
+            if message_type != "group":
+                return self._create_reply(message_type, user_id, group_id, "❌ 该命令只能在群聊中使用")
+
+            _作者_兜底 = dict((raw_message_data or {}).get("sender") or {})
+            _作者_兜底.setdefault("user_id", user_id)
+            _gid_open_兜底 = ""
+            try:
+                _gid_open_兜底 = (raw_message_data or {}).get("_official_group_openid") or ""
+                if not _gid_open_兜底 and group_id:
+                    _gid_open_兜底 = (getattr(self, "_official_group_openid_cache", {}) or {}).get(str(group_id), "") or ""
+            except Exception:
+                _gid_open_兜底 = ""
+
+            _开_兜底 = text_lower in ("!开启欢迎", "！开启欢迎")
+            _有权限_兜底 = False
+            try:
+                import permissions as _pb
+                _有权限_兜底 = await _pb.check_permission(
+                    _作者_兜底, require_owner=True, group_openid=_gid_open_兜底 or None)
+            except Exception as _e_pb:
+                print(f"[权限] ⚠️ 兜底鉴权异常: {_e_pb}")
+
+            if not _有权限_兜底:
+                print(f"[权限] 🚫 开关欢迎权限不足: user={user_id}")
+                return self._create_reply(message_type, user_id, group_id,
+                    "❌ 权限不足：只有群主才能开关入群欢迎")
+
+            # 写入状态：新版 group_config.json（异步锁）+ 旧版 welcome_config（兼容）
+            try:
+                import permissions as _pb2
+                if _gid_open_兜底:
+                    await _pb2.写群配置(_gid_open_兜底, "welcome_enabled", _开_兜底)
+            except Exception as _e_pb2:
+                print(f"[权限] ⚠️ 写群配置失败: {_e_pb2}")
+            try:
+                _gs_兜底 = str(group_id)
+                if _gs_兜底 not in self.welcome_config["groups"]:
+                    self.welcome_config["groups"][_gs_兜底] = {}
+                self.welcome_config["groups"][_gs_兜底]["enabled"] = _开_兜底
+                self._save_welcome_config()
+            except Exception as _e_wc:
+                print(f"[权限] ⚠️ 写 welcome_config 失败: {_e_wc}")
+
+            print(f"[权限] ✅ 入群欢迎 {'已开启' if _开_兜底 else '已关闭'}: 群={group_id} 操作者={user_id}")
+            if _开_兜底:
+                return self._create_reply(message_type, user_id, group_id, "✅ 已开启本群入群欢迎")
+            return self._create_reply(message_type, user_id, group_id, "✅ 已关闭本群入群欢迎")
+
+        # ============================================================
+        # 【全局防御拦截】所有 ! 开头但没被任何指令分支处理的消息，绝不进入 AI 聊天
+        # ============================================================
+        _已处理_标记 = False
+
       
         # ========== 0. AI 性格培养（申请 / 审批） ==========
         # 取当前群的真实 openid（官方模式从上下文，OneBot 模式退化用群号）
@@ -10653,6 +10713,15 @@ class MessageHandler:
                     "📖 发送「!b站解析」可查看 B站自动解析二级菜单")
             else:
                 return self._create_reply(message_type, user_id, group_id, "❌ 未知子命令，发送「!b站解析」查看菜单")
+
+        # ============================================================
+        # 【全局防御拦截】走到这里说明「! 开头的指令」没有被任何分支处理
+        # 绝不能返回 None（否则主流程会当成聊天内容交给 AI 回复）
+        # ============================================================
+        if text.strip().startswith(("!", "！", "/")):
+            print(f"[命令] ⚠️ 未匹配到指令分支，拦截并提示（不进入 AI）: {text.strip()[:30]!r}")
+            return self._create_reply(message_type, user_id, group_id,
+                "❌ 未知指令，请发送 !帮助 查看指令列表")
 
         return None
     # ==================== 辅助方法 ====================
