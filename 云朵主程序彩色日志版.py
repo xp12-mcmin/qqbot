@@ -8461,9 +8461,11 @@ class MessageHandler:
         if text_lower in ["帮助", "help", "菜单", "功能"] or text_lower.startswith(("!帮助", "！帮助")):
             parts = text.split()
             if len(parts) >= 2:
-                result = await self._get_help_reply(user_id, message_type, group_id, parts[1])
+                result = await self._get_help_reply(user_id, message_type, group_id, parts[1],
+                                                   raw_message_data=raw_message_data)
             else:
-                result = await self._get_help_reply(user_id, message_type, group_id, None)
+                result = await self._get_help_reply(user_id, message_type, group_id, None,
+                                                   raw_message_data=raw_message_data)
             # ===== 关键：用特殊返回值标记命令已处理 =====
             if result is None:
                 # 返回一个特殊 dict 表示已处理
@@ -8834,7 +8836,18 @@ class MessageHandler:
         # ========== 13. 需要管理员权限的命令 ==========
         # 注意：这里绝不能 `return None`！否则非 AI 管理员的指令会直接掉进 AI 聊天。
         # 各具体指令分支自己会做鉴权并给出「权限不足」提示。
-        is_admin = self.admin_manager.is_admin(user_id)
+        # 统一身份：超管 / AI管理员 / 本群群主或群管 → 视为管理版
+        is_admin = bool(getattr(self, "_帮助管理版", False))
+        if not is_admin:
+            try:
+                if _perm.是超管(str(user_id)) or self.admin_manager.is_admin(str(user_id)):
+                    is_admin = True
+                else:
+                    _身份_ia = _取作者身份(raw_message_data or {}, getattr(self, "_真实作者身份映射", None))
+                    if str(_身份_ia.get("member_role") or "").lower() in ("owner", "admin"):
+                        is_admin = True
+            except Exception:
+                pass
         # 在管理员命令区域添加
         if text_lower == "!申请列表":
             if not self.admin_manager.is_admin(user_id):
@@ -13281,8 +13294,20 @@ class MessageHandler:
         }
 
     def _get_text_help(self, message_type: str, user_id: str, group_id: str) -> Dict:
-        """发送文本帮助（备用方案）"""
-        is_admin = self.admin_manager.is_admin(user_id)
+        """发送文本帮助（备用方案）
+
+        权限：使用 _判定帮助身份() 写入的缓存标志（_帮助管理版），
+        避免 28 个调用点全部改成 async。
+        """
+        is_admin = bool(getattr(self, "_帮助管理版", False))
+        # 兜底：缓存缺失时用旧逻辑（超管 / AI管理员）
+        if not is_admin:
+            try:
+                if _perm.是超管(str(user_id)) or self.admin_manager.is_admin(str(user_id)):
+                    is_admin = True
+            except Exception:
+                pass
+        print(f"[帮助] 文本帮助 user={user_id} 管理版={is_admin}")
 
         # 按序号动态编号：只列出当前用户可见的分类，从 1 开始连续
         _cats = [
@@ -13308,11 +13333,50 @@ class MessageHandler:
         ])
         help_text = "\n".join(_行)
         return self._create_reply(message_type, user_id, group_id, help_text)
-    async def _get_help_reply(self, user_id: str, message_type: str, group_id: str, category: str = None) -> Dict:
-        """获取帮助信息 - 图片版（统一使用文件路径）"""
-        is_admin = self.admin_manager.is_admin(user_id)
+    async def _判定帮助身份(self, user_id: str, raw_message_data: dict = None) -> tuple:
+        """统一帮助菜单身份判定。
 
-        print(f"[帮助] 用户 {user_id} 是否管理员: {is_admin}")
+        返回 (是否管理版, 身份说明)
+          · 群主(owner) / 群管(admin) / 默认管理员 / AI管理员 → (True, "管理版")
+          · 普通群员(member)                                → (False, "基础版")
+        """
+        # ① 默认管理员 / AI管理员
+        try:
+            if _perm.是超管(str(user_id)):
+                return True, "超级管理员"
+        except Exception:
+            if str(user_id) in DEFAULT_ADMINS:
+                return True, "超级管理员"
+        try:
+            if self.admin_manager and self.admin_manager.is_admin(str(user_id)):
+                return True, "AI管理员"
+        except Exception:
+            pass
+
+        # ② 从源头截胡拿道路 role
+        try:
+            _身份 = _取作者身份(raw_message_data or {}, getattr(self, "_真实作者身份映射", None))
+            _role = str(_身份.get("member_role") or "").strip().lower()
+            print(f"[帮助] 🔍 身份: user={user_id} role={_role or '（空）'} "
+                  f"openid={(_身份.get('member_openid') or '-')[:20]}")
+            if _role in ("owner", "admin"):
+                return True, f"群{'主' if _role == 'owner' else '管'}"
+        except Exception as _e:
+            print(f"[帮助] ⚠️ 身份判定异常: {_e}")
+
+        return False, "普通群员"
+
+    async def _get_help_reply(self, user_id: str, message_type: str, group_id: str, category: str = None,
+                              raw_message_data: dict = None) -> Dict:
+        """获取帮助信息 - 图片版（统一使用文件路径）
+
+        权限简化：直接按身份切分菜单
+          · 群主/群管/默认管理员/AI管理员 → 完整版菜单（含全部管理指令）
+          · 普通群员                      → 基础版菜单（不含任何群管指令）
+        """
+        is_admin, _身份说明 = await self._判定帮助身份(user_id, raw_message_data)
+        self._帮助管理版 = bool(is_admin)   # 供同步的 _get_text_help 读取
+        print(f"[帮助] 用户 {user_id} 身份={_身份说明} → {'完整版菜单' if is_admin else '基础版菜单'}")
         
         try:
             from help_image import HelpImageGenerator
