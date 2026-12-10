@@ -11976,48 +11976,58 @@ class MessageHandler:
                         with open(voice_file, "rb") as _f:
                             voice_data = _f.read()
                         _fname = os.path.basename(voice_file)
-                        voice_path = voice_file.replace("\\", "/")
-                        voice_cq = f"[CQ:record,file=file:///{voice_path}]"
-                        title_detail = f"🎵 《{title}》（来自B站音频流）"
 
-                        # ===== ① 先发一条主动测试消息「点歌处理中...」（不带 msg_id） =====
-                        #     若官方 API 允许主动群发，返回 True；否则抛 40034105 等无权限错误
-                        test_ok = False
+                        # ============================================================
+                        # 【三段式连发】同一 msg_id + 递增 msg_seq，绕过主动消息限制
+                        #   seq=1 msg_type=0 文本提示
+                        #   seq=2 msg_type=7 封面图
+                        #   seq=3 msg_type=7 语音条
+                        # 已移除「无主动发送权限 → 降级只发语音」逻辑，强制走三段。
+                        # ============================================================
+                        if not eff_msg_id:
+                            print("[点歌] ❌ 缺少触发事件的 msg_id，无法被动回复（请从群消息 @机器人 触发点歌）")
+                            return self._create_reply(message_type, user_id, group_id,
+                                "❌ 点歌需要在群里 @我 触发，否则无法回复语音～")
+
+                        # ============================================================
+                        # 【封面下载】从 B 站搜索结果 first["pic"] 取封面，失败则跳过 seq=2
+                        # ============================================================
+                        _本地封面路径 = ""
                         try:
-                            test_ok = bool(await official_bot_adapter.send_message_official(
-                                "点歌处理中...",
-                                group_openid=eff_group_openid,
-                                official_msg_id=None,
-                            ))
-                        except Exception as e:
-                            print(f"[点歌] 测试消息异常: {e}")
-                            test_ok = False
+                            _pic_url = str(first.get("pic") or "").strip()
+                            if _pic_url:
+                                if _pic_url.startswith("//"):
+                                    _pic_url = "https:" + _pic_url
+                                os.makedirs("data/temp_music", exist_ok=True)
+                                _本地封面路径 = os.path.join("data/temp_music", f"{bvid}_cover.jpg")
+                                import aiohttp as _aio_c
+                                async with _aio_c.ClientSession() as _sc:
+                                    async with _sc.get(
+                                        _pic_url,
+                                        headers={"Referer": "https://www.bilibili.com",
+                                                 "User-Agent": "Mozilla/5.0"},
+                                        timeout=_aio_c.ClientTimeout(total=20, connect=10)
+                                    ) as _rc:
+                                        if _rc.status == 200:
+                                            with open(_本地封面路径, "wb") as _fc:
+                                                _fc.write(await _rc.read())
+                                            print(f"[点歌] 🖼️ 封面已下载: {_本地封面路径}")
+                                        else:
+                                            print(f"[点歌] ⚠️ 封面下载 HTTP {_rc.status}")
+                                            _本地封面路径 = ""
+                            else:
+                                print("[点歌] ℹ️ 搜索结果无封面字段")
+                        except Exception as _e_cov:
+                            print(f"[点歌] ⚠️ 封面下载异常（跳过封面）: {_异常详情(_e_cov)}")
+                            _本地封面路径 = ""
 
-                        if test_ok:
-                            # ===== ② 测试消息发送成功：正常发两条（文字详情 + 语音） =====
-                            print(f"[点歌] ✅ 测试消息发送成功，正常发文字详情 + 语音")
-                            # 文字详情（带 msg_id 回复）
-                            try:
-                                await official_bot_adapter.send_message_official(
-                                    title_detail,
-                                    group_openid=eff_group_openid,
-                                    official_msg_id=eff_msg_id,
-                                )
-                            except Exception as e:
-                                print(f"[点歌] 文字详情发送异常: {_异常详情(e)}")
-                            # 语音（带 msg_id 回复）
-                            voice_ok = await official_bot_adapter.send_message_official(
-                                voice_cq,
-                                group_openid=eff_group_openid,
-                                official_msg_id=eff_msg_id,
-                            )
-                            send_ok = bool(voice_ok)
-                        else:
-                            # ===== ③ 测试消息发送失败（无权限 40034105）→ 退化为只发一条语音 =====
-                            print(f"[点歌] ⚠️ 测试消息发送失败（无主动发送权限），退化为只发语音")
-                            send_ok = await self._music_send_voice_only(
-                                eff_group_openid, eff_msg_id, voice_data, _fname
-                            )
+                        _song_info = {
+                            "title": title,
+                            "cover_path": _本地封面路径,
+                            "audio_path": voice_file,
+                        }
+                        print(f"[点歌] 🎬 三段式连发开始: msg_id={eff_msg_id[:24]} title={title}")
+                        send_ok = await 发送点歌结果(eff_group_openid, eff_msg_id, _song_info)
 
                         # 消费 msg_id
                         if not msg_id:
@@ -12103,75 +12113,6 @@ class MessageHandler:
         asyncio.create_task(music_task())
         return {"_handled": True}
 
-    async def _music_send_voice_only(self, group_openid: str, msg_id: str, voice_data: bytes, filename: str) -> bool:
-        """官方模式：退化方案 - 只发一条语音（富媒体上传接口）"""
-        import json as _json
-        try:
-            import official_bot_adapter
-            # 1. 富媒体上传，获取 file_info
-            file_info = await upload_voice_official_group(group_openid, voice_data, filename)
-            if not file_info:
-                print("[点歌] ❌ 退化方案：语音富媒体上传失败")
-                return False
-            # 2. 发送语音消息（带 3 次重试 + 强制超时，容忍 WinError 121）
-            token = official_bot_adapter.ensure_token()
-            if not token:
-                print("[点歌] ❌ 退化方案：无有效 Token")
-                return False
-            url = f"https://api.bot.qq.com/v2/groups/{group_openid}/messages"
-            payload = {
-                "msg_type": 7,
-                "media": {"file_info": file_info}
-            }
-            if msg_id:
-                payload["msg_id"] = msg_id
-            import aiohttp
-            headers = {"Authorization": f"QQBot {token}", "Content-Type": "application/json"}
-            timeout_tip = "❌ 点歌成功，但语音发送超时，请稍后重试"
-
-            for attempt in range(1, 4):
-                try:
-                    async with aiohttp.ClientSession() as session:
-                        async with session.post(
-                            url, json=payload, headers=headers,
-                            timeout=aiohttp.ClientTimeout(total=60, connect=15, sock_read=30)
-                        ) as resp:
-                            if resp.status == 200:
-                                print("[点歌] ✅ 退化方案：语音发送成功")
-                                return True
-                            else:
-                                text = await resp.text()
-                                print(f"[点歌] ❌ 退化方案：语音发送失败（第{attempt}次）HTTP {resp.status} - {text[:200]}")
-                except asyncio.TimeoutError:
-                    print(f"[点歌] ⏱️ 退化方案：语音发送超时（第{attempt}次，WinError 121 类），稍后重试")
-                except aiohttp.ClientOSError as ce:
-                    print(f"[点歌] ⏱️ 退化方案：语音发送连接超时（第{attempt}次）: {ce}")
-                except aiohttp.ClientError as ce:
-                    print(f"[点歌] ❌ 退化方案：语音发送网络错误（第{attempt}次）: {type(ce).__name__}: {ce}")
-                except Exception as e:
-                    print(f"[点歌] ❌ 退化方案：语音发送异常（第{attempt}次）: {type(e).__name__}: {e}")
-
-                if attempt < 3:
-                    try:
-                        await asyncio.sleep(2)
-                    except Exception:
-                        pass
-
-            # 3 次都失败 → 降级为纯文本提示，绝不抛出卡死
-            print(f"[点歌] 🚫 语音发送 3 次均失败，降级为纯文本提示")
-            try:
-                await send_message_official(timeout_tip, group_openid=group_openid, official_msg_id=None)
-            except Exception as e:
-                print(f"[点歌] ❌ 降级提示发送失败: {e}")
-            return False
-        except Exception as e:
-            # 外层兜底：绝不抛出，降级为纯文本提示
-            print(f"[点歌] 🚫 退化方案：语音发送整体异常（已降级）: {type(e).__name__}: {e}")
-            try:
-                await send_message_official("❌ 点歌成功，但语音发送超时，请稍后重试", group_openid=group_openid, official_msg_id=None)
-            except Exception:
-                pass
-            return False
 
     async def _send_reply_via_adapter(self, reply: Dict):
         """通过适配器发送回复"""
