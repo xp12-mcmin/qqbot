@@ -8106,8 +8106,10 @@ class MessageHandler:
         # ============================================================
         if text_lower.startswith(("!清除全部刷屏记录", "！清除全部刷屏记录", "!清全部记录", "！清全部记录")):
             print(f"[命令] 匹配到清除全部刷屏记录")
-            if not self.admin_manager.is_admin(user_id):
-                return self._create_reply(message_type, user_id, group_id, "❌ 只有AI管理员可以操作")
+            _作者刷 = dict((raw_message_data or {}).get("sender") or {})
+            _作者刷.setdefault("user_id", user_id)
+            if not await self._鉴权群管或管理员(_作者刷, user_id=user_id):
+                return self._create_reply(message_type, user_id, group_id, "❌ 权限不足：只有群主、群管或管理员可以操作")
             
             if message_type != "group" or not group_id:
                 return self._create_reply(message_type, user_id, group_id, "❌ 该命令只能在群聊中使用")
@@ -8836,9 +8838,11 @@ class MessageHandler:
             if message_type != "group":
                 return self._create_reply(message_type, user_id, group_id, "❌ 该命令只能在群聊中使用")
             
-            # 检查权限（只有AI管理员可以改机器人名字）
-            if not self.admin_manager.is_admin(user_id):
-                return self._create_reply(message_type, user_id, group_id, "❌ 只有AI管理员可以修改机器人名字")
+            # 检查权限（群主/群管/管理员均可）
+            _作者名 = dict((raw_message_data or {}).get("sender") or {})
+            _作者名.setdefault("user_id", user_id)
+            if not await self._鉴权群管或管理员(_作者名, user_id=user_id):
+                return self._create_reply(message_type, user_id, group_id, "❌ 权限不足：只有群主、群管或管理员可以修改机器人名字")
             
             # 提取新名字
             import re
@@ -8866,8 +8870,10 @@ class MessageHandler:
             return self._create_reply(message_type, user_id, group_id, f"✅ 已将机器人名字改为：{new_name}")
         # ========== AI 文本违禁词审核（手动开关） ==========
         if text_lower.startswith(("!ai审核", "！ai审核", "!AI审核", "！AI审核")):
-            if not is_admin:
-                return self._create_reply(message_type, user_id, group_id, "❌ 只有AI管理员可以管理AI审核")
+            _作者AI = dict((raw_message_data or {}).get("sender") or {})
+            _作者AI.setdefault("user_id", user_id)
+            if not await self._鉴权群管或管理员(_作者AI, user_id=user_id):
+                return self._create_reply(message_type, user_id, group_id, "❌ 权限不足：只有群主、群管或管理员可以管理AI审核")
             parts = text.split()
             if len(parts) < 2:
                 cfg = getattr(self, "_ai_moderation_config", {}) or {}
@@ -8927,8 +8933,10 @@ class MessageHandler:
         # ========== 违禁词检测管理 ==========
         # ========== 违禁词检测管理 ==========
         if text_lower.startswith(("!违禁词", "！违禁词")):
-            if not is_admin:
-                return self._create_reply(message_type, user_id, group_id, "❌ 只有AI管理员可以管理违禁词")
+            _作者违 = dict((raw_message_data or {}).get("sender") or {})
+            _作者违.setdefault("user_id", user_id)
+            if not await self._鉴权群管或管理员(_作者违, user_id=user_id):
+                return self._create_reply(message_type, user_id, group_id, "❌ 权限不足：只有群主、群管或管理员可以管理违禁词")
 
             if not hasattr(self, 'banned_word_detector') or not self.banned_word_detector:
                 return self._create_reply(message_type, user_id, group_id, "❌ 违禁词模块未初始化")
@@ -9534,6 +9542,21 @@ class MessageHandler:
         
             # 设置欢迎消息
         if text_lower.startswith(("!设置欢迎", "！设置欢迎")):
+            # 【权限】欢迎语设置属于入群欢迎功能，严格仅限群主
+            _作者设 = dict((raw_message_data or {}).get("sender") or {})
+            _作者设.setdefault("user_id", user_id)
+            _身份设 = _取作者身份(raw_message_data, getattr(self, "_真实作者身份映射", None))
+            _设权限 = False
+            try:
+                _设权限 = await _perm.check_permission(
+                    {"member_openid": _身份设["member_openid"] or _作者设.get("member_openid", ""),
+                     "member_role": _身份设["member_role"]},
+                    require_owner=True, user_id=user_id)
+            except Exception as _e_set:
+                print(f"[权限] ⚠️ 设置欢迎鉴权异常: {_e_set}")
+            if not _设权限:
+                return self._create_reply(message_type, user_id, group_id,
+                    "❌ 权限不足：只有群主才能设置欢迎语")
             parts = text.split(maxsplit=1)
             if len(parts) >= 2:
                 welcome_msg = parts[1]
@@ -9910,9 +9933,11 @@ class MessageHandler:
                 duration = 2505600
                 print(f"[禁言] 时长超过29天，自动调整为29天")
             
-            # 检查是否有权限禁言（只有AI管理员可以禁言）
-            if not is_admin:
-                return self._create_reply(message_type, user_id, group_id, "❌ 只有AI管理员可以禁言")
+            # 检查是否有权限禁言（群主/群管/管理员均可，仅限本群）
+            _作者禁 = dict((raw_message_data or {}).get("sender") or {})
+            _作者禁.setdefault("user_id", user_id)
+            if not await self._鉴权群管或管理员(_作者禁, user_id=user_id):
+                return self._create_reply(message_type, user_id, group_id, "❌ 权限不足：只有群主、群管或管理员可以禁言")
             
             # 检查是否在群里（群聊才能禁言）
             if message_type != "group":
@@ -10325,8 +10350,10 @@ class MessageHandler:
                         "☁️ 防人机验证已关闭，恢复自由发言。")
                 return self._create_reply(message_type, user_id, group_id, "❌ 保存失败，请稍后重试")
 
-            if not is_admin:
-                return self._create_reply(message_type, user_id, group_id, "❌ 只有AI管理员可以操作")
+            _作者审 = dict((raw_message_data or {}).get("sender") or {})
+            _作者审.setdefault("user_id", user_id)
+            if not await self._鉴权群管或管理员(_作者审, user_id=user_id, group_openid=_cur_group_openid or None):
+                return self._create_reply(message_type, user_id, group_id, "❌ 权限不足：只有群主、群管或管理员可以操作")
             
             if not hasattr(self, 'group_audit') or not self.group_audit:
                 return self._create_reply(message_type, user_id, group_id, "❌ 进群审核模块未初始化")
