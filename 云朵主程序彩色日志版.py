@@ -7727,12 +7727,26 @@ class MessageHandler:
                 print(f"[DEBUG] 不回复，跳过")
                 return None
             
-            # 黑名单检查
-            if user_id and self.blacklist.is_banned(user_id):
-                msg = "您已被加入黑名单，无法使用功能"
-                if message_type == "group":
-                    msg = f"[CQ:at,qq={user_id}] {msg}"
-                return self._create_reply(message_type, user_id, group_id, msg)
+            # 黑名单检查（全局 + 本群 双层）
+            if user_id:
+                _被禁 = False
+                _禁止作用域 = ""
+                try:
+                    import ban_manager as _bm_chk
+                    _gid_chk = (data or {}).get("_official_group_openid") or \
+                               (getattr(self, "_official_group_openid_cache", {}) or {}).get(str(group_id), "")
+                    _被禁, _禁止作用域, _禁止原因 = await _bm_chk.是否被禁止(_gid_chk, user_id)
+                except Exception as _e_bm:
+                    print(f"[封禁] ⚠️ 双层黑名单检查异常，回退旧黑名单: {_e_bm}")
+                    _被禁 = self.blacklist.is_banned(user_id)
+                    _禁止作用域 = "全局"
+
+                if _被禁:
+                    print(f"[封禁] 🚫 拦截被封禁用户: {user_id} 作用域={_禁止作用域}")
+                    _msg禁 = "您已被加入黑名单，无法使用功能"
+                    if message_type == "group":
+                        _msg禁 = f"[CQ:at,qq={user_id}] {_msg禁}"
+                    return self._create_reply(message_type, user_id, group_id, _msg禁)
             
             # 提取文本
             text = self._extract_pure_text(data)
@@ -10066,126 +10080,197 @@ class MessageHandler:
         # ---------- 13.6 黑名单 ----------
         # ---------- 13.6 黑名单 ----------
         # ---------- 13.6 黑名单 ----------
+        # ============================================================
+        # 【封禁 !ban】动态作用域：全局权限 / 本群权限
+        # ============================================================
         if text_lower.startswith(("!ban", "！ban", "!封禁", "！封禁")):
             parts = text.split()
-            # 注：@ 提及会在 _extract_pure_text 里被剥离，故 text 可能只剩 "!ban"。
-            # 只要原始消息里能提取到 @ 目标，就不受 len(parts) >= 2 限制。
             target = self._extract_ban_target(raw_message_data) or None
             print(f"[ban调试] 从 @ 提取目标: {target}")
-            if len(parts) >= 2 or target:
-                # ===== 提取 @ 目标（支持 OneBot CQ / 官方 <@openid> / 段数组）=====
-                # （已在上面提前提取，此处保持原逻辑继续尝试文本参数）
-                
-                # ===== 如果没找到 @，取第一个数字参数（支持任意长度：短号 / 纯QQ / 官方openid假QQ/字母+数字混合ID）=====
+
+            if target or len(parts) >= 2:
+                # ---- 提取目标若仍未有，从参数/文本正则兜底 ----
                 if not target:
-                    import re
-                    # 遍历参数，优先取「数字+字母混合 或 纯数字」的 ID（跳过命令本身）
+                    import re as _re_ban
                     for part in parts[1:]:
-                        # 去掉可能的时长单位后缀（s/m/h/d/w/月/年 等）后再判定
-                        _base = re.sub(r'(s|秒|m|分|分钟|h|时|小时|d|天|w|周|月|年)$', '', part, flags=re.IGNORECASE)
-                        # 目标 ID：纯数字（任意长度）或 字母+数字混合（>=3 位）
-                        if re.fullmatch(r'[A-Za-z0-9]{3,}', part) or (_base and re.fullmatch(r'[A-Za-z0-9]{3,}', _base) and _base != part):
+                        _base = _re_ban.sub(r'(s|秒|m|分|分钟|h|时|小时|d|天|w|周|月|年)$', '', part, flags=_re_ban.IGNORECASE)
+                        if _re_ban.fullmatch(r'[A-Za-z0-9]{3,}', part) or (_base and _re_ban.fullmatch(r'[A-Za-z0-9]{3,}', _base) and _base != part):
                             target = part
                             print(f"[ban调试] 从参数提取目标: {target}")
                             break
-                    # 仍未找到：从命令文本里搜一串长数字/字母+数字混合 ID（排除 !ban/！ban/封禁 等前缀）
                     if not target:
-                        _m = re.search(r'(?<![A-Za-z0-9!])([A-Za-z0-9]{5,})(?!\s*[smhdw月天周年时分秒]|\b)', text)
+                        _m = _re_ban.search(r'(?<![A-Za-z0-9!])([A-Za-z0-9]{5,})(?!\s*[smhdw月天周年时分秒]|\b)', text)
                         if _m:
                             target = _m.group(1)
                             print(f"[ban调试] 从文本正则提取目标: {target}")
-                
+
                 if not target:
-                    return self._create_reply(message_type, user_id, group_id, 
+                    return self._create_reply(message_type, user_id, group_id,
                         "❌ 请 @ 要封禁的人，或输入 QQ 号\n📝 格式: !ban @用户 [时长] [原因]")
-                
-                # ========== 解析时长和原因 ==========
-                duration = 0
-                duration_text = ""
-                reason_parts = []
-                
+
+                # ---- 解析时长与原因 ----
+                import re as _re_ban2
+                duration, duration_text, reason_parts = 0, "", []
                 for part in parts[1:]:
                     if part == target:
                         continue
-                    # 检查是否是时长（数字+单位 或 纯数字作为秒）
-                    if re.match(r'^(\d+)(s|秒|m|分|分钟|h|时|小时|d|天|w|周|月|年)$', part.lower()):
+                    if _re_ban2.match(r'^(\d+)(s|秒|m|分|分钟|h|时|小时|d|天|w|周|月|年)$', part.lower()):
                         if not duration_text:
                             duration_text = part
                             continue
-                    # 纯数字且不是目标，当作秒数
-                    if re.match(r'^\d+$', part) and part != target:
+                    if _re_ban2.match(r'^\d+$', part) and part != target:
                         if not duration_text:
                             duration_text = part + "s"
                             continue
                     reason_parts.append(part)
-                
                 if duration_text:
                     duration = self._parse_duration_ban(duration_text)
-                
                 reason = " ".join(reason_parts) if reason_parts else "管理员封禁"
-                
                 if duration > 0:
                     duration_desc = self._format_duration(duration)
                     full_reason = f"{reason}（封禁{duration_desc}）"
                 else:
                     duration_desc = "永久"
                     full_reason = reason
-                
-                result = self.blacklist.ban_user(target, full_reason, duration)
-                if result == "default_admin":
-                    return self._create_reply(message_type, user_id, group_id, 
-                        "⚠️ 无法封禁默认管理员（这是机器人的作者，懂吗？）")
-                elif result:
-                    return self._create_reply(message_type, user_id, group_id, 
-                        f"✅ 已封禁 {target}\n📋 原因: {reason}\n⏰ 时长: {duration_desc}")
-                else:
-                    return self._create_reply(message_type, user_id, group_id, f"❌ 用户 {target} 已在黑名单中")
-            
-            return self._create_reply(message_type, user_id, group_id, "📝 格式: !ban @用户 [时长] [原因]\n⏰ 时长示例: 30s, 5m, 2h, 1d, 1w, 1月（留空为永久）")
 
-        # ---------- 解封命令 !unban / !解封 ----------
-        # 注：!解封 与 !unban 共用同一分支，权限锁统一在下方 DEFAULT_ADMINS 校验处处理
+                # ---- 判定执行者作用域（超管/AI管理员=全局，群主/群管=本群）----
+                import ban_manager as _bm
+                _作者_ban = dict((raw_message_data or {}).get("sender") or {})
+                _作者_ban.setdefault("user_id", user_id)
+                _身份_ban = _取作者身份(raw_message_data, getattr(self, "_真实作者身份映射", None))
+                _作者_ban["member_openid"] = _身份_ban["member_openid"] or _作者_ban.get("member_openid", "")
+                _作者_ban["member_role"] = _身份_ban["member_role"] or _作者_ban.get("role", "")
+
+                _作用域 = ""
+                # ① 超管 / AI管理员 → 全局权限（最高优先）
+                if _perm.是超管(_作者_ban.get("member_openid"), _作者_ban.get("user_id"), user_id):
+                    _作用域 = "全局"
+                else:
+                    try:
+                        if self.admin_manager and self.admin_manager.is_admin(str(user_id)):
+                            _作用域 = "全局"
+                    except Exception:
+                        pass
+                # ② 群主 / 群管 → 本群权限
+                if not _作用域:
+                    if await self._鉴权群管或管理员(_作者_ban, user_id=user_id):
+                        _作用域 = "本群"
+
+                if not _作用域:
+                    print(f"[封禁操作] 🚫 权限不足: user={user_id} role={_身份_ban['member_role']!r}")
+                    return self._create_reply(message_type, user_id, group_id,
+                        "❌ 权限不足：只有群主、群管或管理员可以封禁")
+
+                # ---- 执行封禁 ----
+                _操作者 = str(user_id)
+                if _作用域 == "全局":
+                    _ok, _msg = await _bm.全局封禁(target, full_reason, duration, _操作者)
+                else:
+                    _gid_ban = (raw_message_data or {}).get("_official_group_openid") or \
+                               (getattr(self, "_official_group_openid_cache", {}) or {}).get(str(group_id), "")
+                    if not _gid_ban:
+                        return self._create_reply(message_type, user_id, group_id,
+                            "❌ 无法识别本群 openid，请稍后重试")
+                    _ok, _msg = await _bm.本群封禁(_gid_ban, target, full_reason, duration, _操作者)
+
+                return self._create_reply(message_type, user_id, group_id, _msg)
+
+            return self._create_reply(message_type, user_id, group_id,
+                "📝 格式: !ban @用户 [时长] [原因]")
+
+        # ============================================================
+        # 【解封 !unban】严格防越权：群管不能解全局封禁
+        # ============================================================
         if text_lower.startswith(("!unban", "！unban", "!解封", "！解封")):
             parts = text.split()
-            # 注：@ 提及会在 _extract_pure_text 里被剥离，故 text 可能只剩 "!unban"。
-            # 只要原始消息里能提取到 @ 目标，就不受 len(parts) >= 2 限制。
             target = self._extract_ban_target(raw_message_data) or None
-            if len(parts) >= 2 or target:
-                # ===== 提取 @ 目标（支持 OneBot CQ / 官方 <@openid> / 段数组）=====
-                # （已在上面提前提取）
-                
-                # ===== 如果没找到 @，取第一个 ID 参数（支持任意长度：纯QQ / 官方openid假QQ / 字母+数字混合）=====
+
+            if target or len(parts) >= 2:
                 if not target:
-                    import re
+                    import re as _re_ub
                     for part in parts[1:]:
-                        _base = re.sub(r'(s|秒|m|分|分钟|h|时|小时|d|天|w|周|月|年)$', '', part, flags=re.IGNORECASE)
-                        if re.fullmatch(r'[A-Za-z0-9]{3,}', part) or (_base and re.fullmatch(r'[A-Za-z0-9]{3,}', _base) and _base != part):
+                        _base = _re_ub.sub(r'(s|秒|m|分|分钟|h|时|小时|d|天|w|周|月|年)$', '', part, flags=_re_ub.IGNORECASE)
+                        if _re_ub.fullmatch(r'[A-Za-z0-9]{3,}', part) or (_base and _re_ub.fullmatch(r'[A-Za-z0-9]{3,}', _base) and _base != part):
                             target = part
                             print(f"[unban调试] 从参数提取目标: {target}")
                             break
                     if not target:
-                        _m = re.search(r'(?<![A-Za-z0-9!])([A-Za-z0-9]{5,})(?!\s*[smhdw月天周年时分秒]|\b)', text)
+                        _m = _re_ub.search(r'(?<![A-Za-z0-9!])([A-Za-z0-9]{5,})(?!\s*[smhdw月天周年时分秒]|\b)', text)
                         if _m:
                             target = _m.group(1)
-                            print(f"[unban调试] 从文本正则提取目标: {target}")
-                
+
                 if not target:
-                    return self._create_reply(message_type, user_id, group_id, 
-                        "❌ 请 @ 要解封的人，或输入 QQ 号\n📝 格式: !unban @用户")
-                
-                # ==================== 【终极防御】解封权限锁死 ====================
-                # 只有硬编码默认管理员（DEFAULT_ADMINS）才能解封，群管/普通管理员无权解封
-                # 开发者如需手动解封，请编辑本地 data/blacklist.json
-                if str(user_id) not in DEFAULT_ADMINS:
                     return self._create_reply(message_type, user_id, group_id,
-                        "❌ 权限不足：该用户因辱骂系统被底层锁定，群管无权解封！请停止你的越权行为。")
-                
-                if self.blacklist.unban_user(target):
-                    return self._create_reply(message_type, user_id, group_id, f"✅ 已解封 {target}")
+                        "❌ 请 @ 要解封的人，或输入 QQ 号\n📝 格式: !unban @用户")
+
+                import ban_manager as _bm2
+                _作者_ub = dict((raw_message_data or {}).get("sender") or {})
+                _作者_ub.setdefault("user_id", user_id)
+                _身份_ub = _取作者身份(raw_message_data, getattr(self, "_真实作者身份映射", None))
+                _作者_ub["member_openid"] = _身份_ub["member_openid"] or _作者_ub.get("member_openid", "")
+                _作者_ub["member_role"] = _身份_ub["member_role"] or _作者_ub.get("role", "")
+
+                # ---- 判定执行者作用域 ----
+                _作用域_ub = ""
+                if _perm.是超管(_作者_ub.get("member_openid"), _作者_ub.get("user_id"), user_id):
+                    _作用域_ub = "全局"
                 else:
-                    return self._create_reply(message_type, user_id, group_id, f"❌ 用户 {target} 不在黑名单中")
-            
+                    try:
+                        if self.admin_manager and self.admin_manager.is_admin(str(user_id)):
+                            _作用域_ub = "全局"
+                    except Exception:
+                        pass
+                if not _作用域_ub:
+                    if await self._鉴权群管或管理员(_作者_ub, user_id=user_id):
+                        _作用域_ub = "本群"
+
+                if not _作用域_ub:
+                    print(f"[封禁操作] 🚫 解封权限不足: user={user_id}")
+                    return self._create_reply(message_type, user_id, group_id,
+                        "❌ 权限不足：只有群主、群管或管理员可以解封")
+
+                # ============================================================
+                # 【核心防越权】黑名单交叉校验
+                # 群管（本群权限）绝对不允许解全局封禁
+                # ============================================================
+                _是否全局封, _全局原因 = await _bm2.查全局封禁(target)
+                if _作用域_ub == "本群" and _是否全局封:
+                    print(f"[封禁操作] 🛡️ 拦截越权解封: 群管{user_id} 试图解全局封禁用户{target}")
+                    return self._create_reply(message_type, user_id, group_id,
+                        "❌ 该用户已被全局封禁，仅开发者有权解除。")
+
+                _操作者_ub = str(user_id)
+                if _作用域_ub == "全局":
+                    # 超管：先解全局，再解本群（两边都清干净）
+                    if _是否全局封:
+                        _ok1, _m1 = await _bm2.全局解封(target, _操作者_ub)
+                    else:
+                        _ok1, _m1 = False, ""
+                    _gid_ub = (raw_message_data or {}).get("_official_group_openid") or \
+                              (getattr(self, "_official_group_openid_cache", {}) or {}).get(str(group_id), "")
+                    _ok2, _m2 = await _bm2.本群解封(_gid_ub, target, _操作者_ub) if _gid_ub else (False, "")
+                    if _ok1 and _ok2:
+                        return self._create_reply(message_type, user_id, group_id,
+                            f"✅ 已解除 {target} 的全局封禁和本群封禁")
+                    if _ok1:
+                        return self._create_reply(message_type, user_id, group_id, _m1)
+                    if _ok2:
+                        return self._create_reply(message_type, user_id, group_id, _m2)
+                    return self._create_reply(message_type, user_id, group_id,
+                        f"❌ 用户 {target} 不在任何黑名单中")
+                else:
+                    # 群管：只能解本群
+                    _gid_ub2 = (raw_message_data or {}).get("_official_group_openid") or \
+                               (getattr(self, "_official_group_openid_cache", {}) or {}).get(str(group_id), "")
+                    if not _gid_ub2:
+                        return self._create_reply(message_type, user_id, group_id,
+                            "❌ 无法识别本群 openid，请稍后重试")
+                    _ok3, _m3 = await _bm2.本群解封(_gid_ub2, target, _操作者_ub)
+                    return self._create_reply(message_type, user_id, group_id, _m3)
+
             return self._create_reply(message_type, user_id, group_id, "📝 格式: !unban @用户")
+
+
 # ---------- 查看黑名单 ----------
         import re
         if text_lower in ["!blacklist", "！blacklist", "!黑名单", "！黑名单", "!黑名单列表", "！黑名单列表"]:
