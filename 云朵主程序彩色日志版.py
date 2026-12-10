@@ -7765,7 +7765,21 @@ class MessageHandler:
                     return command_response
                 return None
 
+            # ============================================================
+            # 【终极防漏拦截网】绝对不允许 ! | ！ | / 开头的文本掉进 AI 聊天
+            # 只要是指令前缀，走到这里说明没被任何分支处理 → 硬性拦截
+            # ============================================================
+            _前置文本 = (text or "").strip()
+            if _前置文本[:1] in ("!", "！", "/"):
+                print(f"[指令拦截网] 🛡️ 未匹配到任何指令分支，已拦截（不进入 AI）: {_前置文本[:40]!r}")
+                return self._create_reply(message_type, user_id, group_id,
+                    "❌ 未知指令，请发送 !帮助 查看指令列表")
+
             # ========== 只有命令没匹配到，才继续执行后面的逻辑 ==========
+            
+            # ========== 【强制约束】AI 聊天只处理无指令前缀的普通聊天 ==========
+            if _前置文本[:1] in ("!", "！", "/"):
+                return None
             
             # 敏感词检测
             if hasattr(self, 'ai') and hasattr(self.ai, 'personality_mgr'):
@@ -7810,6 +7824,11 @@ class MessageHandler:
                     )
 
             # ========== AI聊天 ==========
+            # 【最后防线】AI 只处理无指令前缀的普通聊天，! | ！ | / 开头一律不进 AI
+            if (text or "").strip()[:1] in ("!", "！", "/"):
+                print(f"[AI守卫] 🛡️ 指令前缀文本禁止进入 AI: {(text or '').strip()[:40]!r}")
+                return self._create_reply(message_type, user_id, group_id,
+                    "❌ 未知指令，请发送 !帮助 查看指令列表")
             raw_message = data.get("message", "")
             return await self._handle_ai_chat(text, user_id, message_type, group_id, raw_message, local_image_paths=data.get("_local_image_paths"))
         
@@ -8747,9 +8766,9 @@ class MessageHandler:
             return self._create_reply(message_type, user_id, group_id, f"🍵 随机绿茶语录:\n{phrase}")
         
         # ========== 13. 需要管理员权限的命令 ==========
+        # 注意：这里绝不能 `return None`！否则非 AI 管理员的指令会直接掉进 AI 聊天。
+        # 各具体指令分支自己会做鉴权并给出「权限不足」提示。
         is_admin = self.admin_manager.is_admin(user_id)
-        if not is_admin:
-            return None
         # 在管理员命令区域添加
         if text_lower == "!申请列表":
             if not self.admin_manager.is_admin(user_id):
