@@ -107,7 +107,89 @@ async def _是超管(user_id) -> bool:
 
 
 # ========== 版本标记（用于确认是否重启成功 / 跑的哪版代码）==========
-权限体系版本 = "perm-v3-owner-role-2026-12-10"
+权限体系版本 = "perm-v4-deep-author-2026-12-10"
+
+
+def _取作者身份(raw_message_data) -> dict:
+    """多层级提取作者身份（member_openid / member_role / user_id）。
+
+    兼容三种结构：
+      ① 官方原始事件外层包装：{"d": {"author": {"member_openid":..., "member_role":...}}}
+      ② 适配器拍平：          {"author": {"member_openid":..., "member_role":...}}
+      ③ 内部 sender 结构：    {"sender": {"user_id":..., "role":...}, "_member_role":...}
+
+    返回统一 dict：{"member_openid":..., "member_role":"owner"/"admin"/"member", "user_id":...}
+    """
+    _结果 = {"member_openid": "", "member_role": "", "user_id": ""}
+    try:
+        if not isinstance(raw_message_data, dict):
+            return _结果
+        _rt = raw_message_data
+
+        # ===== 收集所有可能的 author 字典（按优先级）=====
+        _候选作者 = []
+        try:
+            _d = _rt.get("d")
+            if isinstance(_d, dict) and isinstance(_d.get("author"), dict):
+                _候选作者.append(_d["author"])          # ① 原始事件 d.author
+        except Exception:
+            pass
+        if isinstance(_rt.get("author"), dict):
+            _候选作者.append(_rt["author"])             # ② 拍平 author
+        if isinstance(_rt.get("sender"), dict):
+            _候选作者.append(_rt["sender"])             # ③ 内部 sender
+
+        # ===== 提取 role =====
+        _role = ""
+        for _a in _候选作者:
+            for _k in ("member_role", "role", "memberRole"):
+                _v = str(_a.get(_k) or "").strip().lower()
+                if _v:
+                    _role = _v
+                    break
+            if _role:
+                break
+        # 顶层兜底字段
+        if not _role:
+            for _k in ("_member_role", "member_role", "role"):
+                _v = str(_rt.get(_k) or "").strip().lower()
+                if _v:
+                    _role = _v
+                    break
+
+        # ===== 提取 openid =====
+        _openid = ""
+        for _a in _候选作者:
+            for _k in ("member_openid", "union_openid", "openid", "id"):
+                _v = str(_a.get(_k) or "").strip()
+                if _v:
+                    _openid = _v
+                    break
+            if _openid:
+                break
+        if not _openid:
+            for _k in ("_official_user_openid", "member_openid", "user_openid"):
+                _v = str(_rt.get(_k) or "").strip()
+                if _v:
+                    _openid = _v
+                    break
+
+        # ===== 提取 user_id（伪QQ/真实QQ）=====
+        _uid = ""
+        for _a in _候选作者:
+            _v = str(_a.get("user_id") or "").strip()
+            if _v:
+                _uid = _v
+                break
+        if not _uid:
+            _uid = str(_rt.get("user_id") or "").strip()
+
+        _结果["member_openid"] = _openid
+        _结果["member_role"] = _role
+        _结果["user_id"] = _uid
+    except Exception as _e:
+        print(f"[权限] ⚠️ _取作者身份 异常: {_e}")
+    return _结果
 
 # ========== 启动前清理旧连接/会话缓存（防止旧号会话被复用） ==========
 def _clear_old_session_cache():
@@ -8076,17 +8158,18 @@ class MessageHandler:
             if message_type != "group":
                 return self._create_reply(message_type, user_id, group_id, "❌ 该命令只能在群聊中使用")
 
-            _作者_兜底 = dict((raw_message_data or {}).get("sender") or {})
-            _作者_兜底.setdefault("user_id", user_id)
-            # ===== 显式取出 member_role（适配器有时只放顶层 _member_role，sender.role 可能缺失）=====
-            _role_兜底 = str(
-                (raw_message_data or {}).get("_member_role")
-                or _作者_兜底.get("role")
-                or _作者_兜底.get("member_role")
-                or ""
-            ).strip().lower()
+            # ===== 【修复】多层级提取作者身份（兼容 d.author / author / sender 三种结构）=====
+            _身份_兜底 = _取作者身份(raw_message_data)
+            _role_兜底 = _身份_兜底["member_role"]
+            _作者_兜底 = {
+                "member_openid": _身份_兜底["member_openid"] or (raw_message_data or {}).get("_official_user_openid") or "",
+                "member_role": _role_兜底,
+                "role": _role_兜底,
+                "user_id": _身份_兜底["user_id"] or str(user_id),
+            }
+            print(f"[修复调试] 提取到的 Role: {_role_兜底}, OpenID: {_作者_兜底.get('member_openid')}")
             print(f"[权限] 🔍 开关欢迎鉴权({权限体系版本}): user={user_id} role={_role_兜底 or '（空）'} "
-                  f"openid={_作者_兜底.get('member_openid') or _作者_兜底.get('id') or (raw_message_data or {}).get('_official_user_openid') or '-'}")
+                  f"openid={_作者_兜底.get('member_openid') or '-'}")
             _gid_open_兜底 = ""
             try:
                 _gid_open_兜底 = (raw_message_data or {}).get("_official_group_openid") or ""
