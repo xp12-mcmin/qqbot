@@ -31,6 +31,153 @@ def _verify_module():
 _verify_module()
 # 🆕 导入媒体下载器
 from media_downloader import MediaDownloader
+import re
+
+# ==================== 统一附件/富媒体解析 ====================
+未知附件占位 = "[未知附件/表情]"
+未知附件撤回话术 = "☁️ 对方撤回了一条无法解析的消息"
+
+# 官方 content 里残留的表情代码：<faceType=1,faceId="123",ext="...">、<faceType=5>
+# 以及 <emoji id=..>、<mface ...> 等富媒体占位
+_表情代码正则 = re.compile(
+    r"<(?:faceType|emoji|mface|face)\b[^>]*>",
+    re.IGNORECASE,
+)
+_裸标签正则 = re.compile(r"<[^<>]{1,200}>")
+
+
+def _提取附件真实url(att: dict) -> str:
+    """尽力从单个官方附件里挖出真实可访问 url；挖不到返回 ""。
+
+    官方 attachments 结构在不同事件/版本间不稳定，这里按可能性从高到低尝试：
+      · att["image"]["url"] / att["image_info"]["url"] / att["video"]["url"] ...
+      · att["url"]
+      · att["file_info"] / att["media"] 里再套一层的情况
+    """
+    if not isinstance(att, dict):
+        return ""
+    try:
+        # ① 子结构（image/image_info/video/voice/audio/file/file_info/media）
+        for _k in ("image", "image_info", "video", "video_info",
+                   "voice", "voice_info", "audio", "file", "file_info", "media"):
+            _sub = att.get(_k)
+            if isinstance(_sub, dict):
+                _u = _sub.get("url") or _sub.get("src") or _sub.get("file_url")
+                if _u:
+                    return str(_u)
+            elif isinstance(_sub, str) and _sub.startswith(("http://", "https://")):
+                return _sub
+        # ② 顶层 url
+        for _k in ("url", "src", "file_url", "download_url"):
+            _u = att.get(_k)
+            if _u:
+                return str(_u)
+    except Exception as e:
+        print(f"[附件解析] ⚠️ 提取 url 异常: {e}")
+    return ""
+
+
+def _判定附件类型(att: dict, url: str) -> str:
+    """判定附件类型，返回 image / video / voice / file / unknown。"""
+    try:
+        _ct = str(att.get("content_type") or att.get("contentType") or "").lower()
+        _tp = str(att.get("type") or "").lower()
+        if _ct.startswith("image/") or _tp == "image":
+            return "image"
+        if _ct.startswith("video/") or _tp in ("video", "video/"):
+            return "video"
+        if _ct.startswith("audio/") or _ct in ("voice", "audio") or _tp in ("voice", "audio"):
+            return "voice"
+        if _ct == "file" or _tp == "file":
+            return "file"
+        # 无 content_type 时用 url 后缀兜底
+        _low = url.lower().split("?")[0]
+        for _ext, _kind in ((".jpg", "image"), (".jpeg", "image"), (".png", "image"),
+                            (".gif", "image"), (".webp", "image"),
+                            (".mp4", "video"), (".mov", "video"),
+                            (".mp3", "voice"), (".silk", "voice"), (".amr", "voice")):
+            if _low.endswith(_ext):
+                return _kind
+    except Exception:
+        pass
+    return "unknown"
+
+
+def 解析官方附件(附件列表) -> dict:
+    """把官方 attachments 数组归一化成缓存友好的结构。
+
+    返回 {
+        "text":    "纯文本（表情代码已替换为 [表情]）",
+        "images":  [url, ...],           # 有真实 url 的图片
+        "voices":  [{"url":..., "file":...}, ...],
+        "files":   [{"url":..., "filename":...}, ...],
+        "unknown": ["[未知附件/表情]", ...]  # 解析不出 url 的富媒体
+    }
+    任何异常都降级为空结构，绝不抛出。
+    """
+    _res = {"text": "", "images": [], "voices": [], "files": [], "unknown": []}
+    try:
+        if not isinstance(附件列表, (list, tuple)):
+            return _res
+
+        for _att in 附件列表:
+            if not isinstance(_att, dict):
+                _res["unknown"].append(未知附件占位)
+                print(f"[附件解析] ⚠️ 非 dict 附件，降级为 {未知附件占位}: {str(_att)[:80]}")
+                continue
+
+            _url = _提取附件真实url(_att)
+            _kind = _判定附件类型(_att, _url)
+            _name = str(_att.get("filename") or _att.get("file_name")
+                        or _att.get("name") or "")
+
+            if not _url:
+                # 拉不出真实 url → 一律降级，不让上层拿到半成品
+                _res["unknown"].append(未知附件占位)
+                print(f"[附件解析] ⚠️ 附件无可用 url，降级为 {未知附件占位}: "
+                      f"type={_att.get('type')!r} content_type={_att.get('content_type')!r} "
+                      f"keys={list(_att.keys())[:8]}")
+                continue
+
+            if _kind == "image":
+                if _url not in _res["images"]:
+                    _res["images"].append(_url)
+                print(f"[附件解析] 🖼️ 图片 url: {_url[:120]}")
+            elif _kind == "voice":
+                _res["voices"].append({"url": _url, "file": _att.get("url") or _name})
+                print(f"[附件解析] 🎤 语音: {_url[:120]}")
+            elif _kind == "file":
+                _res["files"].append({"url": _url, "filename": _name})
+                print(f"[附件解析] 📄 文件: {_name} {_url[:100]}")
+            elif _kind == "video":
+                _res["files"].append({"url": _url, "filename": _name or "video"})
+                print(f"[附件解析] 🎬 视频: {_url[:120]}")
+            else:
+                # 有 url 但类型不认识：仍然当未知富媒体，避免误发没把握的内容
+                _res["unknown"].append(未知附件占位)
+                print(f"[附件解析] ⚠️ 未知类型富媒体，降级为 {未知附件占位}: "
+                      f"type={_att.get('type')!r} url={_url[:100]}")
+    except Exception as e:
+        print(f"[附件解析] ❌ 整体解析异常，已降级: {e}")
+    return _res
+
+
+def 清洗表情代码(文本: str) -> str:
+    """把 <faceType=...> 之类表情代码替换为 [表情]，其余裸标签降级为 [未知附件/表情]。"""
+    try:
+        _t = str(文本 or "")
+        if not _t:
+            return ""
+        _t = _表情代码正则.sub("[表情]", _t)
+        # 剩下的尖括号标签（未知富媒体占位）统一降级
+        def _兜底(m):
+            print(f"[附件解析] ⚠️ 未识别标签，降级为 {未知附件占位}: {m.group(0)[:60]}")
+            return 未知附件占位
+        _t = _裸标签正则.sub(_兜底, _t)
+        return _t.strip()
+    except Exception as e:
+        print(f"[附件解析] ⚠️ 清洗表情代码异常: {e}")
+        return str(文本 or "")
 
 
 class AntiRecallLogger:
@@ -294,21 +441,54 @@ class AntiRecallLogger:
     # ==================== 消息记录 ====================
     
     def record_message(self, data: Dict):
-        """记录所有群消息（升级版 - 支持图片/语音缓存）"""
+        """记录所有群消息（附件优先：文本 / 图片 url / 语音 / 未知富媒体 一起入缓存）"""
         if not self.initialized:
             return
-        
+
         try:
             # 只处理群消息
             if data.get("post_type") != "message" or data.get("message_type") != "group":
                 return
-            
-            sender_id = str(data.get("user_id"))
-            message_content = self._convert_message_segments(data.get("message", ""))
-            raw_message = data.get("message", [])
+
+            if not isinstance(data, dict):
+                print(f"[防撤回] ⚠️ record_message 收到非 dict 数据，跳过: {type(data)}")
+                return
+
+            sender_id = str(data.get("user_id") or "")
             raw_message_id = data.get("message_id")
-            group_id = str(data.get("group_id"))
-            
+            group_id = str(data.get("group_id") or "")
+
+            # ============================================================
+            # 【核心 1】优先解析官方 API 的 attachments 数组
+            # ============================================================
+            _atts = data.get("attachments")
+            _att = 解析官方附件(_atts)
+            if _att["unknown"]:
+                print(f"[防撤回] ⚠️ 本轮含 {len(_att['unknown'])} 个无法解析的富媒体，"
+                      f"撤回时将回复「{未知附件撤回话术}」")
+
+            # ============================================================
+            # 【核心 2】组装消息正文：表情代码 → [表情]
+            # ============================================================
+            _raw_seg = data.get("message", "")
+            message_content = self._convert_message_segments(_raw_seg)
+            message_content = 清洗表情代码(message_content)
+
+            # attachments 里的图片补进正文（content 里往往没有真实 url）
+            for _u in _att["images"]:
+                if _u and _u not in message_content:
+                    message_content = (message_content + f" [图片] {_u}").strip()
+
+            # 正文为空但有解析不出内容的附件 → 降级占位
+            if not message_content:
+                if _att["unknown"]:
+                    message_content = 未知附件占位
+                elif _att["images"] or _att["voices"] or _att["files"]:
+                    message_content = "[图片]" if _att["images"] else "[媒体]"
+                else:
+                    print(f"[防撤回] ⚠️ 消息正文与附件均为空，跳过记录 ID={raw_message_id}")
+                    return
+
             # 检查是否是反撤回消息
             is_revenge_message = False
             revenge_source = None
@@ -316,47 +496,59 @@ class AntiRecallLogger:
             if any(keyword in message_content for keyword in revenge_keywords):
                 is_revenge_message = True
                 if "撤回了" in message_content and "的消息" in message_content:
-                    import re
                     pattern = r"撤回了(\d+)的消息"
                     match = re.search(pattern, message_content)
                     if match:
                         revenge_source = match.group(1)
-            
+
             # 记录特定QQ的消息
             if sender_id in self.special_qq_monitor:
                 if sender_id not in self.special_qq_messages:
                     self.special_qq_messages[sender_id] = []
-                
+
                 self.special_qq_messages[sender_id].append({
                     "message_id": raw_message_id,
                     "group_id": group_id,
                     "content": message_content,
                     "timestamp": time.time(),
-                    "sender_id": sender_id
+                    "sender_id": sender_id,
+                    # 特殊监控也带上附件信息，撤回时同样能重发图片
+                    "images": list(_att["images"]),
+                    "voices": list(_att["voices"]),
+                    "files": list(_att["files"]),
+                    "unknown": list(_att["unknown"]),
                 })
-                
+
                 cache_limit = self.special_qq_monitor[sender_id].get("cache_limit", 40)
                 if len(self.special_qq_messages[sender_id]) > cache_limit:
                     self.special_qq_messages[sender_id] = self.special_qq_messages[sender_id][-cache_limit:]
-            
+
             # 只处理目标群
             if group_id not in self.all_target_groups:
                 return
-            
+
             # 生成缓存键
             cache_key = self._get_cache_key(group_id, raw_message_id)
             if not cache_key:
+                print(f"[防撤回] ⚠️ 无法生成缓存键（message_id 缺失），跳过: group={group_id}")
                 return
-            
+
             # 保存ID映射
             self.id_mapping[str(raw_message_id)] = cache_key
-            
-            # 构建消息详情
+
+            # ============================================================
+            # 【核心 3】构建消息详情：文本 + 图片 url + 语音 + 未知附件
+            # ============================================================
             self.message_cache[cache_key] = {
                 "message_id": raw_message_id,
                 "normalized_id": self._normalize_id(raw_message_id),
                 "group_id": group_id,
                 "content": message_content,
+                "text": message_content,          # 纯文本部分（重发时优先用它）
+                "images": list(_att["images"]),   # 真实图片 url
+                "voices": list(_att["voices"]),   # 语音信息（url/file）
+                "files": list(_att["files"]),     # 文件/视频
+                "unknown": list(_att["unknown"]), # 解析失败的富媒体
                 "timestamp": time.time(),
                 "datetime": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "sender_id": sender_id,
@@ -364,38 +556,37 @@ class AntiRecallLogger:
                 "is_revenge_message": is_revenge_message,
                 "revenge_source": revenge_source
             }
-            
-            # ===== 🆕 检测图片/语音并下载缓存 =====
-            if isinstance(raw_message, list):
-                for seg in raw_message:
-                    if isinstance(seg, dict):
-                        seg_type = seg.get("type", "")
-                        seg_data = seg.get("data", {})
-                        
-                        if seg_type == "image":
-                            file_id = seg_data.get("file", "")
-                            if file_id:
-                                # 异步下载图片
-                                asyncio.create_task(self._cache_media(file_id, raw_message_id, "image"))
-                                print(f"[防撤回] 📸 检测到图片: {file_id}")
-                        
-                        elif seg_type == "record":
-                            file_id = seg_data.get("file", "")
-                            if file_id:
-                                # 异步下载语音
-                                asyncio.create_task(self._cache_media(file_id, raw_message_id, "voice"))
-                                print(f"[防撤回] 🎤 检测到语音: {file_id}")
-            
+
+            # ===== 兼容旧逻辑：OneBot 分段图片/语音仍异步落盘（作为 url 之外的兜底） =====
+            if isinstance(_raw_seg, list):
+                for seg in _raw_seg:
+                    if not isinstance(seg, dict):
+                        continue
+                    seg_type = seg.get("type", "")
+                    seg_data = seg.get("data", {}) or {}
+                    if seg_type == "image":
+                        file_id = seg_data.get("file", "")
+                        if file_id:
+                            asyncio.create_task(self._cache_media(file_id, raw_message_id, "image"))
+                            print(f"[防撤回] 📸 检测到图片分段: {file_id[:80]}")
+                    elif seg_type == "record":
+                        file_id = seg_data.get("file", "")
+                        if file_id:
+                            asyncio.create_task(self._cache_media(file_id, raw_message_id, "voice"))
+                            print(f"[防撤回] 🎤 检测到语音分段: {file_id[:80]}")
+
             # 清理旧缓存
             self._cleanup_old_cache()
-            
+
+            _摘要 = (f"图片{len(_att['images'])} 语音{len(_att['voices'])} "
+                     f"文件{len(_att['files'])} 未知{len(_att['unknown'])}")
             if is_revenge_message:
-                print(f"[防撤回] 记录反撤回消息 - 群{group_id}")
+                print(f"[防撤回] 记录反撤回消息 - 群{group_id} {_摘要}")
             elif sender_id == self.bot_self_id:
-                print(f"[防撤回] 记录机器人消息 - 群{group_id}")
+                print(f"[防撤回] 记录机器人消息 - 群{group_id} {_摘要}")
             else:
-                print(f"[防撤回] 记录用户消息 - 群{group_id}, 用户:{sender_id}")
-            
+                print(f"[防撤回] 记录用户消息 - 群{group_id}, 用户:{sender_id} {_摘要}")
+
         except Exception as e:
             print(f"[防撤回] 记录消息失败: {e}")
             import traceback
@@ -623,30 +814,23 @@ class AntiRecallLogger:
             # 更新冷却
             self.group_cooldowns[cooldown_key] = current_time
             
-            # ===== 🆕 检查是否有缓存的媒体 =====
+            # ===== 🆕 检查是否有缓存媒体 =====
             msg_id_key = str(raw_message_id)
             cached_media = self.media_cache.get(msg_id_key, {})
-            
-            # 构建反撤回内容
-            if cached_media:
-                # 有图片/语音 → 发送媒体
-                print(f"[防撤回] 📸 检测到缓存媒体: {list(cached_media.keys())}")
-                revenge_content = self._build_media_revenge(
-                    cached_media, 
-                    operator_id, 
-                    target_to_protect if target_to_protect != self.bot_self_id else None
-                )
-                # 发送后清理媒体缓存
-                if msg_id_key in self.media_cache:
-                    del self.media_cache[msg_id_key]
-            else:
-                # 只有文字 → 发送文字
-                revenge_content = self._generate_revenge_content(
-                    cached_message.get("content", ""),
-                    operator_id,
-                    is_bot=(target_to_protect == self.bot_self_id),
-                    target_qq=target_to_protect if target_to_protect != self.bot_self_id else None
-                )
+
+            # ============================================================
+            # 【核心 4】按缓存内容构造重发内容：
+            #   · 有图片 url       → 发图片
+            #   · 只有文本         → 发文本
+            #   · 只有未知附件     → 发「☁️ 对方撤回了一条无法解析的消息」
+            # ============================================================
+            revenge_content = self._build_revenge_by_cache(
+                cached_message, cached_media, operator_id, target_to_protect
+            )
+
+            # 发送后清理媒体缓存
+            if msg_id_key in self.media_cache:
+                del self.media_cache[msg_id_key]
             
             print(f"[防撤回] 生成反撤回消息: {revenge_content[:50]}...")
             
@@ -665,6 +849,88 @@ class AntiRecallLogger:
             traceback.print_exc()
             return None
     
+    def _build_revenge_by_cache(self, cached_message: Dict, cached_media: Dict,
+                                operator_id: str, target_to_protect=None) -> str:
+        """按缓存内容决定重发什么。任何异常都降级为「无法解析」话术，绝不抛出。"""
+        try:
+            _msg = cached_message if isinstance(cached_message, dict) else {}
+            _media = cached_media if isinstance(cached_media, dict) else {}
+
+            _is_bot = (target_to_protect == self.bot_self_id)
+            _target = target_to_protect if target_to_protect != self.bot_self_id else None
+            if _target:
+                _前缀 = f"[防撤回] 管理员 {operator_id} 撤回了 {_target} 的消息："
+            elif _is_bot:
+                _前缀 = f"[防撤回] 管理员 {operator_id} 撤回了我的消息："
+            else:
+                _前缀 = f"[防撤回] 管理员 {operator_id} 撤回了消息："
+
+            _parts = [_前缀]
+
+            # ===== ① 图片：优先用缓存里的 url（可直接发），其次用已落盘的本地文件 =====
+            _图片已发 = False
+            for _u in (_msg.get("images") or []):
+                if _u:
+                    _parts.append(f"[CQ:image,file={_u}]")
+                    _图片已发 = True
+                    print(f"[防撤回] 🖼️ 重发图片 url: {str(_u)[:120]}")
+            if not _图片已发 and "image" in _media:
+                _img_path = _media.get("image")
+                if _img_path and os.path.exists(_img_path):
+                    _parts.append(f"[CQ:image,file=file:///{os.path.abspath(_img_path)}]")
+                    _图片已发 = True
+                    print(f"[防撤回] 🖼️ 重发本地图片: {_img_path}")
+                else:
+                    print(f"[防撤回] ⚠️ 图片文件不存在，降级: {_img_path}")
+
+            # ===== ② 语音 =====
+            for _v in (_msg.get("voices") or []):
+                _vu = _v.get("url") if isinstance(_v, dict) else str(_v or "")
+                if _vu:
+                    _parts.append(f"[CQ:record,file={_vu}]")
+                    print(f"[防撤回] 🎤 重发语音: {str(_vu)[:120]}")
+            if "voice" in _media:
+                _v_path = _media.get("voice")
+                if _v_path and os.path.exists(_v_path):
+                    _parts.append(f"[CQ:record,file=file:///{os.path.abspath(_v_path)}]")
+                else:
+                    print(f"[防撤回] ⚠️ 语音文件不存在: {_v_path}")
+
+            # ===== ③ 文本：去掉图片/表情占位后，只剩真实文字才发 =====
+            _纯文本 = self._提取纯文本(_msg.get("text") or _msg.get("content") or "")
+            if _纯文本:
+                _parts.append(_纯文本)
+
+            # ===== ④ 未知附件：只要没有任何可重发内容，就发兜底话术 =====
+            _有媒体 = _图片已发 or bool(_msg.get("voices")) or ("voice" in _media)
+            if not _有媒体 and not _纯文本:
+                print(f"[防撤回] ⚠️ 缓存无可重发内容（unknown={_msg.get('unknown')}），"
+                      f"降级为无法解析提示")
+                return 未知附件撤回话术
+
+            return "\n".join(_parts)
+        except Exception as e:
+            print(f"[防撤回] ❌ 构造重发内容异常，降级: {e}")
+            return 未知附件撤回话术
+
+    def _提取纯文本(self, content: str) -> str:
+        """从缓存正文里剥掉媒体占位，取出可安全重发的纯文本。"""
+        try:
+            _t = str(content or "")
+            # 去掉 [图片] <url> / [CQ:image,...] / [媒体] 等
+            _t = re.sub(r"\[图片\]\s*\S+", "", _t)
+            _t = re.sub(r"\[CQ:(?:image|record|video|file)[^\]]*\]", "", _t)
+            _t = _t.replace("[图片]", "").replace("[语音]", "").replace("[媒体]", "")
+            _t = _t.replace(未知附件占位, "")
+            # 纯表情/空 → 视为没有文本
+            _t2 = _t.replace("[表情]", "").strip()
+            if not _t2:
+                return ""
+            return _t.strip()
+        except Exception as e:
+            print(f"[防撤回] ⚠️ 提取纯文本异常: {e}")
+            return ""
+
     def _build_media_revenge(self, cached_media: Dict, operator_id: str, target_qq: str = None) -> str:
         """构建带媒体的反撤回消息"""
         parts = []

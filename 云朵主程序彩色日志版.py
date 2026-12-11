@@ -4775,9 +4775,76 @@ async def 异步下载视频(视频链接: str, bvid: str, 输出目录: str = "
         return ""
 
 
-async def 发送视频(群openid: str, 触发事件id: str, mp4路径: str, 标题: str = "", user_id: str = "") -> bool:
-    """官方模式发送视频：被动消息，文本 msg_seq=1 + 视频 msg_seq=2。
+async def _mp4含视频流(路径: str) -> tuple:
+    """检测 mp4 内是否真的含视频流。返回 (has_video, note)。
 
+    优先 ffprobe；ffprobe 缺失/报错时继续退化为读取 mp4 的 hdlr box
+    （'vide' = 视频轨，'soun' = 音频轨）。任何一步失败都只是「拿不到结论」，
+    继续走下一步，绝不 early return；最终仍判定不了时保守放行（返回 True）。
+    原则：只拦「确认没有视频流」的文件，绝不再用文件大小这种间接证据拦截。
+    """
+    import os as _os, shutil as _sh, asyncio as _as
+    _p = str(路径 or "")
+    if not _p or not _os.path.exists(_p):
+        return False, "文件不存在"
+
+    # ===== ① 优先 ffprobe（与 ffmpeg 同目录通常都有） =====
+    _probe = ""
+    try:
+        _ff = await _找ffmpeg()
+        if _ff:
+            _cand = _os.path.join(_os.path.dirname(_ff),
+                                  "ffprobe.exe" if _os.name == "nt" else "ffprobe")
+            if _os.path.exists(_cand):
+                _probe = _cand
+    except Exception as _e:
+        print(f"[B站发送] ⚠️ 定位 ffprobe 失败（继续退化判定）: {_异常详情(_e)}")
+    if not _probe:
+        try:
+            _w = _sh.which("ffprobe")
+            if _w:
+                _probe = _w
+        except Exception:
+            pass
+
+    if _probe:
+        try:
+            _proc = await _as.create_subprocess_exec(
+                _probe, "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=codec_type", "-of", "csv=p=0", _p,
+                stdout=_as.subprocess.PIPE, stderr=_as.subprocess.PIPE,
+            )
+            _out, _err = await _as.wait_for(_proc.communicate(), timeout=30)
+            _txt = (_out or b"").decode("utf-8", "ignore").strip()
+            if _proc.returncode == 0:
+                if "video" in _txt:
+                    return True, f"ffprobe 检测到视频流 ({_txt})"
+                return False, f"ffprobe 未检测到视频流 (输出={_txt or '空'})"
+            print(f"[B站发送] ⚠️ ffprobe 返回 {_proc.returncode}（继续退化判定）: {(_err or b'')[:150]}")
+        except Exception as _e:
+            print(f"[B站发送] ⚠️ ffprobe 执行失败（继续退化判定）: {_异常详情(_e)}")
+
+    # ===== ② 退化：扫 mp4 的 hdlr box 判定轨道类型 =====
+    try:
+        with open(_p, "rb") as _f:
+            _head = _f.read(2 * 1024 * 1024)
+        if b"vide" in _head:
+            return True, "hdlr 检测到 vide 视频轨（退化判定）"
+        if b"soun" in _head:
+            return False, "hdlr 仅检测到 soun 音频轨（退化判定）"
+        print("[B站发送] ℹ️ hdlr 未找到轨道标识，判定不了，保守放行")
+    except Exception as _e:
+        print(f"[B站发送] ⚠️ hdlr 读取失败（继续保守放行）: {_异常详情(_e)}")
+
+    # ===== ③ 最终判定不了 → 保守放行（ffmpeg 已成功产出 mp4 就该尝试发送） =====
+    return True, "无法判定轨道类型，保守放行"
+
+
+async def 发送视频(群openid: str, 触发事件id: str, mp4路径: str, 标题: str = "", user_id: str = "") -> bool:
+    """官方模式发送视频：被动消息，文本 + 视频两段。
+
+    msg_seq 一律走 official_bot_adapter.分配msg_seq 取号（同一 msg_id 下严格递增），
+    不再手写 1/2，避免 40054005「消息被去重」。
     返回 True 表示视频发送成功。绝不抛异常。
     """
     import os as _os
@@ -4800,39 +4867,55 @@ async def 发送视频(群openid: str, 触发事件id: str, mp4路径: str, 标�
             print(f"[B站发送] ❌ 转码失败，放弃发送")
             return False
 
-    # ===== 防呆：文件过小（纯音频）直接放弃 =====
+    # ===== 防呆：只拦「真的没有视频流」的纯音频，绝不再按文件大小拦截 =====
+    # 旧逻辑 _size_mb < 5 会误杀 B站短视频/动态视频（几 MB 但确实带画面），已废弃。
     _size = _os.path.getsize(_path)
     _size_mb = _size / 1024 / 1024
     print(f"[B站发送] 📦 文件大小: {_size_mb:.2f} MB ({_size} bytes)")
-    if _size_mb < 5:
-        print(f"[B站发送] ⛔ 文件仅 {_size_mb:.2f} MB，疑似纯音频，放弃发送")
-        try:
-            if _mid:
-                await _oba.发送群消息_显式seq(
-                    _gid, _mid, 1, msg_type=0,
-                    content="☁️ 视频解析失败，仅提取到音频")
-        except Exception as _e:
-            print(f"[B站发送] ⚠️ 失败提示发送异常: {_异常详情(_e)}")
+    if _size <= 0:
+        print(f"[B站发送] ⛔ 文件为空(0 字节)，放弃发送")
+        _seq_fail, _ = await _oba.分配msg_seq(_mid)
+        if _mid:
+            await _oba.发送群消息_显式seq(_gid, _mid, _seq_fail, msg_type=0,
+                                        content="☁️ 视频文件为空，解析失败")
         return False
 
-    # ===== ① 文本提示 msg_seq=1 =====
-    if _mid:
-        try:
-            _ok1, _err1 = await _oba.发送群消息_显式seq(
-                _gid, _mid, 1, msg_type=0,
-                content=f"✅ 视频下载好了，请查收~" + (f"《{标题}》" if 标题 else ""))
-            print(f"[B站发送] {'✅' if _ok1 else '⚠️'} ① 文本提示 seq=1: {_err1 or 'OK'}")
-        except Exception as _e:
-            print(f"[B站发送] ⚠️ ① 文本提示异常: {_异常详情(_e)}")
+    _has_video, _probe_note = await _mp4含视频流(_path)
+    print(f"[B站发送] 🔍 视频流检测: {_probe_note}")
+    if not _has_video:
+        print(f"[B站发送] ⛔ 文件不含视频流（纯音频），放弃发送: {_path}")
+        if _mid:
+            _seq_fail, _ = await _oba.分配msg_seq(_mid)
+            try:
+                await _oba.发送群消息_显式seq(
+                    _gid, _mid, _seq_fail, msg_type=0,
+                    content="☁️ 视频解析失败，仅提取到音频")
+            except Exception as _e:
+                print(f"[B站发送] ⚠️ 失败提示发送异常: {_异常详情(_e)}")
+        return False
 
-    # ===== ② 视频 msg_seq=2（富媒体 msg_type=7） =====
+    # ===== ① 文本提示 + ② 视频（同一 msg_id 下 msg_seq 必须严格递增，否则 40054005） =====
     try:
         with open(_path, "rb") as _f:
             _data = _f.read()
         _fname = _os.path.basename(_path)
-        print(f"[B站发送] 📤 上传视频: {_fname} ({_size_mb:.2f} MB) msg_id={_mid[:24] if _mid else '-'} msg_seq=2")
+
+        # ① 文本提示：seq 由统一分配器给出
+        if _mid:
+            _seq_txt, _ = await _oba.分配msg_seq(_mid)
+            try:
+                _ok1, _err1 = await _oba.发送群消息_显式seq(
+                    _gid, _mid, _seq_txt, msg_type=0,
+                    content=f"✅ 视频下载好了，请查收~" + (f"《{标题}》" if 标题 else ""))
+                print(f"[B站发送] {'✅' if _ok1 else '⚠️'} ① 文本提示 seq={_seq_txt}: {_err1 or 'OK'}")
+            except Exception as _e:
+                print(f"[B站发送] ⚠️ ① 文本提示异常: {_异常详情(_e)}")
+
+        # ② 视频（富媒体 msg_type=7），seq 同样走分配器，保证与文本提示不撞号
+        _seq_vid, _ = await _oba.分配msg_seq(_mid)
+        print(f"[B站发送] 📤 上传视频: {_fname} ({_size_mb:.2f} MB) msg_id={_mid[:24] if _mid else '-'} msg_seq={_seq_vid}")
         _ok, _err = await _oba.send_video_official_group(
-            _gid, _data, _fname, msg_id=(_mid or None), msg_seq=2
+            _gid, _data, _fname, msg_id=(_mid or None), msg_seq=_seq_vid
         )
         if _ok:
             print(f"[B站发送] ✅ 视频发送成功")
@@ -12463,6 +12546,20 @@ class MessageHandler:
         title = video.get("title", "视频")
         link = video.get("link") or (f"https://www.bilibili.com/video/{video.get('bvid')}" if video.get("bvid") else "")
 
+        # ===== 【修复】绑定 bvid：download_task 闭包内多处引用，缺失会 NameError =====
+        # 注意：这里是 _bili_pick 自己的局部变量，不能依赖外层 _bili_auto_parse 的 bvid
+        bvid = str(video.get("bvid") or "").strip()
+        if not bvid:
+            import re as _re_bv
+            _m_bv = _re_bv.search(r"(BV[0-9A-Za-z]{10}|av\d+)", link or "", _re_bv.IGNORECASE)
+            bvid = _m_bv.group(1) if _m_bv else ""
+        if not bvid:
+            print(f"[B站视频] ❌ 无法从条目提取 bvid（title={title} link={link}），终止下载")
+            self._bili_send_bg(group_id, user_id,
+                f"❌ 无法获取视频ID，请前往B站观看：\n{link or '（无链接）'}",
+                msg_id=_pick_mid, group_openid=_pick_gopen)
+            return {"_handled": True}
+
         if duration > max_duration:
             self._bili_send_bg(group_id, user_id,
                 f"🎬 《{title}》时长 {duration // 60}分{duration % 60}秒（>20分钟），不下载，直接看：\n{link}",
@@ -12500,8 +12597,9 @@ class MessageHandler:
                         print(f"[B站视频] ⏱️ 时长超限，不下载")
                         if _g_open and _orig_mid:
                             try:
+                                _seq_long, _ = await _oba.分配msg_seq(_orig_mid)
                                 await _oba.发送群消息_显式seq(
-                                    _g_open, _orig_mid, 1, msg_type=0, content=_dash_res)
+                                    _g_open, _orig_mid, _seq_long, msg_type=0, content=_dash_res)
                             except Exception:
                                 pass
                         else:
@@ -12514,8 +12612,9 @@ class MessageHandler:
                     print("[B站视频] ❌ 下载失败，无有效 mp4")
                     if _g_open and _orig_mid:
                         try:
+                            _seq_dl, _ = await _oba.分配msg_seq(_orig_mid)
                             await _oba.发送群消息_显式seq(
-                                _g_open, _orig_mid, 1, msg_type=0,
+                                _g_open, _orig_mid, _seq_dl, msg_type=0,
                                 content=f"❌ 《{str(title)[:30]}》下载失败，请稍后再试~")
                         except Exception:
                             pass

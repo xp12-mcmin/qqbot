@@ -1519,10 +1519,12 @@ def convert_official_to_onebot(data):
             raw_text = d.get("content", "")
             # ===== 提取图片附件（可能 content 为空，只有 attachments 图片） =====
             _attachment_urls = []
+            _raw_attachments = []
             try:
                 for _att in (d.get("attachments") or []):
                     if not isinstance(_att, dict):
                         continue
+                    _raw_attachments.append(_att)
                     _img = _att.get("image") or _att.get("image_info") or {}
                     _a_url = None
                     if isinstance(_img, dict):
@@ -1533,6 +1535,7 @@ def convert_official_to_onebot(data):
                         _attachment_urls.append(_a_url)
             except Exception:
                 _attachment_urls = []
+                _raw_attachments = []
             # 图片-only 消息：content 为空但有附件图片，仍要进入后续处理（图片审核/撤回）
             if not raw_text and not _attachment_urls:
                 return None
@@ -1628,7 +1631,9 @@ def convert_official_to_onebot(data):
                 "_official_group_openid": group_openid,
                 "_official_msg_id": msg_id,
                 "_official_msg_type": _msg_type,
-                "_attachment_image_urls": _attachment_urls
+                "_attachment_image_urls": _attachment_urls,
+                # 【透传原始附件】保留 content_type/filename，供防撤回与日志精确解析
+                "attachments": _raw_attachments
             }
             if _local_image_paths:
                 _ret["_local_image_paths"] = _local_image_paths
@@ -1921,6 +1926,34 @@ _last_group_msg_id = {}  # fake_group_id (str) -> last official msg_id (str)
 _last_user_msg_id = {}   # fake_user_id (str) -> last official msg_id (str)
 _msg_seq_counter = {}    # msg_id (str) -> int，同一 msg_id 的回复计数
 
+
+async def 分配msg_seq(msg_id: str, reserve: int = 1) -> tuple:
+    """【统一 msg_seq 分配器】被动回复序号，同一 msg_id 下严格递增。
+
+    官方规则：msg_id + msg_seq 组合必须唯一，否则报 40054005「消息被去重」。
+    所有 B站/点歌等多段回复都必须走这里取号，不要手写 msg_seq=1/2。
+
+    reserve>1 时一次性预占 N 个号（返回首个可用号），
+    便于先确定全部序号再串行发送。
+
+    返回 (first_seq, seq_list)。msg_id 为空时返回 (0, [])（调用方不应发送）。
+    """
+    _mid = str(msg_id or "").strip()
+    if not _mid:
+        return 0, []
+    _n = max(1, int(reserve or 1))
+    # 单线程事件循环内该段为原子操作（无 await），并发安全
+    _start = _msg_seq_counter.get(_mid, 0) + 1
+    _seqs = list(range(_start, _start + _n))
+    _msg_seq_counter[_mid] = _seqs[-1]
+    # 限长，防内存泄漏（60 分钟内有效，留足余量）
+    if len(_msg_seq_counter) > 2000:
+        for _k in list(_msg_seq_counter.keys())[:1000]:
+            _msg_seq_counter.pop(_k, None)
+    print(f"[官方适配] 🔢 分配 msg_seq: msg_id={_mid[:24]} → {_seqs}")
+    return _seqs[0], _seqs
+
+
 def 清洗群openid(group_openid: str) -> str:
     """清洗 group_openid：去掉旧版/手工写入留下的 'group_' 前缀。
     官方真实 openid 形如 915FB96394BA9717C4DE5806A48588ED（无前缀），
@@ -2127,7 +2160,10 @@ async def send_group_text(group_id: int, text: str, msg_id: str = None,
         payload["mentions"] = mentions
     if msg_id:
         payload["msg_id"] = msg_id
-    print(f"[官方适配] 📤 发送群文本: url={url} content={clean_text[:80]!r}")
+        # 【修复 40054005】同一 msg_id 下 msg_seq 必须严格递增，绝不能省略（省略默认=1 会撞号）
+        _seq_gt, _ = await 分配msg_seq(msg_id)
+        payload["msg_seq"] = _seq_gt
+    print(f"[官方适配] 📤 发送群文本: url={url} msg_seq={payload.get('msg_seq')} content={clean_text[:80]!r}")
 
     # ===== 带 3 次重试 + 30s 超时，容忍网络慢/超时；失败绝不抛出 =====
     import asyncio as _asio

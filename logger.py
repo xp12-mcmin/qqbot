@@ -207,11 +207,57 @@ def 展开消息内容(内容) -> str:
         return str(内容 or "")[:200]
 
 
+def _提取附件url(_att) -> str:
+    """从单个官方附件里挖真实 url，挖不到返回 ""。"""
+    if not isinstance(_att, dict):
+        return ""
+    try:
+        for _k in ("image", "image_info", "video", "video_info", "voice", "voice_info",
+                   "audio", "file", "file_info", "media"):
+            _sub = _att.get(_k)
+            if isinstance(_sub, dict):
+                _u = _sub.get("url") or _sub.get("src") or _sub.get("file_url")
+                if _u:
+                    return str(_u)
+            elif isinstance(_sub, str) and _sub.startswith(("http://", "https://")):
+                return _sub
+        for _k in ("url", "src", "file_url", "download_url"):
+            _u = _att.get(_k)
+            if _u:
+                return str(_u)
+    except Exception:
+        pass
+    return ""
+
+
+def _附件类型(_att, _url: str) -> str:
+    try:
+        _ct = str(_att.get("content_type") or _att.get("contentType") or "").lower()
+        _tp = str(_att.get("type") or "").lower()
+        if _ct.startswith("image/") or _tp == "image":
+            return "图片"
+        if _ct.startswith("video/") or _tp == "video":
+            return "视频"
+        if _ct.startswith("audio/") or _tp in ("voice", "audio"):
+            return "语音"
+        if _ct == "file" or _tp == "file":
+            return "文件"
+        _low = (_url or "").lower().split("?")[0]
+        for _ext, _kind in ((".jpg", "图片"), (".jpeg", "图片"), (".png", "图片"),
+                            (".gif", "图片"), (".webp", "图片"), (".mp4", "视频")):
+            if _low.endswith(_ext):
+                return _kind
+    except Exception:
+        pass
+    return ""
+
+
 def 群消息日志(群号, 发送者: str, 内容, 附件=None) -> None:
     """记录一条群消息到 data/logs/group_messages.log。
 
     格式：时间 | 群号 | 发送者 | 内容（含完整图片/文件/视频链接）
     附件：官方模式 attachments 数组（图片/文件/视频的真实链接在这里，不在 content 里）
+    解析不出 url 的富媒体一律降级打印为 [未知附件/表情]。
     """
     try:
         _t = 展开消息内容(内容)
@@ -219,33 +265,40 @@ def 群消息日志(群号, 发送者: str, 内容, 附件=None) -> None:
         # ===== 官方 mode：从 attachments 补全媒体链接（content 里只有 <faceType=..> 之类占位）=====
         _媒体段 = []
         try:
-            if isinstance(附件, list):
+            if isinstance(附件, (list, tuple)):
                 for _att in 附件:
                     if not isinstance(_att, dict):
+                        _媒体段.append("[未知附件/表情]")
+                        print(f"[logger] ⚠️ 非 dict 附件，降级: {str(_att)[:60]}")
                         continue
-                    _ct = str(_att.get("content_type", "") or "")
-                    _url = str(_att.get("url", "") or "")
-                    _fname = str(_att.get("filename", "") or "")
+                    _url = _提取附件url(_att)
                     if not _url:
+                        # 拉不出真实 url → 降级，不让日志出现半截附件
+                        _媒体段.append("[未知附件/表情]")
+                        print(f"[logger] ⚠️ 附件无可用 url，降级为 [未知附件/表情]: "
+                              f"type={_att.get('type')!r} content_type={_att.get('content_type')!r}")
                         continue
-                    # 只保留 http(s) 链接（掉线/失效的除外）
-                    if _ct.startswith("image/"):
-                        _类型 = "图片"
-                    elif _ct.startswith("video/"):
-                        _类型 = "视频"
-                    elif _ct in ("voice", "audio/"):
-                        _类型 = "语音"
-                    elif _ct == "file" or _fname:
-                        _类型 = "文件"
+                    _类型 = _附件类型(_att, _url) or "附件"
+                    _fname = str(_att.get("filename") or _att.get("file_name") or "")
+                    if _类型 in ("文件", "视频") and _fname:
+                        _媒体段.append(f"[{_类型}] {_fname} {_url}")
                     else:
-                        _类型 = "附件"
-                    _媒体段.append(f"[{_类型}] {_url}")
-        except Exception:
-            pass
+                        _媒体段.append(f"[{_类型}] {_url}")
+        except Exception as _e:
+            print(f"[logger] ⚠️ attachments 解析异常，已降级: {_e}")
+            _媒体段.append("[未知附件/表情]")
 
-        # 去掉内容里的空占位（如只剩 faceType 标签 → 视为空）
-        import re as _re2
-        _纯 = _re2.sub(r'<[^>]+>', '', _t).strip()
+        # ===== 表情代码 → [表情]；残余未知标签 → [未知附件/表情] =====
+        import re as _re3
+        _t = _re3.sub(r"<(?:faceType|emoji|mface|face)\b[^>]*>", "[表情]", _t, flags=_re3.IGNORECASE)
+
+        def _兜底标签(m):
+            print(f"[logger] ⚠️ 未识别标签，降级为 [未知附件/表情]: {m.group(0)[:60]}")
+            return "[未知附件/表情]"
+        _t = _re3.sub(r"<[^<>]{1,200}>", _兜底标签, _t)
+
+        # 去掉内容里的空占位（如只剩表情标签 → 视为空）
+        _纯 = _t.replace("[表情]", "").replace("[未知附件/表情]", "").strip()
         if not _纯 and _媒体段:
             _t = ""
         if _媒体段:
