@@ -17132,26 +17132,42 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
         else:
             return False
         
-        # 发送请求（强制超时 10s + 异常打印 resp.status/resp.text，绝不卡死）
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.post(url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=10, connect=10)) as resp:
-                    resp_body = await resp.text()
-                    if resp.status == 200:
-                        print("[官方适配] ✅ 图片消息发送成功")
-                        return True
-                    else:
-                        print(f"[官方适配] ❌ 发送图片失败: HTTP {resp.status} - {resp_body[:300]}")
-                        return False
-        except asyncio.TimeoutError:
-            print(f"[官方适配] ⏱️ 发送图片超时（10s），url={url}")
-            return False
-        except aiohttp.ClientError as ce:
-            print(f"[官方适配] ❌ 发送图片网络错误: {type(ce).__name__}: {ce}")
-            return False
-        except Exception as e:
-            print(f"[官方适配] ❌ 发送图片异常: {type(e).__name__}: {e}")
-            return False
+        # ===== 发送请求：3 次重试 + 超时（10s/次 → 重试放宽到 20s），绝不卡死 =====
+        # 说明：图片消息体较大，官方接口偶发 10s 超时；单次失败不代表发不出去，必须重试。
+        import asyncio as _asio_img
+        _last_err = ""
+        for _try in range(1, 4):
+            try:
+                # 首次 10s；重试时放宽到 20s，给大图留足上传时间
+                _to = 10 if _try == 1 else 20
+                async with aiohttp.ClientSession() as session:
+                    async with session.post(url, json=payload, headers=headers,
+                                            timeout=aiohttp.ClientTimeout(total=_to, connect=10)) as resp:
+                        resp_body = await resp.text()
+                        if resp.status == 200:
+                            print(f"[官方适配] ✅ 图片消息发送成功"
+                                  + (f"（第{_try}次尝试）" if _try > 1 else ""))
+                            return True
+                        _last_err = f"HTTP {resp.status} {resp_body[:200]}"
+                        # 去重/过期/无权限等确定性错误 → 不重试
+                        if any(k in _last_err for k in ("40054005", "40034005", "40034024",
+                                                        "40034105", "40034128", "40034026")):
+                            print(f"[官方适配] 🚫 发送图片不可重试错误: {_last_err}")
+                            return False
+                        print(f"[官方适配] ⚠️ 发送图片失败(第{_try}次): {_last_err}")
+            except _asio_img.TimeoutError:
+                _last_err = f"Timeout({_to}s)"
+                print(f"[官方适配] ⏱️ 发送图片超时（{_to}s，第{_try}次），url={url}")
+            except aiohttp.ClientError as ce:
+                _last_err = f"{type(ce).__name__}: {ce}"
+                print(f"[官方适配] ❌ 发送图片网络错误(第{_try}次): {_last_err}")
+            except Exception as e:
+                _last_err = f"{type(e).__name__}: {e}"
+                print(f"[官方适配] ❌ 发送图片异常(第{_try}次): {_last_err}")
+            if _try < 3:
+                await _asio_img.sleep(_try)  # 1s → 2s 退避
+        print(f"[官方适配] ❌ 发送图片最终失败（已重试3次）: {_last_err}")
+        return False
     
     # ============================================================
     # 2. 检测语音 CQ 码
@@ -18313,10 +18329,13 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                                     if len(handler._真实作者身份映射) > 1000:
                                         _keys = list(handler._真实作者身份映射.keys())[-600:]
                                         handler._真实作者身份映射 = {k: handler._真实作者身份映射[k] for k in _keys}
-                                    print(f"[源头截胡] 🎯 已记录 role={_orig_role or '（空）'} "
-                                          f"openid={_orig_openid[:16] or '-'} keys={[k[:20] for k in _map_keys]}")
+                                    # 静默记录，不打印（避免刷屏）；仅在 DEBUG 环境变量下输出
+                                    if os.environ.get("BOT_DEBUG_ORIG_AUTHOR") == "1":
+                                        print(f"[源头截胡] 🎯 已记录 role={_orig_role or '（空）'} "
+                                              f"openid={_orig_openid[:16] or '-'} keys={[k[:20] for k in _map_keys]}")
                             except Exception as _e_orig:
-                                print(f"[源头截胡] ⚠️ 提取原始author失败: {_e_orig}")
+                                if os.environ.get("BOT_DEBUG_ORIG_AUTHOR") == "1":
+                                    print(f"[源头截胡] ⚠️ 提取原始author失败: {_e_orig}")
                         if op == 0:
                             # ===== 官方模式入群审批事件监听（不转换消息，直接审批） =====
                             _evt_type = data.get("t", "")
