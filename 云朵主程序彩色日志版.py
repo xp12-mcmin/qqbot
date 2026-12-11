@@ -4419,6 +4419,9 @@ class MessageHandler:
         self._ai_moderation_inflight = set()   # 正在请求 AI 的用户（防并发刷接口）
         # ===== 去重：已被违禁词处罚过的 message_id（防止同一条消息被本地词库和 AI 各罚一次） =====
         self._penalized_msg_ids = set()
+        self._ai_moderation_msg_ids = set()   # 已提交过 AI 审核的消息 id（防重复派发）
+        self._已撤回msg_ids = set()            # 已成功撤回的消息 id（防重复撤回）
+        self._撤回中msg_ids = set()            # 正在撤回中的消息 id（防并发重复撤回）
         if self._ai_moderation_config["enabled"]:
             print(f"[AI审核] ✅ AI 文本违禁词审核已启用: model={self._ai_moderation_config['model']} "
                   f"防抖={self._ai_moderation_config['debounce_seconds']}s")
@@ -6741,6 +6744,17 @@ class MessageHandler:
                 if _pen is not None and str(_mid) in _pen:
                     print(f"[AI审核] ⏭️ 该消息已被违禁词处罚过，跳过 AI 审核（msg_id={str(_mid)[:40]}）")
                     return
+                # ===== 二次保险：本消息已提交过 AI 审核也不再提交（防同一消息多路径派发） =====
+                _submitted = getattr(self, "_ai_moderation_msg_ids", None)
+                if _submitted is None:
+                    self._ai_moderation_msg_ids = set()
+                    _submitted = self._ai_moderation_msg_ids
+                if str(_mid) in _submitted:
+                    print(f"[AI审核] ⏭️ 该消息已提交过 AI 审核，跳过重复提交（msg_id={str(_mid)[:40]}）")
+                    return
+                _submitted.add(str(_mid))
+                if len(_submitted) > 500:
+                    self._ai_moderation_msg_ids = set(list(_submitted)[-300:])
 
             cfg = getattr(self, "_ai_moderation_config", None)
             debounce = int(cfg.get("debounce_seconds", 10)) if cfg else 10
@@ -7278,10 +7292,29 @@ class MessageHandler:
 
     async def _official_delete_with_retry(self, act: dict, retries: int = 3) -> bool:
         """官方撤回（DELETE 群消息），最多重试 retries 次，每次失败等 1 秒。
-        遇'无权限/参数/消息过期'等确定性错误立即放弃，不重试。"""
+        遇'无权限/参数/消息过期'等确定性错误立即放弃，不重试。
+        幂等：同一条消息只撤回一次，避免多路径重复撤回（40064010 消息已被撤回）。"""
         try:
             import official_bot_adapter as _oba
             p = act.get("params", {}) or {}
+            # ===== 幂等保护：同一条消息不重复撤回 =====
+            _mid_idem = str(p.get("official_msg_id") or p.get("message_id") or "")
+            if _mid_idem:
+                _done = getattr(self, "_已撤回msg_ids", None)
+                if _done is None:
+                    self._已撤回msg_ids = set()
+                    _done = self._已撤回msg_ids
+                _doing = getattr(self, "_撤回中msg_ids", None)
+                if _doing is None:
+                    self._撤回中msg_ids = set()
+                    _doing = self._撤回中msg_ids
+                if _mid_idem in _done:
+                    print(f"[撤回] ⏭️ 该消息已撤回成功过，跳过重复撤回: {_mid_idem[:40]}")
+                    return True
+                if _mid_idem in _doing:
+                    print(f"[撤回] ⏭️ 该消息正在撤回中，跳过并发重复撤回: {_mid_idem[:40]}")
+                    return True
+                _doing.add(_mid_idem)
             _gid = p.get("group_openid")
             if not _gid:
                 _c = getattr(self, "_official_group_openid_cache", {}) or {}
@@ -7296,18 +7329,27 @@ class MessageHandler:
                 try:
                     _ok, _err = await _oba.delete_official_group_message(_gid, str(_mid))
                     if _ok:
+                        # 标记为已成功撤回（后续同 id 直接跳过）
+                        if _mid_idem:
+                            _done.add(_mid_idem)
+                            if len(_done) > 500:
+                                self._已撤回msg_ids = set(list(_done)[-300:])
                         return True
                     act["_err"] = _err
                     print(f"[撤回] ❌ 第{_i}/{retries}次失败: {_err}")
                     # 确定性错误（无权限等）→ 不再重试
                     if self._is_no_retry_err(_err):
                         print(f"[撤回] 🚫 无重试必要（{_err[:60]}），放弃重试")
+                        if _mid_idem:
+                            _doing.discard(_mid_idem)
                         return False
                 except Exception as _e:
                     act["_err"] = f"异常[{type(_e).__name__}] {_e}"
                     print(f"[撤回] ⚠️ 第{_i}/{retries}次异常: {_e}")
                 if _i < retries:
                     await asyncio.sleep(1)
+            if _mid_idem:
+                _doing.discard(_mid_idem)
             return False
         except Exception as _e:
             act["_err"] = f"撤回重试框架异常: {_e}"
@@ -17681,17 +17723,19 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                                         _uid = str(onebot.get("user_id", ""))
                                         if _gid and _uid:
                                             _bw_text = handler._extract_pure_text(onebot)
-                                            # ① 本地词库检测（全部消息都检测，含 @ 与非 @）
-                                            async def _bw_task():
-                                                try:
-                                                    _r = await handler._check_banned_word(str(_gid), _uid, onebot)
-                                                    if _r:
-                                                        print(f"[适配器] 🚫 全量消息违禁词命中并已处理（撤回/禁言/提示），不回复")
-                                                except Exception as _e:
-                                                    print(f"[适配器] ⚠️ 全量消息违禁词后台检测异常: {_e}")
-                                            asyncio.create_task(_bw_task())
-                                            # ② AI 违禁词检测（仅全量普通消息，不检查 @ 机器人的消息）
-                                            if hasattr(handler, "_schedule_ai_moderation"):
+                                            # ① 本地词库检测（同步 await 拿到结果，供 ② 判断是否还要送 AI）
+                                            #    注意：必须同步等结果，否则 AI 审核无法知道本地是否已命中，
+                                            #    会导致同一条消息被「本地词库 + AI 审核」各处罚一次（重复撤回/重复计数）。
+                                            _bw_hit_adapt = False
+                                            try:
+                                                _r = await handler._check_banned_word(str(_gid), _uid, onebot)
+                                                if _r:
+                                                    _bw_hit_adapt = True
+                                                    print(f"[适配器] 🚫 全量消息违禁词命中并已处理（撤回/禁言/提示），跳过AI审核")
+                                            except Exception as _e:
+                                                print(f"[适配器] ⚠️ 全量消息违禁词检测异常: {_e}")
+                                            # ② AI 违禁词检测（仅全量普通消息；本地已命中则不重复处罚）
+                                            if not _bw_hit_adapt and hasattr(handler, "_schedule_ai_moderation"):
                                                 _has_img_bw = bool(handler._extract_image_urls(onebot))
                                                 if _bw_text and not _has_img_bw and \
                                                    not ("http" in _bw_text.lower() or "https" in _bw_text.lower()):
