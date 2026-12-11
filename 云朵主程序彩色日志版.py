@@ -11566,6 +11566,8 @@ class MessageHandler:
                 "group_id": group_id,
                 "time": time.time(),
                 "_auto_parse_sending": True,
+                # 原事件 msg_id（被动消息回复必须用）
+                "_orig_msg_id": (data or {}).get("_official_msg_id") or "",
             }
             async def auto_video_task():
                 try:
@@ -11730,7 +11732,11 @@ class MessageHandler:
 
                 if not hasattr(self, "_bili_waiting"):
                     self._bili_waiting = {}
-                self._bili_waiting[str(user_id)] = {"videos": items, "group_id": group_id, "time": time.time()}
+                self._bili_waiting[str(user_id)] = {
+                    "videos": items, "group_id": group_id, "time": time.time(),
+                    # 原事件 msg_id（被动消息回复必须用）
+                    "_orig_msg_id": (data or {}).get("_official_msg_id") or "",
+                }
 
                 lines = [f"📺 「{keyword}」找到 {len(items)} 个结果："]
                 for i, v in enumerate(items, 1):
@@ -11745,6 +11751,278 @@ class MessageHandler:
 
         asyncio.create_task(search_task())
         return {"_handled": True}
+
+
+# ============================================================
+# 【B站视频】下载 / 转码 / 发送 三段式工具函数
+# ============================================================
+
+async def 转码为mp4(输入路径: str) -> str:
+    """把 .m4a/.mkv/.webm/.flv 等文件用 FFmpeg -c copy 封装成 .mp4。
+    返回 mp4 路径（成功）或原路径（失败/已是 mp4）。绝不抛异常。
+    """
+    import os as _os, shutil as _sh, asyncio as _as
+    try:
+        _src = str(输入路径 or "")
+        if not _src or not _os.path.exists(_src):
+            print(f"[B站转码] ❌ 源文件不存在: {_src}")
+            return _src
+        if _src.lower().endswith(".mp4"):
+            return _src
+
+        # 找 ffmpeg：本地目录 → PATH
+        _ff = None
+        if _os.path.exists("ffmpeg.exe"):
+            _ff = _os.path.abspath("ffmpeg.exe")
+        else:
+            _ff = _sh.which("ffmpeg")
+        if not _ff:
+            print("[B站转码] ❌ 未找到 ffmpeg，无法转码")
+            return _src
+
+        _dst = _os.path.splitext(_src)[0] + ".mp4"
+        if _os.path.exists(_dst) and _os.path.getsize(_dst) > 0:
+            print(f"[B站转码] ℹ️ 目标 mp4 已存在，直接复用: {_dst}")
+            return _dst
+
+        print(f"[B站转码] 🔄 FFmpeg -c copy 封装: {_os.path.basename(_src)} → {_os.path.basename(_dst)}")
+        _proc = await _as.create_subprocess_exec(
+            _ff, "-y", "-i", _src, "-c", "copy", "-movflags", "+faststart", _dst,
+            stdout=_as.subprocess.PIPE, stderr=_as.subprocess.STDOUT,
+        )
+        _out, _ = await _proc.communicate()
+        if _proc.returncode == 0 and _os.path.exists(_dst) and _os.path.getsize(_dst) > 0:
+            print(f"[B站转码] ✅ 转码成功: {_dst} ({_os.path.getsize(_dst)} bytes)")
+            return _dst
+        print(f"[B站转码] ❌ 转码失败 rc={_proc.returncode}: {(_out or b'')[-300:]}")
+        return _src
+    except Exception as _e:
+        print(f"[B站转码] ❌ 转码异常: {_异常详情(_e)}")
+        return str(输入路径 or "")
+
+
+async def 异步下载视频(视频链接: str, bvid: str, 输出目录: str = "data/temp_video") -> str:
+    """用 yt-dlp 异步下载 B站视频（音视频合并 + 多线程分片 + 强制 mp4 + 挂 Cookie）。
+
+    返回最终 .mp4 文件绝对路径；失败返回 ""。绝不抛异常。
+    """
+    import os as _os, sys as _sys, shutil as _sh, glob as _glob, asyncio as _as
+
+    try:
+        if not bvid:
+            print("[B站下载] ❌ 缺少 BVID")
+            return ""
+
+        _target = _os.path.abspath(输出目录)
+        _os.makedirs(_target, exist_ok=True)
+        _root = _os.path.dirname(_os.path.abspath(__file__))
+
+        # ===== 本地已存在直接复用（.mp4 优先） =====
+        _mp4_cand = _os.path.join(_target, f"{bvid}.mp4")
+        if _os.path.exists(_mp4_cand) and _os.path.getsize(_mp4_cand) > 0:
+            print(f"[B站下载] 📁 本地已存在 mp4，复用: {_mp4_cand} ({_os.path.getsize(_mp4_cand)} bytes)")
+            return _mp4_cand
+
+        # ===== 找 ffmpeg =====
+        _ff = None
+        if _os.path.exists("ffmpeg.exe"):
+            _ff = _os.path.abspath("ffmpeg.exe")
+        else:
+            _ff = _sh.which("ffmpeg")
+        if not _ff:
+            print("[B站下载] ❌ 未找到 ffmpeg")
+            return ""
+        _ff_dir = _os.path.dirname(_ff)
+
+        # ===== 找 yt-dlp =====
+        _ydl = None
+        if _os.path.exists("yt-dlp.exe"):
+            _ydl = [_os.path.abspath("yt-dlp.exe")]
+        else:
+            _w = _sh.which("yt-dlp")
+            if _w:
+                _ydl = [_w]
+            else:
+                import site as _site
+                for _p in (_site.getusersitepackages(), *(_site.getsitepackages() or [])):
+                    _c = _os.path.join(_p, "yt_dlp", "__main__.py")
+                    if _os.path.exists(_c):
+                        _ydl = [_sys.executable, _c]
+                        break
+                if not _ydl:
+                    _c = _os.path.join("yt_dlp", "__main__.py")
+                    if _os.path.exists(_c):
+                        _ydl = [_sys.executable, _c]
+        if not _ydl:
+            print("[B站下载] ❌ 未找到 yt-dlp")
+            return ""
+
+        # ===== 读取 SESSDATA（绕过游客限速） =====
+        _sessdata = ""
+        try:
+            with open(_os.path.join(_root, "config.json"), encoding="utf-8") as _f:
+                _sessdata = str(json.load(_f).get("SESSDATA", "") or "").strip()
+        except Exception as _e:
+            print(f"[B站下载] ⚠️ 读取 SESSDATA 失败: {_e}")
+
+        _ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+
+        _out_tmpl = _os.path.join(_target, f"{bvid}.%(ext)s")
+        _url = 视频链接 or f"https://www.bilibili.com/video/{bvid}"
+
+        # ===== 组装 yt-dlp 参数 =====
+        _args = [
+            *_ydl,
+            "--newline",
+            "--no-playlist",
+            "--no-warnings",
+            # ① 强制音视频合并
+            "-f", "bv*+ba/b",
+            # ② 多线程分片提速
+            "--concurrent-fragments", "16",
+            # ③ 强制合并为 mp4
+            "--merge-output-format", "mp4",
+            "--ffmpeg-location", _ff_dir,
+            # 强制 mp4 容器（避免 webm/mkv）
+            "--recode-video", "mp4",
+            # 输出为纯英文数字文件名
+            "-o", _out_tmpl,
+        ]
+        # ④ 挂 Cookie
+        if _sessdata:
+            _args += ["--add-header", f"Cookie:SESSDATA={_sessdata}"]
+        _args += [
+            "--add-header", f"User-Agent:{_ua}",
+            "--add-header", "Referer:https://www.bilibili.com",
+            _url,
+        ]
+
+        print(f"[B站下载] 🚀 yt-dlp 开始: bvid={bvid} url={_url}")
+        print(f"[B站下载] 配置: format=bv*+ba/b, 分片并发=16, 合并=mp4, Cookie={'有' if _sessdata else '无'}")
+
+        _proc = await _as.create_subprocess_exec(
+            *_args,
+            stdout=_as.subprocess.PIPE, stderr=_as.subprocess.STDOUT,
+            cwd=_root,
+        )
+        _last = ""
+        async for _raw in _proc.stdout:
+            _line = _raw.decode("utf-8", errors="replace").strip()
+            if not _line or _line == _last:
+                continue
+            print(f"[B站下载] {_line}")
+            _last = _line
+        await _proc.wait()
+
+        if _proc.returncode != 0 and _proc.returncode is not None:
+            print(f"[B站下载] ❌ yt-dlp 退出码 {_proc.returncode}")
+            # 不立刻返回，继续检查是否有部分产物
+
+        # ===== 找下载产物 =====
+        _cands = [f for f in _glob.glob(_os.path.join(_target, f"{bvid}.*"))
+                  if not f.endswith(".part") and not f.endswith(".ytdl")]
+        if not _cands:
+            print(f"[B站下载] ❌ 未找到任何下载产物: {bvid}")
+            return ""
+
+        # mp4 优先
+        _mp4 = [f for f in _cands if f.lower().endswith(".mp4") and _os.path.getsize(f) > 0]
+        if _mp4:
+            _final = max(_mp4, key=_os.path.getsize)
+            print(f"[B站下载] ✅ 得到 mp4: {_final} ({_os.path.getsize(_final)} bytes)")
+            return _os.path.abspath(_final)
+
+        # 非 mp4 → 强制转码
+        _src = max(_cands, key=_os.path.getsize)
+        _size = _os.path.getsize(_src)
+        print(f"[B站下载] ⚠️ 产物非 mp4: {_src} ({_size} bytes)，强制转码")
+        _converted = await 转码为mp4(_src)
+        if _converted and _converted.lower().endswith(".mp4") and _os.path.exists(_converted):
+            return _os.path.abspath(_converted)
+        print(f"[B站下载] ❌ 转码后仍非 mp4: {_converted}")
+        return ""
+
+    except Exception as _e:
+        print(f"[B站下载] ❌ 下载异常: {_异常详情(_e)}")
+        import traceback as _tb
+        _tb.print_exc()
+        return ""
+
+
+async def 发送视频(群openid: str, 触发事件id: str, mp4路径: str, 标题: str = "", user_id: str = "") -> bool:
+    """官方模式发送视频：被动消息，文本 msg_seq=1 + 视频 msg_seq=2。
+
+    返回 True 表示视频发送成功。绝不抛异常。
+    """
+    import os as _os
+    import official_bot_adapter as _oba
+
+    _gid = str(群openid or "").strip()
+    _mid = str(触发事件id or "").strip()
+    _path = str(mp4路径 or "").strip()
+
+    if not _gid:
+        print("[B站发送] ❌ 缺少 group_openid")
+        return False
+    if not _path or not _os.path.exists(_path):
+        print(f"[B站发送] ❌ 视频文件不存在: {_path}")
+        return False
+    if not _path.lower().endswith(".mp4"):
+        print(f"[B站发送] ⚠️ 文件不是 .mp4，先转码: {_path}")
+        _path = await 转码为mp4(_path)
+        if not _path.lower().endswith(".mp4"):
+            print(f"[B站发送] ❌ 转码失败，放弃发送")
+            return False
+
+    # ===== 防呆：文件过小（纯音频）直接放弃 =====
+    _size = _os.path.getsize(_path)
+    _size_mb = _size / 1024 / 1024
+    print(f"[B站发送] 📦 文件大小: {_size_mb:.2f} MB ({_size} bytes)")
+    if _size_mb < 5:
+        print(f"[B站发送] ⛔ 文件仅 {_size_mb:.2f} MB，疑似纯音频，放弃发送")
+        try:
+            if _mid:
+                await _oba.发送群消息_显式seq(
+                    _gid, _mid, 1, msg_type=0,
+                    content="☁️ 视频解析失败，仅提取到音频")
+        except Exception as _e:
+            print(f"[B站发送] ⚠️ 失败提示发送异常: {_异常详情(_e)}")
+        return False
+
+    # ===== ① 文本提示 msg_seq=1 =====
+    if _mid:
+        try:
+            _ok1, _err1 = await _oba.发送群消息_显式seq(
+                _gid, _mid, 1, msg_type=0,
+                content=f"✅ 视频下载好了，请查收~" + (f"《{标题}》" if 标题 else ""))
+            print(f"[B站发送] {'✅' if _ok1 else '⚠️'} ① 文本提示 seq=1: {_err1 or 'OK'}")
+        except Exception as _e:
+            print(f"[B站发送] ⚠️ ① 文本提示异常: {_异常详情(_e)}")
+
+    # ===== ② 视频 msg_seq=2（富媒体 msg_type=7） =====
+    try:
+        with open(_path, "rb") as _f:
+            _data = _f.read()
+        _fname = _os.path.basename(_path)
+        print(f"[B站发送] 📤 上传视频: {_fname} ({_size_mb:.2f} MB) msg_id={_mid[:24] if _mid else '-'} msg_seq=2")
+        _ok, _err = await _oba.send_video_official_group(
+            _gid, _data, _fname, msg_id=(_mid or None), msg_seq=2
+        )
+        if _ok:
+            print(f"[B站发送] ✅ 视频发送成功")
+            try:
+                _os.remove(_path)
+                print(f"[B站发送] 🧹 已清理本地: {_path}")
+            except Exception:
+                pass
+            return True
+        print(f"[B站发送] ❌ 视频发送失败: {_err}")
+        return False
+    except Exception as _e:
+        print(f"[B站发送] ❌ 视频发送异常: {_异常详情(_e)}")
+        return False
+
 
     async def _bili_pick(self, group_id, user_id, index, max_duration=600):
         """用户回复数字 1-10：判断时长 → 发链接或后台下载发视频"""
@@ -11786,223 +12064,81 @@ class MessageHandler:
         async def download_task():
             try:
                 import os
-                import shutil
-                import glob
+                import official_bot_adapter as _oba
 
-                # 输出目录用绝对路径，避免 cwd 不一致导致双目录冲突
-                target_abs = os.path.abspath("data/temp_video")
-                os.makedirs(target_abs, exist_ok=True)
-                # 项目根目录（主进程 cwd 不一定是根目录，子进程统一用根目录）
-                project_root = os.path.dirname(os.path.abspath(__file__))
+                # ===== 取真实 group_openid 与原始事件的 msg_id（被动消息必须用） =====
+                _cache_go = getattr(self, "_official_group_openid_cache", {}) or {}
+                _g_open = _cache_go.get(str(group_id)) or _oba.group_id_map.get(str(group_id))
+                _orig_mid = entry.get("_orig_msg_id") or _oba.get_group_msg_id(int(group_id))
 
-                # 文件名强制用 BVID（纯英文+数字，任何系统/编码下都不会乱码）
-                bvid = video.get("bvid", "")
-                if not bvid:
-                    print("[B站视频] 未获取到 BVID，无法命名文件")
-                    self._bili_send_bg(group_id, user_id, "❌ 未获取到视频ID，无法下载")
-                    return
-                # -o 输出模板用绝对路径，与 cwd 无关
-                out_tmpl = os.path.join(target_abs, f"{bvid}.%(ext)s")
+                print(f"[B站视频] 🎬 开始处理: bvid={bvid} group_openid={str(_g_open)[:12] if _g_open else '-'} "
+                      f"msg_id={str(_orig_mid)[:24] if _orig_mid else '-'}")
 
-                # ===== 关键：本地已下载好的视频直接复用，严禁再走下载流程 =====
-                _local_file = None
-                for _ext in (".mp4", ".mkv", ".webm", ".flv"):
-                    _cand = os.path.join(target_abs, f"{bvid}{_ext}")
-                    if os.path.exists(_cand) and os.path.getsize(_cand) > 0:
-                        _local_file = _cand
-                        break
-                if not _local_file:
-                    _cands = [f for f in glob.glob(os.path.join(target_abs, f"{bvid}.*")) if not f.endswith(".part")]
-                    _local_file = max(_cands, key=os.path.getsize) if _cands else None
-
-                if _local_file:
-                    print(f"[B站视频] 📁 检测到本地已存在视频文件，跳过下载直接发送: {_local_file} ({os.path.getsize(_local_file)} bytes)")
-                else:
-                    print(f"[B站视频] 本地无视频文件，开始下载: {bvid}")
-                    # ===== 仅在本地没有时才执行下载 =====
-                    # ===== 智能查找 ffmpeg：本地目录优先，再查系统 PATH =====
-                    ffmpeg = None
-                    if os.path.exists("ffmpeg.exe"):
-                        ffmpeg = os.path.abspath("ffmpeg.exe")
-                    else:
-                        ffmpeg = shutil.which("ffmpeg")
-                    if not ffmpeg:
-                        print("[B站视频] 未找到 ffmpeg")
-                        self._bili_send_bg(group_id, user_id, "❌ 未找到 ffmpeg 工具，无法合并音视频，请安装后重试")
-                        return
-                    # --ffmpeg-location 只接受可执行文件所在目录
-                    ffmpeg_dir = os.path.dirname(ffmpeg)
-
-                    # ===== 智能查找 yt-dlp：本地目录优先，再查系统 PATH，最后查 Python site-packages =====
-                    ytdlp_cmd = None
-                    if os.path.exists("yt-dlp.exe"):
-                        ytdlp_cmd = [os.path.abspath("yt-dlp.exe")]
-                    else:
-                        which = shutil.which("yt-dlp")
-                        if which:
-                            ytdlp_cmd = [which]
-                        else:
-                            # 兜底：Python 包安装的 yt-dlp（console script 未加入 PATH 时）
-                            import site
-                            for p in (site.getusersitepackages(), *site.getsitepackages()):
-                                c = os.path.join(p, "yt_dlp", "__main__.py")
-                                if os.path.exists(c):
-                                    ytdlp_cmd = [sys.executable, c]
-                                    break
-                            if not ytdlp_cmd:
-                                c = os.path.join("yt_dlp", "__main__.py")
-                                if os.path.exists(c):
-                                    ytdlp_cmd = [sys.executable, c]
-
-                    if not ytdlp_cmd:
-                        print("[B站视频] 未找到 yt-dlp")
-                        self._bili_send_bg(group_id, user_id, "❌ 未找到 ffmpeg 或 yt-dlp 工具，请安装后重试")
-                        return
-
-                    # ===== 组装 yt-dlp 命令（仅本地无文件时执行） =====
-                    ytdlp_args = [
-                        *ytdlp_cmd,
-                        "--newline",
-                        "--no-playlist",
-                        "-f", "bestvideo+bestaudio/best",
-                        "--merge-output-format", "mp4",
-                        "--ffmpeg-location", ffmpeg_dir,
-                        "-o", out_tmpl,
-                        link or bvid,
-                    ]
-                    print(f"[B站视频] 开始异步下载: {link or bvid}")
-                    print(f"[B站视频] ffmpeg={ffmpeg}, yt-dlp={' '.join(ytdlp_cmd)}, 输出文件={bvid}")
-
-                    # ===== 异步子进程下载（cwd 用项目根目录，不再用 target_abs） =====
-                    proc = await asyncio.create_subprocess_exec(
-                        *ytdlp_args,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.STDOUT,
-                        cwd=project_root,
-                    )
-                    last_progress = ""
-                    async for raw_line in proc.stdout:
-                        line = raw_line.decode("utf-8", errors="replace").strip()
-                        if not line:
-                            continue
-                        if line != last_progress:
-                            print(f"[B站视频] [download] {line}")
-                            last_progress = line
-                    await proc.wait()
-
-                    if proc.returncode != 0:
-                        print(f"[B站视频] yt-dlp 退出码 {proc.returncode}，下载失败")
-                        self._bili_send_bg(group_id, user_id, "❌ 视频下载失败，请稍后再试")
-                        return
-
-                # ===== 文件检查全部用绝对路径 =====
-                # 本地已存在的直接复用；否则按下载产物找（.mp4 优先，glob 兜底）
-                filepath = _local_file
-                if not filepath:
-                    filepath = os.path.join(target_abs, f"{bvid}.mp4")
-                    print(f"[B站视频] 检查文件是否存在: {filepath}")
-                    if not os.path.exists(filepath):
-                        # 兜底：glob 找 BVID.* 扩展名，过滤 .part，取体积最大的
-                        candidates = [f for f in glob.glob(os.path.join(target_abs, f"{bvid}.*")) if not f.endswith(".part")]
-                        filepath = max(candidates, key=os.path.getsize) if candidates else None
-                if not filepath or not os.path.exists(filepath):
-                    print(f"[B站视频] 未找到本地视频文件: {bvid}")
-                    self._bili_send_bg(group_id, user_id, "❌ 未找到视频文件，请重试")
-                    return
-
-                abs_path = os.path.abspath(filepath)
-                abs_path_unix = abs_path.replace("\\", "/")
-                video_cq = f"[CQ:video,file=file:///{abs_path_unix}]"
-                _src = "本地已存在（跳过下载）" if _local_file else "下载完成"
-                print(f"[B站视频] {_src}: {abs_path} ({os.path.getsize(abs_path)} bytes)")
-
-                is_official = hasattr(self, "_official_mode") and self._official_mode
-                print(f"[B站视频] 发送视频，模式: {'官方' if is_official else 'OneBot'}")
-
-                if is_official:
-                    # ===== 官方模式：用官方富媒体消息接口上传本地视频文件，按 group_openid 发送 =====
-                    import official_bot_adapter
-                    # 取 group_openid（缓存 → 映射）
-                    _cache = getattr(self, "_official_group_openid_cache", {})
-                    gopen = _cache.get(str(group_id)) or official_bot_adapter.group_id_map.get(str(group_id))
-                    gmsg_id = official_bot_adapter.get_group_msg_id(int(group_id))
-                    if not gopen:
-                        print(f"[B站视频] ❌ 官方模式发送失败：群 {group_id} 无 group_openid")
-                        self._bili_send_bg(group_id, user_id, f"❌ 官方发送视频失败：缺少 group_openid")
-                    else:
-                        with open(abs_path, "rb") as _f:
-                            video_data = _f.read()
-                        v_filename = os.path.basename(abs_path)
-                        print(f"[B站视频] 📤 官方模式发送视频: group_openid={str(gopen)[:12]}... file={v_filename} ({len(video_data)} bytes)")
-                        send_ok, send_err = await official_bot_adapter.send_video_official_group(
-                            gopen, video_data, v_filename, msg_id=gmsg_id
-                        )
-                        if send_ok:
-                            # 成功后删除本地临时视频
-                            try:
-                                if os.path.exists(abs_path):
-                                    os.remove(abs_path)
-                                    print(f"[B站视频] ✅ 官方视频发送成功，已清理本地: {abs_path}")
-                            except Exception as e:
-                                print(f"[B站视频] 清理本地视频失败: {e}")
-                        else:
-                            print(f"[B站视频] ❌ 官方视频发送失败(完整): {send_err!r}，保留本地文件 {abs_path}")
-                else:
-                    # ===== OneBot 模式（mode 1）：保持现有转发到 127.0.0.1:3000 的逻辑不变 =====
-                    import aiohttp
-                    send_url = "http://127.0.0.1:3000/send_group_msg"
-                    # --- 第 1 条：文本提示（@用户 + 文字）---
-                    text_payload = {
-                        "group_id": int(group_id),
-                        "message": f"[CQ:at,qq={user_id}] ✅ 视频下载好了，请查收~",
-                    }
-                    try:
-                        async with aiohttp.ClientSession() as session:
-                            async with session.post(
-                                send_url, json=text_payload,
-                                timeout=aiohttp.ClientTimeout(total=30),
-                            ) as resp:
-                                if resp.status != 200:
-                                    print(f"[B站视频] 文本提示发送失败 HTTP {resp.status}: {await resp.text()}")
-                    except Exception as e:
-                        print(f"[B站视频] 文本提示发送异常: {_异常详情(e)}")
-                    # --- 第 2 条：纯视频（message 里只有 video 一个段，CQ 码格式） ---
-                    video_payload = {
-                        "group_id": int(group_id),
-                        "message": video_cq,
-                    }
-                    send_ok = False
-                    try:
-                        async with aiohttp.ClientSession() as session:
-                            async with session.post(
-                                send_url,
-                                json=video_payload,
-                                timeout=120,
-                            ) as resp:
-                                if resp.status == 200:
-                                    res_json = await resp.json()
-                                    if isinstance(res_json, dict) and res_json.get("retcode") == 0:
-                                        print("[B站视频] ✅ 发送成功")
-                                        send_ok = True
-                                    else:
-                                        print(f"[B站视频] ❌ 发送失败: {res_json}")
-                                else:
-                                    print(f"[B站视频] ❌ HTTP 失败: {resp.status}")
-                    except Exception as e:
-                        print(f"[B站视频] ❌ 发送异常: {_异常详情(e)}")
-                    # 只有发送成功才删本地文件，失败保留用于排查
-                    if send_ok:
+                # ===== 一、异步下载（音视频合并 + 16分片并发 + 强制mp4 + Cookie）=====
+                mp4_path = await 异步下载视频(link or bvid, bvid)
+                if not mp4_path:
+                    print("[B站视频] ❌ 下载失败，无有效 mp4")
+                    if _g_open and _orig_mid:
                         try:
-                            if os.path.exists(abs_path):
-                                os.remove(abs_path)
-                                print(f"[B站视频] 已清理: {abs_path}")
-                        except Exception as e:
-                            print(f"[B站视频] 清理文件失败: {e}")
+                            await _oba.发送群消息_显式seq(
+                                _g_open, _orig_mid, 1, msg_type=0,
+                                content=f"❌ 《{str(title)[:30]}》下载失败，请稍后再试~")
+                        except Exception:
+                            pass
                     else:
-                        print(f"[B站视频] 发送失败，保留本地文件: {abs_path}")
+                        self._bili_send_bg(group_id, user_id, "❌ 视频下载失败，请稍后再试")
+                    return
+
+                # ===== 二、发送（文本 seq=1 + 视频 seq=2，被动消息）=====
+                is_official = hasattr(self, "_official_mode") and self._official_mode
+                print(f"[B站视频] 发送视频，模式: {'官方' if is_official else 'OneBot'} path={mp4_path}")
+
+                if is_official and _g_open:
+                    _ok = await 发送视频(_g_open, _orig_mid, mp4_path, str(title), str(user_id))
+                    if not _ok:
+                        print(f"[B站视频] ❌ 官方发送视频失败，保留本地文件 {mp4_path}")
+                else:
+                    # ===== OneBot 模式：发到 127.0.0.1:3000 =====
+                    import aiohttp
+                    _abs = os.path.abspath(mp4_path).replace("\\", "/")
+                    async with aiohttp.ClientSession() as _s:
+                        try:
+                            async with _s.post(
+                                "http://127.0.0.1:3000/send_group_msg",
+                                json={"group_id": int(group_id),
+                                      "message": f"[CQ:at,qq={user_id}] ✅ 视频下载好了，请查收~"},
+                                timeout=aiohttp.ClientTimeout(total=30),
+                            ) as _r:
+                                print(f"[B站视频] 文本提示 HTTP {_r.status}")
+                        except Exception as _e:
+                            print(f"[B站视频] 文本提示异常: {_异常详情(_e)}")
+                        try:
+                            async with _s.post(
+                                "http://127.0.0.1:3000/send_group_msg",
+                                json={"group_id": int(group_id),
+                                      "message": f"[CQ:video,file=file:///{_abs}]"},
+                                timeout=aiohttp.ClientTimeout(total=180),
+                            ) as _r:
+                                _body = await _r.text()
+                                print(f"[B站视频] 视频 HTTP {_r.status} {_body[:150]}")
+                                if _r.status == 200:
+                                    try:
+                                        if os.path.exists(mp4_path):
+                                            os.remove(mp4_path)
+                                            print(f"[B站视频] 🧹 已清理: {mp4_path}")
+                                    except Exception:
+                                        pass
+                        except Exception as _e:
+                            print(f"[B站视频] 视频发送异常: {_异常详情(_e)}")
             except Exception as e:
-                print(f"[B站视频] 下载异常: {e}")
-                self._bili_send_bg(group_id, user_id, f"❌ 视频下载失败: {e}")
+                print(f"[B站视频] ❌ 下载任务外层异常: {_异常详情(e)}")
+                import traceback as _tb_dl
+                _tb_dl.print_exc()
+                try:
+                    self._bili_send_bg(group_id, user_id, f"❌ 视频处理失败: {e}")
+                except Exception:
+                    pass
+
 
         asyncio.create_task(download_task())
         return {"_handled": True}

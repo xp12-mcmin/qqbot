@@ -947,8 +947,12 @@ async def _put_video_part_with_retry(
             attempt += 1
 
 async def send_video_official_group(group_openid: str, video_data: bytes, filename: str = "video.mp4",
-                                    msg_id: str = None) -> tuple:
-    """官方 API 群聊发送视频（上传 + 发 msg_type=7 富媒体消息）。返回 (success, error)"""
+                                    msg_id: str = None, msg_seq: int = None) -> tuple:
+    """官方 API 群聊发送视频（上传 + 发 msg_type=7 富媒体消息）。返回 (success, error)
+
+    msg_seq: 可选，显式指定被动回复序号（同一 msg_id 下多条消息必须递增，否则 40054005 去重）；
+             不传则自动递增。
+    """
     token = ensure_token()
     if not token:
         return False, "无有效 Token"
@@ -959,11 +963,16 @@ async def send_video_official_group(group_openid: str, video_data: bytes, filena
     payload = {"msg_type": 7, "media": {"file_info": file_info}}
     if msg_id:
         payload["msg_id"] = msg_id
-        seq = _msg_seq_counter.get(msg_id, 0) + 1
-        _msg_seq_counter[msg_id] = seq
+        if msg_seq is not None:
+            seq = int(msg_seq)
+            _msg_seq_counter[msg_id] = max(_msg_seq_counter.get(msg_id, 0), seq)
+        else:
+            seq = _msg_seq_counter.get(msg_id, 0) + 1
+            _msg_seq_counter[msg_id] = seq
         payload["msg_seq"] = seq
     headers = {"Authorization": f"QQBot {token}", "Content-Type": "application/json"}
-    print(f"[官方适配] 📤 群聊发送视频 msg_type=7 file_info={str(file_info)[:120]}... msg_id={msg_id}")
+    print(f"[官方适配] 📤 群聊发送视频 msg_type=7 msg_seq={payload.get('msg_seq')} "
+          f"file_info={str(file_info)[:80]}... msg_id={msg_id}")
     try:
         async with aiohttp.ClientSession() as session:
             async with session.post(url, json=payload, headers=headers, timeout=120) as resp:
