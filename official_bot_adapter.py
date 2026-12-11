@@ -2308,6 +2308,59 @@ async def upload_media_image(image_data: bytes, filename: str = "welcome.png") -
         return None
 
 
+# ============================================================
+# 【官方 API 规范】event_id 规范化 / payload 脱敏打印
+# ============================================================
+
+def _规范化event_id(原始: str) -> str:
+    """把原始事件 id 规范化为纯 UUID。
+
+    官方规定 event_id 必须是 uuid 格式（如 3ddab392-d02c-4542-b3fd-dacbbcc2c0c7）。
+    原始 WS 事件的顶层 id 形如 "GROUP_MEMBER_ADD:3ddab392-d02c-4542-b3fd-dacbbcc2c0c7"，
+    必须用 split(":", 1)[1] 截取后半段。
+
+    返回规范化后的 uuid；非法返回空字符串（调用方应丢弃不发）。
+    """
+    import re as _re_u
+    _s = str(原始 or "").strip()
+    if not _s:
+        return ""
+    # ① 带冒号前缀 → 取冒号后
+    if ":" in _s:
+        _s = _s.split(":", 1)[1].strip()
+    # ② 校验是否为标准 uuid 格式
+    if _re_u.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                       r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", _s):
+        return _s
+    print(f"[官方适配] ⚠️ event_id 不符合 UUID 格式，已丢弃: {原始!r} → {_s!r}")
+    return ""
+
+
+def _打印payload(payload: dict, 场景: str = "") -> None:
+    """打印最终发送给腾讯的 JSON payload（脱敏：长字段截断）。"""
+    try:
+        import json as _j
+        _副本 = {}
+        for _k, _v in (payload or {}).items():
+            if isinstance(_v, str) and len(_v) > 120:
+                _副本[_k] = _v[:120] + f"...<共{len(_v)}字>"
+            elif isinstance(_v, dict):
+                _副本[_k] = {}
+                for _k2, _v2 in _v.items():
+                    if isinstance(_v2, str) and len(_v2) > 100:
+                        _副本[_k][_k2] = _v2[:100] + f"...<共{len(_v2)}字>"
+                    elif isinstance(_v2, (dict, list)):
+                        _副本[_k][_k2] = f"<{type(_v2).__name__} 已省略>"
+                    else:
+                        _副本[_k][_k2] = _v2
+            else:
+                _副本[_k] = _v
+        _txt = _j.dumps(_副本, ensure_ascii=False)
+        print(f"\033[96m[官方适配] 📦 最终Payload({场景}): {_txt}\033[0m")
+    except Exception as _e:
+        print(f"[官方适配] ⚠️ payload 打印失败: {_e}")
+
+
 async def send_group_markdown(group_openid: str, markdown_content: str, msg_id: str = None,
                               keyboard: dict = None, event_id: str = None,
                               msg_seq: int = None) -> tuple:
@@ -2339,22 +2392,29 @@ async def send_group_markdown(group_openid: str, markdown_content: str, msg_id: 
         if _kb.get("content"):
             _kb.pop("id", None)
         payload["keyboard"] = _kb
-    if event_id:
-        payload["event_id"] = event_id
+    # ============================================================
+    # 被动回复字段：msg_id 优先，其次 event_id（二选一，用于 60 分钟内多次回复）
+    # 【铁律】event_id 必须是纯 UUID，绝不允许群号/伪QQ/带冒号前缀的字符串
+    # ============================================================
     if msg_id:
-        payload["msg_id"] = msg_id
+        payload["msg_id"] = str(msg_id)
         if msg_seq is not None:
-            payload["msg_seq"] = msg_seq
+            payload["msg_seq"] = int(msg_seq)
+            _msg_seq_counter[str(msg_id)] = max(_msg_seq_counter.get(str(msg_id), 0), int(msg_seq))
         else:
-            seq = _msg_seq_counter.get(msg_id, 0) + 1
-            _msg_seq_counter[msg_id] = seq
+            seq = _msg_seq_counter.get(str(msg_id), 0) + 1
+            _msg_seq_counter[str(msg_id)] = seq
             payload["msg_seq"] = seq
-    if msg_id:
-        payload["msg_id"] = msg_id
-        seq = _msg_seq_counter.get(msg_id, 0) + 1
-        _msg_seq_counter[msg_id] = seq
-        payload["msg_seq"] = seq
-    print(f"[官方适配] 📤 发送群 Markdown: md={markdown_content[:80]!r} msg_id={msg_id}")
+    elif event_id:
+        _eid = _规范化event_id(event_id)
+        if _eid:
+            payload["event_id"] = _eid
+        else:
+            # 非法 event_id：绝不写入 payload（避免腾讯收到群号/伪QQ）
+            payload.pop("event_id", None)
+            print(f"[官方适配] ⛔ event_id 非法（非纯UUID），已丢弃不发送: {event_id!r}")
+
+    _打印payload(payload, "群Markdown" + ("+图片" if "![欢迎" in markdown_content else ""))
     try:
         async with aiohttp.ClientSession() as session:
             async with session.post(

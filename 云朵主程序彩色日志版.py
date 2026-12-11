@@ -4987,7 +4987,8 @@ class MessageHandler:
         role = await self.get_member_role_via_ws(group_id, int(user_id))
         return role in ["owner", "admin"]
     def _send_welcome_message(self, group_id: int, user_id: int, user_name: str,
-                              group_openid: str = None, user_openid: str = None):
+                              group_openid: str = None, user_openid: str = None,
+                              event_id: str = ""):
         """发送欢迎消息"""
         try:
             group_id_str = str(group_id)
@@ -5020,7 +5021,8 @@ class MessageHandler:
             if hasattr(self, '_official_mode') and self._official_mode and group_openid:
                 async def _图文欢迎任务():
                     try:
-                        _ok = await 发送图文入群欢迎(str(group_openid), str(user_openid or user_id))
+                        _ok = await 发送图文入群欢迎(str(group_openid), str(user_openid or user_id),
+                                                     event_id=event_id)
                         if not _ok:
                             # 图片/富媒体失败 → 降级走普通文本欢迎
                             await self._send_group_message(
@@ -5313,6 +5315,9 @@ class MessageHandler:
             group_openid = data.get("_official_group_openid")
             user_openid = data.get("_official_user_openid")
             user_name = data.get("user_name", str(user_id))
+            # ===== 被动回复必需：纯 UUID 事件 id（无原始消息可回复）=====
+            event_id = str(data.get("_official_event_id") or "").strip()
+            print(f"[入群欢迎] 🔑 event_id={event_id or '（缺失！将无法被动回复）'}")
 
             # ===== 🆕 黑名单检查 =====
             if hasattr(self, 'banned_word_detector') and self.banned_word_detector:
@@ -5340,11 +5345,13 @@ class MessageHandler:
 
             if _防人机开关:
                 print(f"[防人机] 🔐 群{group_id} 已开启防人机，发送验证按钮并套30天禁言（新人={user_id}）")
-                asyncio.create_task(self._防人机处理新人入群(group_openid, user_openid, group_id, user_name))
+                asyncio.create_task(self._防人机处理新人入群(group_openid, user_openid, group_id, user_name,
+                                                            event_id=event_id))
                 return None
 
             # ===== 原有欢迎逻辑 =====
-            self._send_welcome_message(group_id, user_id, user_name, group_openid, user_openid)
+            self._send_welcome_message(group_id, user_id, user_name, group_openid, user_openid,
+                                       event_id=event_id)
             return None
         except Exception as e:
             print(f"[入群欢迎] 处理事件失败: {e}")
@@ -16340,7 +16347,8 @@ async def 发送图文入群欢迎(群openid: str, 新人openid: str,
                        图片路径: str = None,
                        自定义文案: str = None,
                        附加提示: str = None,
-                       带验证按钮: bool = False) -> bool:
+                       带验证按钮: bool = False,
+                       event_id: str = "") -> bool:
     """发送「图文」入群欢迎（QQ 官方 API）
 
     流程（全程 aiohttp 异步，绝无同步阻塞库）：
@@ -16398,6 +16406,7 @@ async def 发送图文入群欢迎(群openid: str, 新人openid: str,
         pass
 
     print(f"[图文欢迎] 📨 目标群={群openid[:12]}... 新人={新人openid[:12]}... 图片={图片路径}")
+    print(f"[图文欢迎] 🔑 被动回复 event_id={event_id or '（缺失！将无法发送）'}")
 
     # ---------- ① 读取本地图片（2MB，不压缩） ----------
     _图片数据 = None
@@ -16439,7 +16448,8 @@ async def 发送图文入群欢迎(群openid: str, 新人openid: str,
             import official_bot_adapter as _oba
             _ok, _err = await asyncio.wait_for(
                 _oba.send_group_markdown(群openid, _图文markdown, None,
-                                         keyboard=(验证按钮组件 if 带验证按钮 else None)),
+                                         keyboard=(验证按钮组件 if 带验证按钮 else None),
+                                         event_id=event_id),
                 timeout=40
             )
             if _ok:
@@ -16458,7 +16468,8 @@ async def 发送图文入群欢迎(群openid: str, 新人openid: str,
             群openid,
             _markdown文本 + (f"\n\n{附加提示}" if 附加提示 else ""),
             None,
-            keyboard=(验证按钮组件 if 带验证按钮 else None))
+            keyboard=(验证按钮组件 if 带验证按钮 else None),
+            event_id=event_id)
         if _ok:
             print("[图文欢迎] ✅ 已降级发送 Markdown 文字欢迎（无图）")
             return True
@@ -18151,6 +18162,11 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                                     _d = data.get("d", {}) or {}
                                     _goid = _d.get("group_openid", "") or _d.get("group_id", "")
                                     _mid = _d.get("member_openid", "") or (_d.get("author", {}) or {}).get("id", "")
+                                    # ===== 从最外层 WS 原始数据提取事件 id，截取冒号后的纯 UUID =====
+                                    _raw_evt_id = str(data.get("id", "") or "")
+                                    _evt_uuid = _raw_evt_id.split(":", 1)[1] if ":" in _raw_evt_id else _raw_evt_id
+                                    _evt_uuid = _evt_uuid.strip()
+                                    print(f"[适配器] 🔑 入群事件 event_id: raw={_raw_evt_id!r} → uuid={_evt_uuid!r}")
                                     if _goid and _mid:
                                         _fg = openid_to_int(_goid)
                                         _fu = openid_to_int(_mid)
@@ -18175,6 +18191,8 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                                             "user_name": str(_fu),
                                             "_official_group_openid": _goid,
                                             "_official_user_openid": _mid,
+                                            # ===== 被动回复必需：纯 UUID 事件 id =====
+                                            "_official_event_id": _evt_uuid,
                                         }
                                         # _handle_group_increase 是同步函数，不能 await
                                         handler._handle_group_increase(_notice)
