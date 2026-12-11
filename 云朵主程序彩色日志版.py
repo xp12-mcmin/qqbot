@@ -7729,7 +7729,8 @@ class MessageHandler:
                     print(f"[B站解析] 🚀 检测到链接，准备进入解析流: {_bili_url} | 群={_gs} 开关={_st.get('enabled')}")
                     if _st.get("enabled"):
                         print(f"[B站视频] 📌 检测到B站链接，自动解析: {_bili_url}")
-                        _auto = await self._bili_auto_parse(group_id, user_id, _bili_url)
+                        _auto = await self._bili_auto_parse(group_id, user_id, _bili_url,
+                                                   msg_id=str(data.get("_official_msg_id") or ""), data=data)
                         if _auto:
                             return _auto
                     else:
@@ -8141,7 +8142,10 @@ class MessageHandler:
             if not cd["pass"]:
                 return self._create_reply(message_type, user_id, group_id, cd["reply"])
 
-            return await self._bili_search(group_id, user_id, kw)
+            return await self._bili_search(
+                group_id, user_id, kw,
+                msg_id=str((raw_message_data or {}).get("_official_msg_id") or ""),
+                data=raw_message_data)
 
         # ============================================================
         # 🆕 确认命令放最前面，直接处理
@@ -11382,31 +11386,48 @@ class MessageHandler:
             return False
 
     # ==================== B站视频搜索 ====================
-    def _bili_send_bg(self, group_id, user_id, text):
-        """B站功能专用：按当前模式发送群消息（后台任务调用）"""
+    def _bili_send_bg(self, group_id, user_id, text, msg_id: str = "", group_openid: str = ""):
+        """B站功能专用：按当前模式发送群消息（后台任务调用）。
+
+        【代码铁律】官方模式下必须传 msg_id（被动回复），否则直接拦截不发，防频控封号。
+        """
         text = f"[CQ:at,qq={user_id}] {text}"
         if hasattr(self, "_official_mode") and self._official_mode:
             # ===== 官方模式：把假 QQ 替换为真实 openid（若缓存有），避免 user_id_map 缺失时 @ 失效 =====
             _real_oid = getattr(self, "_user_openid_cache", {}).get(str(user_id), "")
             if _real_oid:
                 text = text.replace(f"[CQ:at,qq={user_id}]", f"[CQ:at,qq={_real_oid}]", 1)
-            print(f"[B站视频] 📤 官方模式发送: {text[:60]}...")
-            asyncio.create_task(self._bili_send_official(group_id, text))
+            # ===== 铁律：无 msg_id 绝不发主动消息 =====
+            _mid = str(msg_id or "").strip()
+            if not _mid:
+                print(f"\033[91m\033[1m[安全拦截] _bili_send_bg 缺少 msg_id，禁止发送主动消息！\033[0m "
+                      f"群={group_id} 内容={text[:60]!r}")
+                return
+            _g_open = group_openid or (getattr(self, "_official_group_openid_cache", {}) or {}).get(str(group_id), "")
+            if not _g_open:
+                print(f"[安全拦截] _bili_send_bg 缺少 group_openid，已拦截: 群={group_id}")
+                return
+            print(f"[B站视频] 📤 官方被动发送(msg_id={_mid[:24]}): {text[:60]}...")
+            asyncio.create_task(self._bili_send_official(group_id, text, msg_id=_mid, group_openid=_g_open))
         else:
             asyncio.create_task(self._bili_send_napcat(group_id, text))
 
-    async def _bili_send_official(self, group_id, text):
+
+    async def _bili_send_official(self, group_id, text, msg_id: str = "", group_openid: str = ""):
         import re
         try:
             import official_bot_adapter
-            # 带上该群最新消息的 msg_id 作为回复上下文，规避 40034105 主动发送限制
-            gmsg_id = official_bot_adapter.get_group_msg_id(int(group_id))
-            # ===== 保留原始事件对象：从缓存取 group_openid，缺失时作为现场补建 fallback =====
+            # ===== 铁律：必须用调用方传入的原事件 msg_id（被动回复），缺失则拦截 =====
+            gmsg_id = str(msg_id or "").strip()
+            if not gmsg_id:
+                print(f"\\033[91m\\033[1m[安全拦截] _bili_send_official 缺少 msg_id，禁止发送主动消息！\\033[0m "
+                      f"群={group_id} 内容={text[:60]!r}")
+                return
             _cache = getattr(self, "_official_group_openid_cache", {})
-            gopen = _cache.get(str(group_id), None)
+            gopen = group_openid or _cache.get(str(group_id), None)
             if not gopen:
                 gopen = official_bot_adapter.group_id_map.get(str(group_id))
-            print(f"[B站视频] 发送前: group_id={group_id} group_openid={gopen[:12] if gopen else '缺失'}... msg_id={gmsg_id}")
+            print(f"[B站视频] 发送前: group_id={group_id} group_openid={gopen[:12] if gopen else '缺失'}... msg_id={gmsg_id[:24]}")
 
             ok, err = await official_bot_adapter.send_group_text(
                 int(group_id), text, msg_id=gmsg_id, group_openid=gopen
@@ -11415,14 +11436,13 @@ class MessageHandler:
                 print(f"[B站视频] ✅ 官方发送成功: {text[:40]}...")
                 return
 
-            # ===== 发送失败：完整打印 code/message，并降级重试一次 =====
+            # ===== 发送失败：打印 code/message；降级重试仍必须用同一 msg_id（被动） =====
             print(f"[B站视频] ❌ 官方发送失败(完整): err={err!r} 原始text={text[:80]}")
-            # 降级：把 [CQ:at,qq=...] 转成纯文本 @昵称 形式，只重试一次
             plain_text = re.sub(r'\[CQ:at,qq=([^\]]+)\]', r'@\1', text).strip()
             if plain_text != text:
                 print(f"[B站视频] 🔄 降级重试纯文本: {plain_text[:60]}...")
                 ok2, err2 = await official_bot_adapter.send_group_text(
-                    int(group_id), plain_text, msg_id=None, group_openid=gopen
+                    int(group_id), plain_text, msg_id=gmsg_id, group_openid=gopen
                 )
                 if ok2:
                     print(f"[B站视频] ✅ 降级纯文本发送成功")
@@ -11449,14 +11469,23 @@ class MessageHandler:
     # ======================================================================
     # B站视频自动解析：自动检测链接 + 时长限制 + 封面容错 + 权限分级 + 防刷屏
     # ======================================================================
-    async def _bili_auto_parse(self, group_id, user_id, url):
+    async def _bili_auto_parse(self, group_id, user_id, url, msg_id: str = "", data: dict = None):
         """B站链接自动解析（BV/av/b23）。
         1. 时长 > 1200s → 只发文本提示
         2. 时长 <= 1200s → 后台下载并发视频
         3. 先尝试发封面（容错），再发视频/链接
+
+        msg_id: 触发本次解析的原始事件消息 id（被动回复必须，缺失则不发送任何消息）
+        data:   原始事件字典（可选，用于兜底取 _official_msg_id）
         """
+        # ===== 归一化 msg_id / group_openid =====
+        _evt = data if isinstance(data, dict) else {}
+        _mid = str(msg_id or _evt.get("_official_msg_id") or _evt.get("message_id") or "").strip()
+        _g_open = (_evt.get("_official_group_openid") or
+                   (getattr(self, "_official_group_openid_cache", {}) or {}).get(str(group_id), ""))
+        print(f"[B站解析] 🚀 进入解析流: group={group_id} gopen={str(_g_open)[:12] or '-'} "
+              f"msg_id={_mid[:24] or '（无！将不发送任何消息）'} url={url}")
         try:
-            print(f"[B站解析] 🚀 进入解析流: group={group_id} user={user_id} url={url}")
             # ===== 每群开关检查 =====
             gs = str(group_id)
             st = (self._video_group_state or {}).get(gs) or {}
@@ -11521,39 +11550,46 @@ class MessageHandler:
             # ===== 先发送封面（容错：失败不阻断后续） =====
             if cover:
                 print(f"[B站解析] 🖼️ 发送封面: {cover[:60]}")
-                await self._bili_send_cover(group_id, user_id, cover)
+                await self._bili_send_cover(group_id, user_id, cover, msg_id=_mid, group_openid=_g_open)
 
             # ===== 时长限制 =====
             if duration > 1200:
                 print(f"[B站解析] ⏱️ 断点5-时长超20分钟只发链接: {duration}s")
-                msg = f"🎬 视频时长超过20分钟，请前往B站观看：[{title}]({url})"
-                # 兼容不能带 Markdown 的 CQ 场景，用纯文本
-                msg = f"🎬 视频时长超过20分钟，请前往B站观看：\n{url}\n📺 {title}"
-                self._bili_send_bg(group_id, user_id, msg)
+                _msg = f"🎬 视频太长，请前往B站观看：\nhttps://www.bilibili.com/video/{bvid_early or ''}\n📺 {title}"
+                if _mid and _g_open:
+                    await 安全发送群文本(_g_open, _msg, _mid, _调用来源="B站-时长超限")
+                else:
+                    print(f"[B站解析] ⚠️ 无 msg_id/group_openid，不发送时长提示（禁止主动消息）")
                 return {"_handled": True}
 
             # ===== 时长合规 → 后台下载并发视频 =====
-            # 复用 _bili_pick 的下载+发送逻辑：注入一个"等待选择"条目再调用
-            # （去重已在发封面之前完成，这里直接发"正在下载" + 触发下载）
             bvid = bvid_early
             import re as _re_bv
             if bvid and not _re_bv.match(r'^(BV[0-9A-Za-z]{10}|av\d+|AV\d+)$', bvid):
-                # bvid 不是合法 BVID/AV，提取一个（从解析后的真实 URL 里取 BV）
                 _bv_m = _re_bv.search(r'(BV[0-9A-Za-z]{10}|av\d+)', url, _re_bv.IGNORECASE)
                 bvid = _bv_m.group(1) if _bv_m else bvid
             if not bvid:
                 print(f"[B站解析] ❌ 正则匹配 BV 号失败，链接: {url}")
                 print(f"[B站解析] ⛔ 断点6-无有效 BVID，跳过下载")
-                self._bili_send_bg(group_id, user_id, f"🎬 无法获取视频ID，请前往B站观看：\n{url}")
+                if _mid and _g_open:
+                    await 安全发送群文本(_g_open, f"🎬 无法获取视频ID，请前往B站观看：\n{url}",
+                                        _mid, _调用来源="B站-无BVID")
                 return {"_handled": True}
             # 确保 duration 是 int（防止比较/切片报错）
             try:
                 duration = int(duration)
             except (ValueError, TypeError):
                 duration = 0
-            # ===== 发"正在下载"提示 + 注入 _bili_waiting 条目 =====
+
+            # ===== 发"正在下载"提示（被动回复 msg_seq 自动递增）+ 注入 _bili_waiting 条目 =====
             print(f"[B站解析] 📥 正在请求 B站 API 或下载视频... bvid={bvid} duration={duration}s")
-            self._bili_send_bg(group_id, user_id, f"⏬ 正在下载《{str(title or 'B站视频')[:30]}》...")
+            if _mid and _g_open:
+                await 安全发送群文本(_g_open,
+                                    f"⏬ 正在下载《{str(title or 'B站视频')[:30]}》...",
+                                    _mid, _调用来源="B站-下载提示")
+            else:
+                print(f"[B站解析] ⚠️ 无 msg_id，跳过「正在下载」提示（禁止主动消息）")
+
             if not hasattr(self, "_bili_waiting"):
                 self._bili_waiting = {}
             self._bili_waiting[str(user_id)] = {
@@ -11567,8 +11603,10 @@ class MessageHandler:
                 "time": time.time(),
                 "_auto_parse_sending": True,
                 # 原事件 msg_id（被动消息回复必须用）
-                "_orig_msg_id": (data or {}).get("_official_msg_id") or "",
+                "_orig_msg_id": _mid,
+                "_orig_group_openid": _g_open,
             }
+
             async def auto_video_task():
                 try:
                     print(f"[B站解析] 🎬 auto_video_task 启动，调用 _bili_pick(bvid={bvid})")
@@ -11576,23 +11614,40 @@ class MessageHandler:
                     print(f"[B站解析] ✅ auto_video_task 完成")
                 except Exception as e:
                     print(f"[B站解析] ❌ auto_video_task 异常: {_异常详情(e)}")
-                    self._bili_send_bg(group_id, user_id, f"🎬 视频下载失败，请前往B站观看：\n{url}")
+                    # 【兜底】必须用原事件 msg_id 被动回复，没有就只打日志
+                    if _mid and _g_open:
+                        try:
+                            await 安全发送群文本(
+                                _g_open, f"❌ 视频解析失败，请前往B站观看：\n{url}",
+                                _mid, _调用来源="B站-任务异常")
+                        except Exception as _e2:
+                            print(f"[B站解析] ❌ 异常兜底消息发送失败: {_异常详情(_e2)}")
+                    else:
+                        print(f"[B站解析] ⛔ 无 msg_id，禁止发送主动兜底消息")
+
             print(f"[B站解析] 🚀 create_task 创建下载任务前")
             asyncio.create_task(auto_video_task())
             print(f"[B站解析] ✅ create_task 已提交，解析流结束返回 _handled")
             return {"_handled": True}
+
         except Exception as e:
             print(f"[B站解析] ❌ 自动解析外层异常: {_异常详情(e)}")
             import traceback as _tb_bili
             _tb_bili.print_exc()
-            # 兜底：发纯文本链接，不阻断
-            try:
-                self._bili_send_bg(group_id, user_id, f"🎬 视频解析失败，请前往B站观看：\n{url}")
-            except Exception:
-                pass
+            # ===== 【铁律】外层异常兜底：有 msg_id 才被动回复，否则绝不主动发送 =====
+            if _mid and _g_open:
+                try:
+                    await 安全发送群文本(
+                        _g_open, f"❌ 视频解析失败，请前往B站观看：\n{url}",
+                        _mid, _调用来源="B站-外层异常")
+                except Exception as _e3:
+                    print(f"[B站解析] ❌ 外层兜底消息发送失败: {_异常详情(_e3)}")
+            else:
+                print(f"[B站解析] ⛔ 无 msg_id，禁止发送主动兜底消息（控制台报错如上）")
             return None
 
-    async def _bili_send_cover(self, group_id, user_id, cover_url):
+
+    async def _bili_send_cover(self, group_id, user_id, cover_url, msg_id: str = "", group_openid: str = ""):
         """发送视频封面（强制容错：失败只打日志，绝不阻断后续）"""
         try:
             if not cover_url:
@@ -11620,7 +11675,7 @@ class MessageHandler:
                     print(f"[B站视频] ⚠️ 官方模式缺 group_openid，封面发送跳过")
             else:
                 # OneBot 模式：CQ 码直发
-                self._bili_send_bg(group_id, user_id, cover_cq)
+                self._bili_send_bg(group_id, user_id, cover_cq, msg_id=msg_id, group_openid=gopen)
             return True
         except Exception as e:
             print(f"[B站视频] ⚠️ 封面发送失败（已忽略，不阻断）: {e}")
@@ -11695,14 +11750,18 @@ class MessageHandler:
             self._bili_group_cooldown[group_id_str] = current_time
         return {"pass": True}
 
-    async def _bili_search(self, group_id, user_id, keyword):
+    async def _bili_search(self, group_id, user_id, keyword, msg_id: str = "", data: dict = None):
         """搜视频 <关键词>：搜索B站 → 发序号列表 → 等待用户数字选择"""
         keyword = keyword.strip()
         if not keyword:
             return self._create_reply("group", user_id, group_id,
                 "❌ 请指定关键词\n示例: 搜视频 猫meme")
 
-        self._bili_send_bg(group_id, user_id, f"🔍 正在搜索B站视频「{keyword}」...")
+        # 取本群 group_openid（被动回复用）
+        _search_gopen = ((data or {}).get("_official_group_openid")
+                         or (getattr(self, "_official_group_openid_cache", {}) or {}).get(str(group_id), ""))
+        self._bili_send_bg(group_id, user_id, f"🔍 正在搜索B站视频「{keyword}」...",
+                           msg_id=msg_id, group_openid=_search_gopen)
 
         async def search_task():
             try:
@@ -11727,7 +11786,8 @@ class MessageHandler:
                     items.append({"title": title, "author": author, "duration": dur, "bvid": bvid, "link": link})
 
                 if not items:
-                    self._bili_send_bg(group_id, user_id, "📭 没找到相关视频，换个词试试~")
+                    self._bili_send_bg(group_id, user_id, "📭 没找到相关视频，换个词试试~",
+                                       msg_id=msg_id, group_openid=_search_gopen)
                     return
 
                 if not hasattr(self, "_bili_waiting"):
@@ -11735,7 +11795,8 @@ class MessageHandler:
                 self._bili_waiting[str(user_id)] = {
                     "videos": items, "group_id": group_id, "time": time.time(),
                     # 原事件 msg_id（被动消息回复必须用）
-                    "_orig_msg_id": (data or {}).get("_official_msg_id") or "",
+                    "_orig_msg_id": msg_id or (data or {}).get("_official_msg_id") or "",
+                    "_orig_group_openid": _search_gopen,
                 }
 
                 lines = [f"📺 「{keyword}」找到 {len(items)} 个结果："]
@@ -11744,10 +11805,12 @@ class MessageHandler:
                 lines.append("请回复数字 1-10 选择要下载的视频 (60秒内有效)")
                 # ===== 结果拿到后、发送前日志：确认走到了发送函数 =====
                 print(f"[B站视频] 📦 结果已生成，准备发送({len(items)}条) group={group_id} user={user_id} official={hasattr(self, '_official_mode') and self._official_mode}")
-                self._bili_send_bg(group_id, user_id, "\n".join(lines))
+                self._bili_send_bg(group_id, user_id, "\n".join(lines),
+                                   msg_id=msg_id, group_openid=_search_gopen)
             except Exception as e:
                 print(f"[B站视频] 搜索失败: {e}")
-                self._bili_send_bg(group_id, user_id, f"❌ B站搜索失败: {e}")
+                self._bili_send_bg(group_id, user_id, f"❌ B站搜索失败: {e}",
+                                    msg_id=msg_id, group_openid=_search_gopen)
 
         asyncio.create_task(search_task())
         return {"_handled": True}
@@ -11756,6 +11819,70 @@ class MessageHandler:
 # ============================================================
 # 【B站视频】下载 / 转码 / 发送 三段式工具函数
 # ============================================================
+
+# ============================================================
+# 【代码铁律】全局统一安全发送：所有发往官方 API 的群消息必须是被动回复
+# 无 msg_id 一律拦截，绝不主动发送（防频控封号）
+# ============================================================
+
+async def 安全发送群消息(群openid: str, 文本或媒体内容, msg_id: str,
+                       msg_type: int = 0, file_info: str = None,
+                       _调用来源: str = "") -> tuple:
+    """官方 API 群消息统一发送入口（强制被动模式）。
+
+    参数：
+      群openid     ：真实 group_openid
+      文本或媒体内容：msg_type=0 时为文本；msg_type=2 时为 Markdown；msg_type=7 时忽略（用 file_info）
+      msg_id       ：触发本次回复的原始事件 msg_id —— **必填，为空直接拦截不发**
+      msg_type     ：0=文本 2=Markdown 7=富媒体
+      file_info    ：msg_type=7 时的上传凭证
+      _调用来源    ：调用方标识，便于日志排查
+
+    返回 (成功, 错误信息)
+    """
+    import os as _os
+    import official_bot_adapter as _oba
+
+    _来源 = f" [{_调用来源}]" if _调用来源 else ""
+
+    # ============================================================
+    # 【死判断】msg_id 为空 → 一律拦截，绝不发请求
+    # ============================================================
+    _mid = str(msg_id or "").strip()
+    if not _mid:
+        print(f"\033[91m\033[1m[安全拦截] 试图发送主动消息被拦截！{_来源} "
+              f"group_openid={str(群openid)[:12] or '-'} 内容={str(文本或媒体内容)[:60]!r}\033[0m")
+        return False, "安全拦截：缺少 msg_id，禁止发送主动消息"
+
+    _gid = str(群openid or "").strip()
+    if not _gid:
+        print(f"\033[91m[安全拦截] 缺少 group_openid，已拦截{_来源}\033[0m")
+        return False, "缺少 group_openid"
+
+    # ===== 递增 msg_seq（同一 msg_id 下必须唯一，否则 40054005 去重） =====
+    _seq = _oba._msg_seq_counter.get(_mid, 0) + 1
+    _oba._msg_seq_counter[_mid] = _seq
+    # 限长防内存泄漏
+    if len(_oba._msg_seq_counter) > 2000:
+        for _k in list(_oba._msg_seq_counter.keys())[:1000]:
+            _oba._msg_seq_counter.pop(_k, None)
+
+    _ok, _err = await _oba.发送群消息_显式seq(
+        _gid, _mid, _seq,
+        msg_type=msg_type,
+        content=(文本或媒体内容 if isinstance(文本或媒体内容, str) else ""),
+        file_info=file_info,
+    )
+    print(f"[安全发送]{_来源} msg_type={msg_type} msg_seq={_seq} "
+          f"{'✅ 成功' if _ok else '❌ 失败: ' + str(_err)[:120]}")
+    return _ok, _err
+
+
+async def 安全发送群文本(群openid: str, 文本: str, msg_id: str, _调用来源: str = "") -> bool:
+    """安全发送群文本（msg_type=0），无 msg_id 自动拦截。"""
+    _ok, _ = await 安全发送群消息(群openid, 文本, msg_id, msg_type=0, _调用来源=_调用来源)
+    return _ok
+
 
 async def _找ffmpeg() -> str:
     """查找可用的 ffmpeg 可执行文件（实际试运行 -version 验证，排除无法执行的包装脚本）。
@@ -12299,6 +12426,11 @@ async def 发送视频(群openid: str, 触发事件id: str, mp4路径: str, 标�
             return self._create_reply("group", user_id, group_id,
                 "⏰ 选择已超时，请重新发送「搜视频 关键词」")
 
+        # ===== 原事件 msg_id / group_openid（被动回复必须）=====
+        _pick_mid = str(entry.get("_orig_msg_id") or "").strip()
+        _pick_gopen = str(entry.get("_orig_group_openid") or "").strip()
+        print(f"[B站下载] 🔑 被动回复上下文: msg_id={_pick_mid[:24] or '（无）'} gopen={_pick_gopen[:12] or '（无）'}")
+
         items = entry.get("videos", [])
         if index < 1 or index > len(items):
             return self._create_reply("group", user_id, group_id,
@@ -12317,13 +12449,14 @@ async def 发送视频(群openid: str, 触发事件id: str, mp4路径: str, 标�
 
         if duration > max_duration:
             self._bili_send_bg(group_id, user_id,
-                f"🎬 《{title}》时长 {duration // 60}分{duration % 60}秒（>20分钟），不下载，直接看：\n{link}")
+                f"🎬 《{title}》时长 {duration // 60}分{duration % 60}秒（>20分钟），不下载，直接看：\n{link}",
+                msg_id=_pick_mid, group_openid=_pick_gopen)
             return {"_handled": True}
 
         # "正在下载"提示：搜视频路径自己发；自动解析路径已在 _bili_auto_parse 发过，用标志位避免重复
         entry_flag = entry.get("_auto_parse_sending", False)
         if not entry_flag:
-            self._bili_send_bg(group_id, user_id, f"⏬ 正在下载《{title}》...")
+            self._bili_send_bg(group_id, user_id, f"⏬ 正在下载《{title}》...", msg_id=_pick_mid, group_openid=_pick_gopen)
 
         async def download_task():
             try:
@@ -12356,7 +12489,7 @@ async def 发送视频(群openid: str, 触发事件id: str, mp4路径: str, 标�
                             except Exception:
                                 pass
                         else:
-                            self._bili_send_bg(group_id, user_id, _dash_res)
+                            self._bili_send_bg(group_id, user_id, _dash_res, msg_id=_pick_mid, group_openid=_pick_gopen)
                         return
                     print(f"[B站视频] ⚠️ DASH 下载失败（{_dash_res}），改用 yt-dlp 兜底")
                     mp4_path = await 异步下载视频(link or bvid, bvid)
@@ -12371,7 +12504,7 @@ async def 发送视频(群openid: str, 触发事件id: str, mp4路径: str, 标�
                         except Exception:
                             pass
                     else:
-                        self._bili_send_bg(group_id, user_id, "❌ 视频下载失败，请稍后再试")
+                        self._bili_send_bg(group_id, user_id, "❌ 视频下载失败，请稍后再试", msg_id=_pick_mid, group_openid=_pick_gopen)
                     return
 
                 # ===== 二、发送（文本 seq=1 + 视频 seq=2，被动消息）=====
@@ -12420,7 +12553,7 @@ async def 发送视频(群openid: str, 触发事件id: str, mp4路径: str, 标�
                 import traceback as _tb_dl
                 _tb_dl.print_exc()
                 try:
-                    self._bili_send_bg(group_id, user_id, f"❌ 视频处理失败: {e}")
+                    self._bili_send_bg(group_id, user_id, f"❌ 视频处理失败: {e}", msg_id=_pick_mid, group_openid=_pick_gopen)
                 except Exception:
                     pass
 
@@ -12516,21 +12649,21 @@ async def 发送视频(群openid: str, 触发事件id: str, mp4路径: str, 标�
                 # 1. 搜索：取第一个视频（健壮版，失败自动兜底）
                 results = await bili_search_impl(keyword, page_size=1)
                 if not results:
-                    self._bili_send_bg(group_id, user_id, "B站没找到这首歌，换首歌试试喵~")
+                    self._bili_send_bg(group_id, user_id, "B站没找到这首歌，换首歌试试喵~", msg_id=str(msg_id or ""), group_openid=str(group_openid or ""))
                     return
                 first = results[0]
                 bvid = first.get("bvid", "")
                 title = re.sub(r"</?em[^>]*>", "", first.get("title", "未知标题"))
                 if not bvid:
                     if not (hasattr(self, "_official_mode") and self._official_mode):
-                        self._bili_send_bg(group_id, user_id, "B站没找到这首歌，换首歌试试喵~")
+                        self._bili_send_bg(group_id, user_id, "B站没找到这首歌，换首歌试试喵~", msg_id=str(msg_id or ""), group_openid=str(group_openid or ""))
                     else:
                         print(f"[点歌] B站没找到歌曲（官方模式不通知）")
                     return
 
                 print(f"[点歌] 命中: 《{title}》 bvid={bvid}")
                 if not (hasattr(self, "_official_mode") and self._official_mode):
-                    self._bili_send_bg(group_id, user_id, f"🎵 正在从B站提取《{title}》的音频流...")
+                    self._bili_send_bg(group_id, user_id, f"🎵 正在从B站提取《{title}》的音频流...", msg_id=str(msg_id or ""), group_openid=str(group_openid or ""))
 
                 # 2. 获取音频流（纯音频，不下视频）
                 v = video.Video(bvid)
@@ -12538,12 +12671,12 @@ async def 发送视频(群openid: str, 触发事件id: str, mp4路径: str, 标�
                 dash = (data or {}).get("dash", {})
                 audio_list = dash.get("audio") or []
                 if not audio_list:
-                    self._bili_send_bg(group_id, user_id, "B站没找到这首歌，换首歌试试喵~")
+                    self._bili_send_bg(group_id, user_id, "B站没找到这首歌，换首歌试试喵~", msg_id=str(msg_id or ""), group_openid=str(group_openid or ""))
                     return
                 # 选码率最高的音频流，并强制过滤 PCDN 节点（mcdn.bilivideo.*）
                 best_audio, audio_url, audio_strategy = self._pick_best_audio(audio_list)
                 if not audio_url:
-                    self._bili_send_bg(group_id, user_id, "B站没找到这首歌，换首歌试试喵~")
+                    self._bili_send_bg(group_id, user_id, "B站没找到这首歌，换首歌试试喵~", msg_id=str(msg_id or ""), group_openid=str(group_openid or ""))
                     return
 
                 # 3. 用 BVID 作为文件名（纯英文+数字，不乱码），保存到 data/temp_music
@@ -12568,7 +12701,7 @@ async def 发送视频(群openid: str, 触发事件id: str, mp4路径: str, 标�
                     ) as resp:
                         if resp.status != 200:
                             print(f"[点歌] 音频下载 HTTP {resp.status}")
-                            self._bili_send_bg(group_id, user_id, "B站没找到这首歌，换首歌试试喵~")
+                            self._bili_send_bg(group_id, user_id, "B站没找到这首歌，换首歌试试喵~", msg_id=str(msg_id or ""), group_openid=str(group_openid or ""))
                             return
                         with open(filepath, "wb") as f:
                             async for chunk in resp.content.iter_chunked(chunk_size):
@@ -12580,7 +12713,7 @@ async def 发送视频(群openid: str, 触发事件id: str, mp4路径: str, 标�
                         os.remove(filepath)
                     except Exception:
                         pass
-                    self._bili_send_bg(group_id, user_id, "B站没找到这首歌，换首歌试试喵~")
+                    self._bili_send_bg(group_id, user_id, "B站没找到这首歌，换首歌试试喵~", msg_id=str(msg_id or ""), group_openid=str(group_openid or ""))
                     return
                 print(f"[点歌] 音频下载完成: {filepath} ({total_bytes} bytes)")
 
@@ -12738,7 +12871,7 @@ async def 发送视频(群openid: str, 触发事件id: str, mp4路径: str, 标�
                 print(f"[点歌] 错误: {e}")
                 import traceback
                 traceback.print_exc()
-                self._bili_send_bg(group_id, user_id, "B站没找到这首歌，换首歌试试喵~")
+                self._bili_send_bg(group_id, user_id, "B站没找到这首歌，换首歌试试喵~", msg_id=str(msg_id or ""), group_openid=str(group_openid or ""))
 
         asyncio.create_task(music_task())
         return {"_handled": True}
@@ -18210,7 +18343,8 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                                                     _uopen = onebot.get("_official_user_openid")
                                                     if _uopen:
                                                         handler._user_openid_cache[str(onebot.get("user_id", ""))] = _uopen
-                                                    await handler._bili_auto_parse(onebot.get("group_id"), str(onebot.get("user_id", "")), _bili_url)
+                                                    await handler._bili_auto_parse(onebot.get("group_id"), str(onebot.get("user_id", "")), _bili_url,
+                                                                      msg_id=str(onebot.get("_official_msg_id") or ""), data=onebot)
                                                 else:
                                                     print(f"[B站视频] 群 {_gs} 未开启自动解析，跳过")
                                     except Exception as e:
@@ -18627,7 +18761,8 @@ async def poll_adapter(handler):
                                                 _uopen = data.get("_official_user_openid")
                                                 if _uopen:
                                                     handler._user_openid_cache[str(data.get("user_id", ""))] = _uopen
-                                                await handler._bili_auto_parse(data.get("group_id"), str(data.get("user_id", "")), _bili_url)
+                                                await handler._bili_auto_parse(data.get("group_id"), str(data.get("user_id", "")), _bili_url,
+                                                                  msg_id=str(data.get("_official_msg_id") or ""), data=data)
                                             else:
                                                 print(f"[B站视频] 群 {_gs} 未开启自动解析，跳过")
                                 except Exception as e:
