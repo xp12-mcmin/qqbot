@@ -7619,6 +7619,7 @@ class MessageHandler:
             
             # ====== 检查禁用群 ======
             if message_type == "group" and str(group_id) in self.disabled_groups:
+                print(f"[B站解析] ⛔ 断点0-群 {group_id} 在禁用群列表中，消息被静默丢弃（disabled_groups）")
                 return None
             
             # @刷屏检测
@@ -7648,12 +7649,15 @@ class MessageHandler:
             
             # ========== B站视频自动解析（替代旧的手动触发） ==========
             # 只要群消息出现 B站链接（BV/av/b23），自动触发解析；每群开关见 _video_group_state
+            if not (hasattr(self, 'video_parser') and self.video_parser):
+                print(f"[B站解析] ⛔ 断点-1: video_parser 未初始化，跳过所有B站解析")
             if hasattr(self, 'video_parser') and self.video_parser:
                 raw_message = data.get("message", "")
                 if isinstance(raw_message, str):
                     raw_text = raw_message
                 else:
                     raw_text = self._extract_pure_text(data)
+                print(f"[B站解析] 📨 消息进入B站检测: {str(raw_text)[:80]!r}")
                 import re
                 _bili_url = None
                 # 先扫整段消息里的 B站链接
@@ -7680,13 +7684,16 @@ class MessageHandler:
                     # 每群开关检查
                     _gs = str(group_id) if group_id else ""
                     _st = (self._video_group_state or {}).get(_gs) or {}
+                    print(f"[B站解析] 🚀 检测到链接，准备进入解析流: {_bili_url} | 群={_gs} 开关={_st.get('enabled')}")
                     if _st.get("enabled"):
                         print(f"[B站视频] 📌 检测到B站链接，自动解析: {_bili_url}")
                         _auto = await self._bili_auto_parse(group_id, user_id, _bili_url)
                         if _auto:
                             return _auto
                     else:
-                        print(f"[B站视频] 群 {_gs} 未开启自动解析，跳过")
+                        print(f"[B站解析] ⛔ 断点0-群 {_gs} 未开启自动解析，跳过")
+                else:
+                    print(f"[B站解析] 🔍 未匹配到B站链接（正则无命中）")
             
             # ========== 检查是否需要回复（@机器人）==========
             if message_type == "private":
@@ -11407,11 +11414,13 @@ class MessageHandler:
         3. 先尝试发封面（容错），再发视频/链接
         """
         try:
+            print(f"[B站解析] 🚀 进入解析流: group={group_id} user={user_id} url={url}")
             # ===== 每群开关检查 =====
             gs = str(group_id)
             st = (self._video_group_state or {}).get(gs) or {}
+            print(f"[B站解析] ⚙️ 群配置: gs={gs} state={st}")
             if not st.get("enabled"):
-                print(f"[B站视频] 群 {gs} 未开启自动解析，跳过")
+                print(f"[B站解析] ⛔ 断点1-群未开启自动解析: 群 {gs}，跳过")
                 return None
 
             # ===== 防刷屏冷却：60s 内同一链接或连续链接只处理第一个（AI 管理员豁免） =====
@@ -11420,10 +11429,10 @@ class MessageHandler:
             _cd = st.get("cooldown", 0)
             if not _is_admin_exempt and now - _cd < 60:
                 # 非管理员且同链接/冷却期内新链接 → 忽略
-                print(f"[B站视频] ⏰ 群 {gs} 冷却中（{int(60 - (now - _cd))}s），忽略链接")
+                print(f"[B站解析] ⛔ 断点2-冷却中: 群 {gs}（{int(60 - (now - _cd))}s），忽略链接")
                 return None
             if _is_admin_exempt:
-                print(f"[B站视频] 👑 管理员 {user_id} 豁免冷却")
+                print(f"[B站解析] 👑 管理员 {user_id} 豁免冷却")
             # 非管理员才记录冷却时间（避免刷屏）
             if not _is_admin_exempt:
                 st["cooldown"] = now
@@ -11435,14 +11444,15 @@ class MessageHandler:
             if "b23.tv" in url:
                 resolved = await self._resolve_b23_shortlink(url)
                 if resolved:
-                    print(f"[B站视频] 🔗 b23 短链已解析: {url} → {resolved}")
+                    print(f"[B站解析] 🔗 b23 短链已解析: {url} → {resolved}")
                     url = resolved
                 else:
-                    print(f"[B站视频] ⚠️ b23 短链解析失败，尝试直接解析原链")
+                    print(f"[B站解析] ⚠️ b23 短链解析失败，尝试直接解析原链")
             # 先用既有 video_parser 解析基本信息（时长/封面/标题）
+            print(f"[B站解析] 📥 正在请求 B站 API 解析视频信息: {url}")
             info = await self.video_parser.parse_video(url)
             if not info:
-                print(f"[B站视频] 解析失败，忽略")
+                print(f"[B站解析] ⛔ 断点3-parse_video 返回空，忽略: {url}")
                 return None
 
             duration = info.get("duration", 0)
@@ -11450,6 +11460,7 @@ class MessageHandler:
             cover = info.get("cover", "")
             # 确保 bvid 是合法的 BVID/AV 号（放在去重前，便于构造 dedup key）
             bvid_early = str(info.get("bvid") or self.video_parser.extract_bvid(url) or "")
+            print(f"[B站解析] 🔍 提取到的 BV 号: {bvid_early or '（空）'} | 标题={title} 时长={duration}s")
 
             # ===== 去重：60 秒内同一用户+同一 BVID 直接忽略（封面+下载都不发）=====
             if bvid_early:
@@ -11458,7 +11469,7 @@ class MessageHandler:
                 _dedup_key = f"{str(user_id)}:{bvid_early}"
                 _now = time.time()
                 if _dedup_key in self._bili_dedup and _now - self._bili_dedup[_dedup_key] < 60:
-                    print(f"[B站视频] ⏰ 去重：{user_id} 60s内已请求过 {bvid_early}，全部忽略")
+                    print(f"[B站解析] ⛔ 断点4-去重: {user_id} 60s内已请求过 {bvid_early}，全部忽略")
                     return {"_handled": True}
                 self._bili_dedup[_dedup_key] = _now
                 _expired = [k for k, v in self._bili_dedup.items() if _now - v > 120]
@@ -11467,10 +11478,12 @@ class MessageHandler:
 
             # ===== 先发送封面（容错：失败不阻断后续） =====
             if cover:
+                print(f"[B站解析] 🖼️ 发送封面: {cover[:60]}")
                 await self._bili_send_cover(group_id, user_id, cover)
 
             # ===== 时长限制 =====
             if duration > 1200:
+                print(f"[B站解析] ⏱️ 断点5-时长超20分钟只发链接: {duration}s")
                 msg = f"🎬 视频时长超过20分钟，请前往B站观看：[{title}]({url})"
                 # 兼容不能带 Markdown 的 CQ 场景，用纯文本
                 msg = f"🎬 视频时长超过20分钟，请前往B站观看：\n{url}\n📺 {title}"
@@ -11487,7 +11500,8 @@ class MessageHandler:
                 _bv_m = _re_bv.search(r'(BV[0-9A-Za-z]{10}|av\d+)', url, _re_bv.IGNORECASE)
                 bvid = _bv_m.group(1) if _bv_m else bvid
             if not bvid:
-                print(f"[B站视频] 无法获取有效 BVID，跳过下载: {url}")
+                print(f"[B站解析] ❌ 正则匹配 BV 号失败，链接: {url}")
+                print(f"[B站解析] ⛔ 断点6-无有效 BVID，跳过下载")
                 self._bili_send_bg(group_id, user_id, f"🎬 无法获取视频ID，请前往B站观看：\n{url}")
                 return {"_handled": True}
             # 确保 duration 是 int（防止比较/切片报错）
@@ -11496,6 +11510,7 @@ class MessageHandler:
             except (ValueError, TypeError):
                 duration = 0
             # ===== 发"正在下载"提示 + 注入 _bili_waiting 条目 =====
+            print(f"[B站解析] 📥 正在请求 B站 API 或下载视频... bvid={bvid} duration={duration}s")
             self._bili_send_bg(group_id, user_id, f"⏬ 正在下载《{str(title or 'B站视频')[:30]}》...")
             if not hasattr(self, "_bili_waiting"):
                 self._bili_waiting = {}
@@ -11512,14 +11527,20 @@ class MessageHandler:
             }
             async def auto_video_task():
                 try:
+                    print(f"[B站解析] 🎬 auto_video_task 启动，调用 _bili_pick(bvid={bvid})")
                     await self._bili_pick(group_id, user_id, 1, max_duration=1200)
+                    print(f"[B站解析] ✅ auto_video_task 完成")
                 except Exception as e:
-                    print(f"[B站视频] 自动下载任务异常: {e}")
+                    print(f"[B站解析] ❌ auto_video_task 异常: {_异常详情(e)}")
                     self._bili_send_bg(group_id, user_id, f"🎬 视频下载失败，请前往B站观看：\n{url}")
+            print(f"[B站解析] 🚀 create_task 创建下载任务前")
             asyncio.create_task(auto_video_task())
+            print(f"[B站解析] ✅ create_task 已提交，解析流结束返回 _handled")
             return {"_handled": True}
         except Exception as e:
-            print(f"[B站视频] 自动解析异常: {e}")
+            print(f"[B站解析] ❌ 自动解析外层异常: {_异常详情(e)}")
+            import traceback as _tb_bili
+            _tb_bili.print_exc()
             # 兜底：发纯文本链接，不阻断
             try:
                 self._bili_send_bg(group_id, user_id, f"🎬 视频解析失败，请前往B站观看：\n{url}")
@@ -17711,11 +17732,13 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                                             if not _bili_url:
                                                 for _m in _vre.finditer(r'https?://b23\.tv/\w+', _raw_text, _vre.IGNORECASE):
                                                     _bili_url = _m.group(0); break
+                                            print(f"[B站解析] 🚀 检测到链接，准备进入解析流: {_bili_url or '（未匹配到B站链接）'} | 原文={str(_raw_text)[:60]!r}")
                                             if _bili_url:
                                                 if not _bili_url.startswith("http"):
                                                     _bili_url = "https://" + _bili_url
                                                 _gs = str(onebot.get("group_id", ""))
                                                 _st = (handler._video_group_state or {}).get(_gs) or {}
+                                                print(f"[B站解析] ⚙️ 群 {_gs} 自动解析开关={_st.get('enabled')}")
                                                 if _st.get("enabled"):
                                                     print(f"[B站视频] 📌 全量群消息检测到B站链接，自动解析: {_bili_url}")
                                                     # 缓存假QQ→真实openid（供后台 _bili_send_bg @ 人用）
@@ -18126,11 +18149,13 @@ async def poll_adapter(handler):
                                         if not _bili_url:
                                             for _m in _vre.finditer(r'https?://b23\.tv/\w+', _raw_text, _vre.IGNORECASE):
                                                 _bili_url = _m.group(0); break
+                                        print(f"[B站解析] 🚀 检测到链接，准备进入解析流: {_bili_url or '（未匹配到B站链接）'} | 原文={str(_raw_text)[:60]!r}")
                                         if _bili_url:
                                             if not _bili_url.startswith("http"):
                                                 _bili_url = "https://" + _bili_url
                                             _gs = str(data.get("group_id", ""))
                                             _st = (handler._video_group_state or {}).get(_gs) or {}
+                                            print(f"[B站解析] ⚙️ 群 {_gs} 自动解析开关={_st.get('enabled')}")
                                             if _st.get("enabled"):
                                                 print(f"[B站视频] 📌 全量群消息检测到B站链接，自动解析: {_bili_url}")
                                                 # 缓存假QQ→真实openid（供后台 _bili_send_bg @ 人用）
