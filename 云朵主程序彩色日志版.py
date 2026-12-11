@@ -7665,7 +7665,7 @@ class MessageHandler:
                     _bili_url = _m.group(0)
                     break
                 if not _bili_url:
-                    for _m in re.finditer(r'https?://b23\.tv/\w+', raw_text, re.IGNORECASE):
+                    for _m in re.finditer(r'https?://(?:b23\.tv|bili2233\.cn|bili22\.cn|bili23\.cn|bili\d+\.cn)/\w+', raw_text, re.IGNORECASE):
                         _bili_url = _m.group(0)
                         break
                 # 兼容 "@机器人 BV号" / "@机器人 av号" 格式（裸 BV/av 号，无完整链接）
@@ -11441,7 +11441,7 @@ class MessageHandler:
 
             print(f"[B站视频] 📌 自动检测到B站链接: {url}")
             # ===== b23 短链 → 解析重定向到真实 BV/av 链接（否则拿不到 BV号/时长/封面） =====
-            if "b23.tv" in url:
+            if any(_d in url for _d in ("b23.tv", "bili2233.cn", "bili22.cn", "bili23.cn", "bili.cn", "bili2.cn", "bili3.cn")):
                 resolved = await self._resolve_b23_shortlink(url)
                 if resolved:
                     print(f"[B站解析] 🔗 b23 短链已解析: {url} → {resolved}")
@@ -11583,7 +11583,7 @@ class MessageHandler:
             return False
 
     async def _resolve_b23_shortlink(self, url: str) -> Optional[str]:
-        """解析 b23.tv 短链 → 真实 BV/av 视频链接（跟随 302 重定向）。
+        """解析 B站短链（b23.tv / bili2233.cn / bili22.cn 等）→ 真实 BV/av 视频链接（跟随 302 重定向）。
         返回真实视频 URL；失败返回 None（绝不抛出）。
         """
         try:
@@ -17730,7 +17730,7 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                                             for _m in _vre.finditer(r'(?:https?://)?(?:www\.)?bilibili\.com/video/(?:BV\w+|av\d+)', _raw_text, _vre.IGNORECASE):
                                                 _bili_url = _m.group(0); break
                                             if not _bili_url:
-                                                for _m in _vre.finditer(r'https?://b23\.tv/\w+', _raw_text, _vre.IGNORECASE):
+                                                for _m in _vre.finditer(r'https?://(?:b23\.tv|bili2233\.cn|bili22\.cn|bili23\.cn|bili\d+\.cn)/\w+', _raw_text, _vre.IGNORECASE):
                                                     _bili_url = _m.group(0); break
                                             print(f"[B站解析] 🚀 检测到链接，准备进入解析流: {_bili_url or '（未匹配到B站链接）'} | 原文={str(_raw_text)[:60]!r}")
                                             if _bili_url:
@@ -18147,7 +18147,7 @@ async def poll_adapter(handler):
                                         for _m in _vre.finditer(r'(?:https?://)?(?:www\.)?bilibili\.com/video/(?:BV\w+|av\d+)', _raw_text, _vre.IGNORECASE):
                                             _bili_url = _m.group(0); break
                                         if not _bili_url:
-                                            for _m in _vre.finditer(r'https?://b23\.tv/\w+', _raw_text, _vre.IGNORECASE):
+                                            for _m in _vre.finditer(r'https?://(?:b23\.tv|bili2233\.cn|bili22\.cn|bili23\.cn|bili\d+\.cn)/\w+', _raw_text, _vre.IGNORECASE):
                                                 _bili_url = _m.group(0); break
                                         print(f"[B站解析] 🚀 检测到链接，准备进入解析流: {_bili_url or '（未匹配到B站链接）'} | 原文={str(_raw_text)[:60]!r}")
                                         if _bili_url:

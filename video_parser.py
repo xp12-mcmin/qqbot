@@ -81,7 +81,7 @@ class VideoParser:
         self.platform_patterns = {
             "bilibili": [
                 r'(?:https?://)?(?:www\.)?bilibili\.com/video/(?:BV\w+|av\d+)',
-                r'(?:https?://)?(?:www\.)?b23\.tv/\w+'
+                r'(?:https?://)?(?:www\.)?(?:b23\.tv|bili2233\.cn|bili22\.cn|bili23\.cn|bili\d+\.cn)/\w+'
             ],
             "douyin": [
                 r'(?:https?://)?(?:www\.)?douyin\.com/video/\d+',
@@ -142,7 +142,7 @@ class VideoParser:
         patterns = [
             r'BV\w+',
             r'av(\d+)',
-            r'b23\.tv/(\w+)'
+            r'(?:b23\.tv|bili2233\.cn|bili22\.cn|bili23\.cn|bili\d+\.cn)/(\w+)'
         ]
         for pattern in patterns:
             match = re.search(pattern, url, re.IGNORECASE)
