@@ -12222,6 +12222,18 @@ class MessageHandler:
             bvid_early = str(info.get("bvid") or self.video_parser.extract_bvid(url) or "")
             print(f"[B站解析] 🔍 提取到的 BV 号: {bvid_early or '（空）'} | 标题={title} 时长={duration}s")
 
+            # ===== 【严格校验】bvid 必须是 BV+10位 或 av+数字，否则直接回文本，不再下载 =====
+            import re as _re_bv_chk
+            if not bvid_early or not _re_bv_chk.fullmatch(r"(?:BV[0-9A-Za-z]{10}|av\d+)", bvid_early):
+                print(f"[B站解析] ⛔ 断点3.5-BV号非法（{bvid_early or '空'}），不再下载，直接回文本提示")
+                _bad_msg = (f"❌ 视频解析失败：未能获取有效视频ID\n"
+                            f"原始链接：{url}\n请前往B站观看~")
+                if _mid and _g_open:
+                    await 安全发送群文本(_g_open, _bad_msg, _mid, _调用来源="B站-BV号非法")
+                else:
+                    print(f"[B站解析] ⛔ 无 msg_id，禁止发送主动兜底消息")
+                return {"_handled": True}
+
             # ===== 去重：60 秒内同一用户+同一 BVID 直接忽略（封面+下载都不发）=====
             if bvid_early:
                 if not hasattr(self, "_bili_dedup"):
@@ -12252,18 +12264,8 @@ class MessageHandler:
                 return {"_handled": True}
 
             # ===== 时长合规 → 后台下载并发视频 =====
+            # bvid 已在断点3.5 严格校验过（BV+10位 / av+数字），此处直接使用
             bvid = bvid_early
-            import re as _re_bv
-            if bvid and not _re_bv.match(r'^(BV[0-9A-Za-z]{10}|av\d+|AV\d+)$', bvid):
-                _bv_m = _re_bv.search(r'(BV[0-9A-Za-z]{10}|av\d+)', url, _re_bv.IGNORECASE)
-                bvid = _bv_m.group(1) if _bv_m else bvid
-            if not bvid:
-                print(f"[B站解析] ❌ 正则匹配 BV 号失败，链接: {url}")
-                print(f"[B站解析] ⛔ 断点6-无有效 BVID，跳过下载")
-                if _mid and _g_open:
-                    await 安全发送群文本(_g_open, f"🎬 无法获取视频ID，请前往B站观看：\n{url}",
-                                        _mid, _调用来源="B站-无BVID")
-                return {"_handled": True}
             # 确保 duration 是 int（防止比较/切片报错）
             try:
                 duration = int(duration)
@@ -12371,37 +12373,102 @@ class MessageHandler:
             return False
 
     async def _resolve_b23_shortlink(self, url: str) -> Optional[str]:
-        """解析 B站短链（b23.tv / bili2233.cn / bili22.cn 等）→ 真实 BV/av 视频链接（跟随 302 重定向）。
+        """解析 B站短链（b23.tv / bili2233.cn / bili22.cn 等）→ 真实 BV/av 视频链接。
+
+        策略：先 allow_redirects=True 让 aiohttp 自己跟完整条 302 链，取 resp.url（最终地址）；
+        若最终地址仍无 BV/av（例如跳到登录页/风控页），再手动逐跳读 Location 头兜底。
         返回真实视频 URL；失败返回 None（绝不抛出）。
         """
+        import re as _bre
+        _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+        _BV_RE = _bre.compile(r"(BV[0-9A-Za-z]{10}|av\d+)", _bre.IGNORECASE)
+
+        def _抽BV(u: str) -> str:
+            if not u:
+                return ""
+            _m = _BV_RE.search(str(u))
+            return _m.group(1) if _m else ""
+
         try:
             import aiohttp
-            # 禁止自动重定向，自己拿 Location 头里的真实链接
+        except Exception as e:
+            print(f"[B站短链] ❌ aiohttp 不可用（无法解析短链）: {_异常详情(e)}")
+            return None
+
+        # ===== ① 主路径：allow_redirects=True 跟随完整重定向链 =====
+        try:
             async with aiohttp.ClientSession() as session:
                 async with session.get(
                     url,
-                    allow_redirects=False,
-                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
-                    timeout=aiohttp.ClientTimeout(total=10, connect=5),
+                    allow_redirects=True,
+                    headers={"User-Agent": _UA},
+                    timeout=aiohttp.ClientTimeout(total=15, connect=8),
                 ) as resp:
-                    loc = resp.headers.get("Location", "")
-                    if loc and ("bilibili.com/video" in loc or "av" in loc or "BV" in loc):
-                        if not loc.startswith("http"):
-                            loc = "https:" + loc if loc.startswith("//") else "https://" + loc
-                        return loc
-                    # 无重定向头，尝试读 body（部分场景 Location 在 body 里）
+                    _final = str(resp.url)
+                    _hist = [str(h.url) for h in getattr(resp, "history", [])]
+                    print(f"[B站短链] 🔀 跟随重定向: {url}\n"
+                          f"           → 最终={_final}\n"
+                          f"           → 跳转链={_hist}")
+                    # 最终地址里能直接拿到 BV/av
+                    if _抽BV(_final):
+                        return _final
+                    # 跳转链任意一跳里有 BV/av
+                    for _h in reversed(_hist):
+                        if _抽BV(_h):
+                            return _h
+                    # Location 头里直接就是视频页
+                    _loc = resp.headers.get("Location", "") or ""
+                    if _loc:
+                        if not _loc.startswith("http"):
+                            _loc = "https:" + _loc if _loc.startswith("//") else "https://" + _loc
+                        if _抽BV(_loc):
+                            return _loc
+                    # 最后一招：从页面 body 里找视频链接
                     try:
                         body = await resp.text()
                     except Exception:
                         body = ""
-                    import re as _bre
-                    _m = _bre.search(r'(https?://(?:www\.)?bilibili\.com/video/[A-Za-z0-9]+)', body)
+                    _m = _bre.search(
+                        r'https?://(?:www\.|m\.)?bilibili\.com/video/'
+                        r'(BV[0-9A-Za-z]{10}|av\d+)', body, _bre.IGNORECASE)
                     if _m:
-                        return _m.group(1)
-            return None
+                        print(f"[B站短链] 📄 从页面正文提取到: {_m.group(0)}")
+                        return _m.group(0)
         except Exception as e:
-            print(f"[B站视频] ⚠️ b23 短链解析异常（已忽略）: {e}")
-            return None
+            print(f"[B站短链] ⚠️ 自动跟随重定向失败，转手动逐跳: {_异常详情(e)}")
+
+        # ===== ② 兜底：手动逐跳（最多 6 跳）读 Location =====
+        try:
+            import aiohttp
+            _cur = url
+            seen = set()
+            async with aiohttp.ClientSession() as session:
+                for _hop in range(6):
+                    if _cur in seen:
+                        break
+                    seen.add(_cur)
+                    async with session.get(
+                        _cur,
+                        allow_redirects=False,
+                        headers={"User-Agent": _UA},
+                        timeout=aiohttp.ClientTimeout(total=10, connect=6),
+                    ) as resp:
+                        _loc = resp.headers.get("Location", "") or ""
+                        if not _loc:
+                            print(f"[B站短链] ⚠️ 第{_hop + 1}跳无 Location，终止（当前={_cur}）")
+                            break
+                        if not _loc.startswith("http"):
+                            _loc = "https:" + _loc if _loc.startswith("//") else "https://" + _loc
+                        print(f"[B站短链] ↪️ 第{_hop + 1}跳: {_loc}")
+                        if _抽BV(_loc):
+                            return _loc
+                        _cur = _loc
+        except Exception as e:
+            print(f"[B站短链] ⚠️ 手动逐跳异常: {_异常详情(e)}")
+
+        print(f"[B站短链] ❌ 解析失败（未能得到含 BV/av 的真实链接）: {url}")
+        return None
 
     def _bili_check_cooldown(self, group_id, user_id, message_type) -> dict:
         """B站双重限流检查（按用户 + 按群聊，管理员豁免）。
@@ -12535,28 +12602,36 @@ class MessageHandler:
             return self._create_reply("group", user_id, group_id,
                 f"❌ 请输入 1-{len(items)} 之间的数字")
 
-        video = items[index - 1]
+        # 【重命名】原来叫 video，会遮蔽模块级 `from bilibili_api import video`
+        # 导致函数内任何 `video.Video(...)` 都报 name 'video' is not defined
+        video_item = items[index - 1]
         del self._bili_waiting[str(user_id)]
 
-        duration = video.get("duration", 0)
+        duration = video_item.get("duration", 0)
         try:
             duration = int(duration)
         except (ValueError, TypeError):
             duration = 0
-        title = video.get("title", "视频")
-        link = video.get("link") or (f"https://www.bilibili.com/video/{video.get('bvid')}" if video.get("bvid") else "")
+        title = video_item.get("title", "视频")
+        link = (video_item.get("link")
+                or (f"https://www.bilibili.com/video/{video_item.get('bvid')}"
+                    if video_item.get("bvid") else ""))
 
         # ===== 【修复】绑定 bvid：download_task 闭包内多处引用，缺失会 NameError =====
         # 注意：这里是 _bili_pick 自己的局部变量，不能依赖外层 _bili_auto_parse 的 bvid
-        bvid = str(video.get("bvid") or "").strip()
-        if not bvid:
-            import re as _re_bv
+        bvid = str(video_item.get("bvid") or "").strip()
+        import re as _re_bv
+        # 【严格校验】只认 BV+10位 / av+数字，不合格的去 link 里再挖一次
+        if not _re_bv.fullmatch(r"(?:BV[0-9A-Za-z]{10}|av\d+)", bvid):
             _m_bv = _re_bv.search(r"(BV[0-9A-Za-z]{10}|av\d+)", link or "", _re_bv.IGNORECASE)
-            bvid = _m_bv.group(1) if _m_bv else ""
+            _挖到 = _m_bv.group(1) if _m_bv else ""
+            if _挖到 != bvid:
+                print(f"[B站视频] 🔧 bvid 非法({bvid!r})，从链接重挖: {_挖到 or '（无）'}")
+            bvid = _挖到
         if not bvid:
-            print(f"[B站视频] ❌ 无法从条目提取 bvid（title={title} link={link}），终止下载")
+            print(f"[B站视频] ❌ 无法从条目提取合法 bvid（title={title} link={link}），终止下载")
             self._bili_send_bg(group_id, user_id,
-                f"❌ 无法获取视频ID，请前往B站观看：\n{link or '（无链接）'}",
+                f"❌ 视频解析失败：未能获取有效视频ID\n原始链接：{link or '（无链接）'}",
                 msg_id=_pick_mid, group_openid=_pick_gopen)
             return {"_handled": True}
 

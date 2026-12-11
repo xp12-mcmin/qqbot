@@ -138,16 +138,24 @@ class VideoParser:
         return None
     
     def extract_bvid(self, url: str) -> Optional[str]:
-        """提取B站BV号"""
+        """提取B站BV号（只认 BV+10位 / av+数字）。
+
+        ⚠️ 绝不能把短链路径段（如 bili2233.cn/Dm90BMn）当成 BV 号返回——
+        历史上这条正则导致 "bili2233.cn/Dm90BMn" 被当作 bvid 传给下载器。
+        短链必须先由调用方 `_resolve_b23_shortlink()` 重定向成真实视频页。
+        """
+        if not url:
+            return None
         patterns = [
-            r'BV\w+',
-            r'av(\d+)',
-            r'(?:b23\.tv|bili2233\.cn|bili22\.cn|bili23\.cn|bili\d+\.cn)/(\w+)'
+            r'BV[0-9A-Za-z]{10}',   # 完整 BV 号：BV + 10 位
+            r'av\d+',               # av 号
         ]
         for pattern in patterns:
-            match = re.search(pattern, url, re.IGNORECASE)
+            match = re.search(pattern, str(url), re.IGNORECASE)
             if match:
-                return match.group(0)
+                _hit = match.group(0)
+                # 统一把 av 前缀规范成小写，BV 保持原样
+                return _hit.lower() if _hit.lower().startswith("av") else _hit
         return None
     
     def _format_duration(self, seconds: int) -> str:
