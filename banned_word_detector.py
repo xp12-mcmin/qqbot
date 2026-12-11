@@ -393,9 +393,8 @@ class BannedWordDetector:
 
         text_norm = normalize(text)
 
-        # ===== 调试：打印清洗后文本长度 + 词库信息（排查编码/读文件问题） =====
+        # ===== 调试：打印清洗后文本长度（排查编码/读文件问题） =====
         print(f"[违禁词] 清洗后文本长度={len(text_norm)} 内容={text_norm!r}")
-        print(f"[违禁词] 词库词数={len(self.config['banned_words'])} 样例={[w for w in self.config['banned_words'][:5]]}")
 
         matched_word = None
         for word in self.config["banned_words"]:
