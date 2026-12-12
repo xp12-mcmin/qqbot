@@ -8584,18 +8584,28 @@ class MessageHandler:
                     # 补齐协议头
                     if not _bili_url.startswith("http"):
                         _bili_url = "https://" + _bili_url
+                    # ===== @机器人 视为主动请求：无视每群开关，强制解析 =====
+                    try:
+                        _被at = self.is_at_bot(data)
+                    except Exception:
+                        _被at = False
                     # 每群开关检查
                     _gs = str(group_id) if group_id else ""
                     _st = (self._video_group_state or {}).get(_gs) or {}
-                    print(f"[B站解析] 🚀 检测到链接，准备进入解析流: {_bili_url} | 群={_gs} 开关={_st.get('enabled')}")
-                    if _st.get("enabled"):
-                        print(f"[B站视频] 📌 检测到B站链接，自动解析: {_bili_url}")
+                    print(f"[B站解析] 🚀 检测到链接，准备进入解析流: {_bili_url} | 群={_gs} "
+                          f"开关={_st.get('enabled')} @机器人={_被at}")
+                    if _被at or _st.get("enabled"):
+                        if _被at and not _st.get("enabled"):
+                            print(f"[B站视频] 📌 @机器人 主动请求，无视群开关强制解析: {_bili_url}")
+                        else:
+                            print(f"[B站视频] 📌 检测到B站链接，自动解析: {_bili_url}")
                         _auto = await self._bili_auto_parse(group_id, user_id, _bili_url,
-                                                   msg_id=str(data.get("_official_msg_id") or ""), data=data)
+                                                   msg_id=str(data.get("_official_msg_id") or ""), data=data,
+                                                   force=_被at)
                         if _auto:
                             return _auto
                     else:
-                        print(f"[B站解析] ⛔ 断点0-群 {_gs} 未开启自动解析，跳过")
+                        print(f"[B站解析] ⛔ 断点0-群 {_gs} 未开启自动解析且未@机器人，跳过")
                 else:
                     print(f"[B站解析] 🔍 未匹配到B站链接（正则无命中）")
             
@@ -12422,7 +12432,8 @@ class MessageHandler:
     # ======================================================================
     # B站视频自动解析：自动检测链接 + 时长限制 + 封面容错 + 权限分级 + 防刷屏
     # ======================================================================
-    async def _bili_auto_parse(self, group_id, user_id, url, msg_id: str = "", data: dict = None):
+    async def _bili_auto_parse(self, group_id, user_id, url, msg_id: str = "", data: dict = None,
+                               force: bool = False):
         """B站链接自动解析（BV/av/b23）。
         1. 时长 > 1200s → 只发文本提示
         2. 时长 <= 1200s → 后台下载并发视频
@@ -12430,6 +12441,7 @@ class MessageHandler:
 
         msg_id: 触发本次解析的原始事件消息 id（被动回复必须，缺失则不发送任何消息）
         data:   原始事件字典（可选，用于兜底取 _official_msg_id）
+        force:  True=@机器人 主动请求，无视每群开关与群冷却强制解析
         """
         # ===== 归一化 msg_id / group_openid =====
         _evt = data if isinstance(data, dict) else {}
@@ -12437,18 +12449,19 @@ class MessageHandler:
         _g_open = (_evt.get("_official_group_openid") or
                    (getattr(self, "_official_group_openid_cache", {}) or {}).get(str(group_id), ""))
         print(f"[B站解析] 🚀 进入解析流: group={group_id} gopen={str(_g_open)[:12] or '-'} "
-              f"msg_id={_mid[:24] or '（无！将不发送任何消息）'} url={url}")
+              f"msg_id={_mid[:24] or '（无！将不发送任何消息）'} force={force} url={url}")
         try:
-            # ===== 每群开关检查 =====
+            # ===== 每群开关检查（force=True 时跳过：@机器人 属于用户主动请求） =====
             gs = str(group_id)
             st = (self._video_group_state or {}).get(gs) or {}
-            print(f"[B站解析] ⚙️ 群配置: gs={gs} state={st}")
-            if not st.get("enabled"):
+            print(f"[B站解析] ⚙️ 群配置: gs={gs} state={st} force={force}")
+            if not force and not st.get("enabled"):
                 print(f"[B站解析] ⛔ 断点1-群未开启自动解析: 群 {gs}，跳过")
                 return None
 
             # ===== 防刷屏冷却：60s 内同一链接或连续链接只处理第一个（AI 管理员豁免） =====
-            _is_admin_exempt = self.admin_manager.is_admin(user_id)
+            # force=True（@机器人）时不受群冷却限制，用户明确要求就解析
+            _is_admin_exempt = self.admin_manager.is_admin(user_id) or bool(force)
             now = time.time()
             _cd = st.get("cooldown", 0)
             if not _is_admin_exempt and now - _cd < 60:
@@ -12456,7 +12469,7 @@ class MessageHandler:
                 print(f"[B站解析] ⛔ 断点2-冷却中: 群 {gs}（{int(60 - (now - _cd))}s），忽略链接")
                 return None
             if _is_admin_exempt:
-                print(f"[B站解析] 👑 管理员 {user_id} 豁免冷却")
+                print(f"[B站解析] 👑 管理员/@机器人 豁免冷却 (user={user_id} force={force})")
             # 非管理员才记录冷却时间（避免刷屏）
             if not _is_admin_exempt:
                 st["cooldown"] = now
@@ -18925,17 +18938,23 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                                                     _bili_url = "https://" + _bili_url
                                                 _gs = str(onebot.get("group_id", ""))
                                                 _st = (handler._video_group_state or {}).get(_gs) or {}
-                                                print(f"[B站解析] ⚙️ 群 {_gs} 自动解析开关={_st.get('enabled')}")
-                                                if _st.get("enabled"):
-                                                    print(f"[B站视频] 📌 全量群消息检测到B站链接，自动解析: {_bili_url}")
+                                                try:
+                                                    _被at_f = handler.is_at_bot(onebot)
+                                                except Exception:
+                                                    _被at_f = False
+                                                print(f"[B站解析] ⚙️ 群 {_gs} 自动解析开关={_st.get('enabled')} @机器人={_被at_f}")
+                                                if _被at_f or _st.get("enabled"):
+                                                    print(f"[B站视频] 📌 全量群消息B站链接，解析"
+                                                          f"（{'@机器人强制' if _被at_f and not _st.get('enabled') else '群已开启'}）: {_bili_url}")
                                                     # 缓存假QQ→真实openid（供后台 _bili_send_bg @ 人用）
                                                     _uopen = onebot.get("_official_user_openid")
                                                     if _uopen:
                                                         handler._user_openid_cache[str(onebot.get("user_id", ""))] = _uopen
                                                     await handler._bili_auto_parse(onebot.get("group_id"), str(onebot.get("user_id", "")), _bili_url,
-                                                                      msg_id=str(onebot.get("_official_msg_id") or ""), data=onebot)
+                                                                      msg_id=str(onebot.get("_official_msg_id") or ""), data=onebot,
+                                                                      force=_被at_f)
                                                 else:
-                                                    print(f"[B站视频] 群 {_gs} 未开启自动解析，跳过")
+                                                    print(f"[B站视频] 群 {_gs} 未开启自动解析且未@机器人，跳过")
                                     except Exception as e:
                                         print(f"[B站视频] 全量消息自动解析异常: {e}")
                                     # ③.6 AI 审核已改为「只审核机器人自己发出的回复」，不再审用户消息
@@ -19355,17 +19374,23 @@ async def poll_adapter(handler):
                                                 _bili_url = "https://" + _bili_url
                                             _gs = str(data.get("group_id", ""))
                                             _st = (handler._video_group_state or {}).get(_gs) or {}
-                                            print(f"[B站解析] ⚙️ 群 {_gs} 自动解析开关={_st.get('enabled')}")
-                                            if _st.get("enabled"):
-                                                print(f"[B站视频] 📌 全量群消息检测到B站链接，自动解析: {_bili_url}")
+                                            try:
+                                                _被at_2 = handler.is_at_bot(data)
+                                            except Exception:
+                                                _被at_2 = False
+                                            print(f"[B站解析] ⚙️ 群 {_gs} 自动解析开关={_st.get('enabled')} @机器人={_被at_2}")
+                                            if _被at_2 or _st.get("enabled"):
+                                                print(f"[B站视频] 📌 全量群消息B站链接，解析"
+                                                      f"（{'@机器人强制' if _被at_2 and not _st.get('enabled') else '群已开启'}）: {_bili_url}")
                                                 # 缓存假QQ→真实openid（供后台 _bili_send_bg @ 人用）
                                                 _uopen = data.get("_official_user_openid")
                                                 if _uopen:
                                                     handler._user_openid_cache[str(data.get("user_id", ""))] = _uopen
                                                 await handler._bili_auto_parse(data.get("group_id"), str(data.get("user_id", "")), _bili_url,
-                                                                  msg_id=str(data.get("_official_msg_id") or ""), data=data)
+                                                                  msg_id=str(data.get("_official_msg_id") or ""), data=data,
+                                                                  force=_被at_2)
                                             else:
-                                                print(f"[B站视频] 群 {_gs} 未开启自动解析，跳过")
+                                                print(f"[B站视频] 群 {_gs} 未开启自动解析且未@机器人，跳过")
                                 except Exception as e:
                                     print(f"[B站视频] 全量消息自动解析异常: {e}")
                                 # ③.6 AI 文本违禁词审核（仅全量普通消息 group_silent，不检查 @ 机器人的消息）
