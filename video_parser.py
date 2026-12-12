@@ -44,16 +44,21 @@ _verify_module()
 
 
 # B站专用库
+# ⚠️ 必须先真正导入，否则 video.Video() 会抛 name 'video' is not defined
 try:
+    from bilibili_api import video
     BILIBILI_API_AVAILABLE = True
 except ImportError:
+    video = None
     BILIBILI_API_AVAILABLE = False
     print("[视频解析] bilibili-api-python 未安装，B站解析将不可用")
 
 # HTTP请求库
 try:
+    import aiohttp
     AIOHTTP_AVAILABLE = True
 except ImportError:
+    aiohttp = None
     AIOHTTP_AVAILABLE = False
     print("[视频解析] aiohttp 未安装")
 
@@ -239,7 +244,8 @@ class VideoParser:
             api_url = f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}"
             
             async with aiohttp.ClientSession() as session:
-                async with session.get(api_url, headers=headers, timeout=10) as resp:
+                async with session.get(api_url, headers=headers,
+                                       timeout=aiohttp.ClientTimeout(total=10, connect=5)) as resp:
                     if resp.status != 200:
                         return None
                     
