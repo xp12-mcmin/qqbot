@@ -695,6 +695,143 @@ async def upload_voice_official_group(group_openid: str, voice_data: bytes, file
         print(f"[官方适配] 🚫 群聊语音上传整体异常（已降级）: {type(e).__name__}: {e}")
         return None
 
+# ========== 群文件上传（file_type=4）——点歌 MP3 降级兜底 ==========
+async def upload_file_official_group(group_openid: str, file_data: bytes, filename: str = "song.mp3"):
+    """群聊上传普通文件（file_type=4），返回 file_info；失败返回 None（绝不抛出）。
+
+    官方文档：1=图片 2=视频 3=语音 4=文件
+    用于语音条发送失败（如 40093013 时长超限）时，把 MP3 当普通群文件发出去兜底。
+
+    策略：
+      · < 5MB → POST /v2/groups/{group_openid}/files，file_type=4 + file_data(base64)
+      · >= 5MB → upload_prepare → PUT 各分片 → part_finish → /files 合并（file_type=4）
+    """
+    import base64
+    _g = str(group_openid or "")
+    if not _g:
+        print("[官方适配] ❌ 群文件上传缺少 group_openid")
+        return None
+    if not file_data:
+        print("[官方适配] ❌ 群文件上传数据为空")
+        return None
+
+    token = ensure_token()
+    if not token:
+        print("[官方适配] ❌ 群文件上传无有效 Token")
+        return None
+    headers = {"Authorization": f"QQBot {token}", "Content-Type": "application/json"}
+
+    file_size = len(file_data)
+    file_md5 = calc_md5(file_data)
+    file_sha1 = calc_sha1(file_data)
+    # 局部常量，避免依赖后面才定义的 _VIDEO_SMALL_LIMIT（定义顺序在下方）
+    _小文件上限 = 5 * 1024 * 1024
+    print(f"[官方适配] 📤 群文件上传: {filename} ({file_size} bytes) "
+          f"模式={'直接' if file_size < _小文件上限 else '分片'}")
+
+    # ===== 小文件：直接上传 =====
+    if file_size < _小文件上限:
+        try:
+            files_url = f"https://api.bot.qq.com/v2/groups/{_g}/files"
+            payload = {
+                "file_type": 4,
+                "file_data": base64.b64encode(file_data).decode("ascii"),
+                "file_size": str(file_size),
+                "file_name": filename,
+                "md5": file_md5,
+                "sha1": file_sha1,
+                "srv_send_msg": False,
+            }
+            async with aiohttp.ClientSession() as session:
+                async with session.post(files_url, json=payload, headers=headers,
+                                        timeout=aiohttp.ClientTimeout(total=120)) as resp:
+                    body = await resp.text()
+                    if resp.status == 200:
+                        data = await resp.json()
+                        fi = data.get("file_info")
+                        if fi:
+                            print(f"[官方适配] ✅ 群文件直接上传成功")
+                            return fi
+                        print(f"[官方适配] ❌ 群文件上传未返回 file_info: {str(data)[:200]}")
+                        return None
+                    print(f"[官方适配] ❌ 群文件直接上传失败: HTTP {resp.status} - {body[:300]}")
+                    return None
+        except Exception as e:
+            print(f"[官方适配] ❌ 群文件直接上传异常: {type(e).__name__}: {e}")
+            return None
+
+    # ===== 大文件：分片上传 =====
+    try:
+        import math
+        timeout = aiohttp.ClientTimeout(total=180)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            preupload_url = f"https://api.bot.qq.com/v2/groups/{_g}/upload_prepare"
+            payload = {
+                "file_type": 4,
+                "file_size": str(file_size),
+                "file_name": filename,
+                "md5": file_md5,
+                "sha1": file_sha1,
+                "md5_10m": calc_md5_10m(file_data),
+            }
+            async with session.post(preupload_url, json=payload, headers=headers,
+                                    timeout=aiohttp.ClientTimeout(total=60)) as resp:
+                if resp.status != 200:
+                    print(f"[官方适配] ❌ 群文件预上传失败: HTTP {resp.status} - {(await resp.text())[:200]}")
+                    return None
+                data = await resp.json()
+                upload_id = data.get("upload_id")
+                parts = data.get("parts") or []
+                if not upload_id or not parts:
+                    print(f"[官方适配] ❌ 群文件预上传返回异常: {str(data)[:200]}")
+                    return None
+                print(f"[官方适配] ✅ 群文件预上传: upload_id={upload_id} 分片={len(parts)}")
+
+            for part in parts:
+                idx = part.get("index", 1)
+                purl = part.get("presigned_url")
+                bsize = int(part.get("block_size", 0) or 0)
+                start = (idx - 1) * bsize
+                end = min(start + bsize, file_size) if bsize > 0 else file_size
+                chunk = file_data[start:end]
+                if not chunk:
+                    continue
+                async with session.put(purl, data=chunk,
+                                       headers={"Content-Type": "application/octet-stream"},
+                                       timeout=aiohttp.ClientTimeout(total=120)) as put_resp:
+                    if put_resp.status not in (200, 204):
+                        print(f"[官方适配] ❌ 群文件分片 {idx} PUT 失败: {put_resp.status}")
+                        return None
+                async with session.post(
+                    f"https://api.bot.qq.com/v2/groups/{_g}/upload_part_finish",
+                    json={"upload_id": upload_id, "part_index": idx,
+                          "block_size": str(len(chunk)), "md5": hashlib.md5(chunk).hexdigest()},
+                    headers=headers, timeout=aiohttp.ClientTimeout(total=60)) as pf:
+                    if pf.status != 200:
+                        print(f"[官方适配] ❌ 群文件分片 {idx} 确认失败: {pf.status}")
+                        return None
+
+            await asyncio.sleep(1)
+            async with session.post(
+                f"https://api.bot.qq.com/v2/groups/{_g}/files",
+                json={"file_type": 4, "upload_id": upload_id,
+                      "srv_send_msg": False, "file_name": filename},
+                headers=headers, timeout=aiohttp.ClientTimeout(total=60)) as fin:
+                if fin.status != 200:
+                    print(f"[官方适配] ❌ 群文件合并失败: HTTP {fin.status} - {(await fin.text())[:200]}")
+                    return None
+                data = await fin.json()
+                fi = data.get("file_info")
+                if fi:
+                    print(f"[官方适配] ✅ 群文件分片合并成功")
+                    return fi
+                print(f"[官方适配] ❌ 群文件合并未返回 file_info: {str(data)[:200]}")
+                return None
+    except Exception as e:
+        print(f"[官方适配] ❌ 群文件分片上传异常: {type(e).__name__}: {e}")
+        return None
+
+
 # ========== 视频上传 ==========
 # 官方富媒体上传策略：
 #   · < 5MB → 直接上传二进制（POST /v2/groups/{group_openid}/files, file_type=2, file_data base64）

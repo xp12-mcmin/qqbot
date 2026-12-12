@@ -4442,11 +4442,28 @@ async def 下载B站视频DASH(bvid: str, 输出目录: str = "data/temp_video",
     _target = _os.path.abspath(输出目录)
     _os.makedirs(_target, exist_ok=True)
 
-    # ===== 本地已存在 mp4 直接复用 =====
+    # ===== 本地已存在 mp4 直接复用（但标题必须补全，否则调用方拿到空标题）=====
     _mp4_final = _os.path.join(_target, f"{_bvid}.mp4")
     if _os.path.exists(_mp4_final) and _os.path.getsize(_mp4_final) > 0:
         print(f"[DASH下载] 📁 本地已存在 mp4，复用: {_mp4_final} ({_os.path.getsize(_mp4_final)} bytes)")
-        return True, _mp4_final, ""
+        # 【修复】复用分支也要给标题赋值：查 API 拿原标题，失败则用 BVID 兜底
+        _reuse_title = ""
+        try:
+            from bilibili_api import video as _bilivideo_r
+            try:
+                import bilibili_api as _bili_r
+                _bili_r.select_client("curl_cffi")
+            except Exception:
+                pass
+            _info_r = await _as.wait_for(_bilivideo_r.Video(bvid=_bvid).get_info(), timeout=15)
+            _reuse_title = str((_info_r or {}).get("title") or "").strip()
+            print(f"[DASH下载] 🏷️ 复用文件补全标题: 《{_reuse_title or '（空）'}》")
+        except _as.TimeoutError:
+            print("[DASH下载] ⏱️ 复用文件查标题超时，改用 BVID 兜底")
+        except Exception as _e_rt:
+            print(f"[DASH下载] ⚠️ 复用文件查标题失败，改用 BVID 兜底: {_异常详情(_e_rt)}")
+        # 查不到标题 → 用 BVID 当标题，绝不返回空串
+        return True, _mp4_final, (_reuse_title or f"B站视频 {_bvid}")
 
     # ===== 1. 初始化 bilibili_api =====
     try:
@@ -5699,25 +5716,21 @@ class MessageHandler:
                 group_id=group_id
             )
             
-            # ===== 官方模式：走「图文入群欢迎」（图片富媒体 + Markdown），失败自动降级纯文本 =====
+            # ===== 官方模式：有合法 event_id 走被动图文，没有则走主动纯文本 =====
             if hasattr(self, '_official_mode') and self._official_mode and group_openid:
-                async def _图文欢迎任务():
+                async def _欢迎任务():
                     try:
-                        _ok = await 发送图文入群欢迎(str(group_openid), str(user_openid or user_id),
-                                                     event_id=event_id)
+                        _ok = await 发送图文入群欢迎(
+                            str(group_openid), str(user_openid or user_id),
+                            自定义文案=(group_config.get("message") or None),
+                            event_id=event_id)
                         if not _ok:
-                            # 图片/富媒体失败 → 降级走普通文本欢迎
-                            await self._send_group_message(
-                                group_id, welcome_msg, group_openid=group_openid, user_openid=user_openid)
+                            print(f"[入群欢迎] 🔕 群{group_id} 欢迎未发出（无主动发言权限或已失败），不再重试")
                     except Exception as _e:
-                        print(f"[入群欢迎] 图文欢迎异常，降级文本: {_e}")
-                        try:
-                            await self._send_group_message(
-                                group_id, welcome_msg, group_openid=group_openid, user_openid=user_openid)
-                        except Exception as _e2:
-                            print(f"[入群欢迎] 降级文本也失败: {_e2}")
-                asyncio.create_task(_图文欢迎任务())
-                print(f"[入群欢迎] 群{group_id} 已触发图文欢迎 {user_name}({user_id})")
+                        print(f"[入群欢迎] ❌ 欢迎任务异常: {_异常详情(_e)}")
+                asyncio.create_task(_欢迎任务())
+                print(f"[入群欢迎] 群{group_id} 已触发欢迎 {user_name}({user_id}) "
+                      f"event_id={event_id or '（无）'}")
                 return
             
             # 异步发送（官方模式带 openid，OneBot 模式用群号）
@@ -8392,7 +8405,7 @@ class MessageHandler:
                 import re
                 _bili_url = None
                 # 先扫整段消息里的 B站链接
-                for _m in re.finditer(r'(?:https?://)?(?:www\.)?bilibili\.com/video/(?:BV\w+|av\d+)', raw_text, re.IGNORECASE):
+                for _m in re.finditer(r'(?:https?://)?(?:www\.)?bilibili\.com/video/(?:BV[0-9A-Za-z]{10}|av\d+)', raw_text, re.IGNORECASE):
                     _bili_url = _m.group(0)
                     break
                 if not _bili_url:
@@ -10950,100 +10963,182 @@ class MessageHandler:
         # ============================================================
         # 【封禁 !ban】动态作用域：全局权限 / 本群权限
         # ============================================================
+        # ============================================================
+        # 【封禁 !ban】最高级别防呆：
+        #   一、解析操作者 / 目标
+        #   二、绝对防呆（默认管理员 / 高权限角色 / 自己）—— 命中即 return 阻断
+        #   三、执行（超管→全局黑名单；群主/群管→本群黑名单），写盘走 asyncio.Lock
+        # ============================================================
         if text_lower.startswith(("!ban", "！ban", "!封禁", "！封禁")):
             parts = text.split()
+
+            # ---------- 一、解析操作者（发送者）身份 ----------
+            _身份_ban = _取作者身份(raw_message_data, getattr(self, "_真实作者身份映射", None))
+            _作者_ban = dict((raw_message_data or {}).get("sender") or {})
+            _作者_ban.setdefault("user_id", user_id)
+            _操作者_id = str(user_id or "").strip()                        # 映射码 / 假QQ
+            _操作者_openid = str(_身份_ban.get("member_openid") or "").strip()   # 真实 openid
+            _操作者_role = str(_身份_ban.get("member_role") or "").strip().lower()
+            _作者_ban["member_openid"] = _操作者_openid
+            _作者_ban["member_role"] = _操作者_role
+            print(f"[封禁操作] 👤 操作者: id={_操作者_id} "
+                  f"openid={_操作者_openid[:16] or '-'} role={_操作者_role or '（空）'}")
+
+            # ---------- 一、解析目标（被 @ 的人）----------
             target = self._extract_ban_target(raw_message_data) or None
-            print(f"[ban调试] 从 @ 提取目标: {target}")
+            # 【防呆】不再从普通参数/文本里猜 QQ（避免 !ban 123 误封别人），只认 @
+            if not target:
+                print(f"[封禁操作] ⛔ 未 @ 任何人，拒绝执行: text={text[:60]!r}")
+                return self._create_reply(message_type, user_id, group_id,
+                    "❌ 格式错误：请 @ 需要封禁的目标用户")
 
-            if target or len(parts) >= 2:
-                # ---- 提取目标若仍未有，从参数/文本正则兜底 ----
-                if not target:
-                    import re as _re_ban
-                    for part in parts[1:]:
-                        _base = _re_ban.sub(r'(s|秒|m|分|分钟|h|时|小时|d|天|w|周|月|年)$', '', part, flags=_re_ban.IGNORECASE)
-                        if _re_ban.fullmatch(r'[A-Za-z0-9]{3,}', part) or (_base and _re_ban.fullmatch(r'[A-Za-z0-9]{3,}', _base) and _base != part):
-                            target = part
-                            print(f"[ban调试] 从参数提取目标: {target}")
+            _目标_id = str(target).strip()
+            # 目标 openid：@ 到的若不是纯数字则本身是 openid；否则从身份映射表反查
+            _目标_openid = ""
+            try:
+                if not _目标_id.isdigit():
+                    _目标_openid = _目标_id
+                else:
+                    for _v in (getattr(self, "_真实作者身份映射", None) or {}).values():
+                        if not isinstance(_v, dict):
+                            continue
+                        _vo = str(_v.get("member_openid") or "").strip()
+                        if _vo and str(openid_to_int(_vo)) == _目标_id:
+                            _目标_openid = _vo
                             break
-                    if not target:
-                        _m = _re_ban.search(r'(?<![A-Za-z0-9!])([A-Za-z0-9]{5,})(?!\s*[smhdw月天周年时分秒]|\b)', text)
-                        if _m:
-                            target = _m.group(1)
-                            print(f"[ban调试] 从文本正则提取目标: {target}")
+            except Exception:
+                _目标_openid = ""
+            print(f"[封禁操作] 🎯 目标: id={_目标_id} openid={_目标_openid[:16] or '-'}")
 
-                if not target:
-                    return self._create_reply(message_type, user_id, group_id,
-                        "❌ 请 @ 要封禁的人，或输入 QQ 号\n📝 格式: !ban @用户 [时长] [原因]")
-
-                # ---- 解析时长与原因 ----
-                import re as _re_ban2
-                duration, duration_text, reason_parts = 0, "", []
-                for part in parts[1:]:
-                    if part == target:
+            # ---------- 二、绝对防呆（最高优先级，命中即 return）----------
+            def _是默认管理员(*候选) -> bool:
+                """超管判定：数字形 + openid 形都要查，防止换形态绕过。"""
+                _集 = set(DEFAULT_ADMINS) | set(getattr(_perm, "硬编码超管", set()) or set())
+                for _c in 候选:
+                    _s = str(_c or "").strip()
+                    if not _s:
                         continue
-                    if _re_ban2.match(r'^(\d+)(s|秒|m|分|分钟|h|时|小时|d|天|w|周|月|年)$', part.lower()):
-                        if not duration_text:
-                            duration_text = part
-                            continue
-                    if _re_ban2.match(r'^\d+$', part) and part != target:
-                        if not duration_text:
-                            duration_text = part + "s"
-                            continue
-                    reason_parts.append(part)
-                if duration_text:
-                    duration = self._parse_duration_ban(duration_text)
-                reason = " ".join(reason_parts) if reason_parts else "管理员封禁"
-                if duration > 0:
-                    duration_desc = self._format_duration(duration)
-                    full_reason = f"{reason}（封禁{duration_desc}）"
-                else:
-                    duration_desc = "永久"
-                    full_reason = reason
-
-                # ---- 判定执行者作用域（超管/AI管理员=全局，群主/群管=本群）----
-                import ban_manager as _bm
-                _作者_ban = dict((raw_message_data or {}).get("sender") or {})
-                _作者_ban.setdefault("user_id", user_id)
-                _身份_ban = _取作者身份(raw_message_data, getattr(self, "_真实作者身份映射", None))
-                _作者_ban["member_openid"] = _身份_ban["member_openid"] or _作者_ban.get("member_openid", "")
-                _作者_ban["member_role"] = _身份_ban["member_role"] or _作者_ban.get("role", "")
-
-                _作用域 = ""
-                # ① 超管 / AI管理员 → 全局权限（最高优先）
-                if _perm.是超管(_作者_ban.get("member_openid"), _作者_ban.get("user_id"), user_id):
-                    _作用域 = "全局"
-                else:
+                    if _s in _集:
+                        return True
                     try:
-                        if self.admin_manager and self.admin_manager.is_admin(str(user_id)):
-                            _作用域 = "全局"
+                        if _perm is not None and _perm.是超管(_s):
+                            return True
                     except Exception:
                         pass
-                # ② 群主 / 群管 → 本群权限
-                if not _作用域:
-                    if await self._鉴权群管或管理员(_作者_ban, user_id=user_id):
+                return False
+
+            # 防呆①：不能封禁默认管理员（同时覆盖「群管不可封超管」）
+            if _是默认管理员(_目标_id, _目标_openid):
+                print(f"[封禁操作] ⛔ 拦截：目标是默认管理员 target={_目标_id} "
+                      f"openid={_目标_openid[:16] or '-'}")
+                return self._create_reply(message_type, user_id, group_id,
+                    "⚠️ 警告：不能封禁默认管理员！")
+
+            # 防呆②：不能封禁自己
+            if _目标_id and (_目标_id == _操作者_id or
+                             (_目标_openid and _操作者_openid and
+                              _目标_openid == _操作者_openid)):
+                print(f"[封禁操作] ⛔ 拦截：目标即为操作者自己 user={_操作者_id}")
+                return self._create_reply(message_type, user_id, group_id,
+                    "❌ 警告：不能封禁你自己！")
+
+            # ---------- 先定作用域（后续防呆要用）----------
+            _是超管_ban = _是默认管理员(_操作者_id, _操作者_openid)
+            _作用域 = ""
+            if _是超管_ban:
+                _作用域 = "全局"
+            else:
+                try:
+                    if self.admin_manager and self.admin_manager.is_admin(_操作者_id):
+                        _作用域 = "全局"
+                except Exception:
+                    pass
+            if not _作用域:
+                try:
+                    if await self._鉴权群管或管理员(
+                            _作者_ban, user_id=_操作者_id,
+                            group_openid=(raw_message_data or {}).get("_official_group_openid")):
                         _作用域 = "本群"
+                except Exception as _e_q:
+                    print(f"[封禁操作] ⚠️ 群管鉴权异常: {_异常详情(_e_q)}")
+            if not _作用域:
+                print(f"[封禁操作] 🚫 权限不足: user={_操作者_id} role={_操作者_role or '（空）'}")
+                return self._create_reply(message_type, user_id, group_id,
+                    "❌ 权限不足：只有群主、群管或管理员可以封禁")
 
-                if not _作用域:
-                    print(f"[封禁操作] 🚫 权限不足: user={user_id} role={_身份_ban['member_role']!r}")
-                    return self._create_reply(message_type, user_id, group_id,
-                        "❌ 权限不足：只有群主、群管或管理员可以封禁")
+            # 防呆③：保护高权限角色（目标 owner/admin，操作者非超管 → 拦截）
+            _目标_role = ""
+            try:
+                _目标_role = str(self._get_cached_role(group_id, int(_目标_id)) or "").strip().lower()
+            except Exception:
+                _目标_role = ""
+            if not _目标_role and _目标_openid:
+                try:
+                    for _v in (getattr(self, "_真实作者身份映射", None) or {}).values():
+                        if isinstance(_v, dict) and \
+                           str(_v.get("member_openid") or "").strip() == _目标_openid:
+                            _目标_role = str(_v.get("member_role") or "").strip().lower()
+                            if _目标_role:
+                                break
+                except Exception:
+                    pass
+            print(f"[封禁操作] 🎖️ 目标群角色: {_目标_role or '（未知/普通成员）'}")
+            if _目标_role in ("owner", "admin") and not _是超管_ban:
+                print(f"[封禁操作] ⛔ 拦截：不能封群主/管理员 target={_目标_id} "
+                      f"role={_目标_role} op={_操作者_id}")
+                return self._create_reply(message_type, user_id, group_id,
+                    "❌ 警告：不能封禁群主或其他管理员！")
 
-                # ---- 执行封禁 ----
-                _操作者 = str(user_id)
+            # ---------- 解析时长与原因 ----------
+            import re as _re_ban2
+            duration, duration_text, reason_parts = 0, "", []
+            for part in parts[1:]:
+                if part == target:
+                    continue
+                if _re_ban2.match(r'^(\d+)(s|秒|m|分|分钟|h|时|小时|d|天|w|周|月|年)$', part.lower()):
+                    if not duration_text:
+                        duration_text = part
+                        continue
+                if _re_ban2.match(r'^\d+$', part) and part != target:
+                    if not duration_text:
+                        duration_text = part + "s"
+                        continue
+                reason_parts.append(part)
+            if duration_text:
+                try:
+                    duration = self._parse_duration_ban(duration_text)
+                except Exception:
+                    duration = 0
+            reason = " ".join(reason_parts) if reason_parts else "管理员封禁"
+            if duration > 0:
+                full_reason = f"{reason}（封禁{self._format_duration(duration)}）"
+            else:
+                full_reason = reason
+
+            # ---------- 三、执行（ban_manager 内持 asyncio.Lock 写盘）----------
+            import ban_manager as _bm
+            try:
                 if _作用域 == "全局":
-                    _ok, _msg = await _bm.全局封禁(target, full_reason, duration, _操作者)
+                    print(f"[封禁操作] 🌐 全局封禁: target={_目标_id} "
+                          f"op={_操作者_id} 原因={full_reason}")
+                    _ok, _msg = await _bm.全局封禁(_目标_id, full_reason, duration, _操作者_id)
                 else:
-                    _gid_ban = (raw_message_data or {}).get("_official_group_openid") or \
-                               (getattr(self, "_official_group_openid_cache", {}) or {}).get(str(group_id), "")
+                    _gid_ban = ((raw_message_data or {}).get("_official_group_openid")
+                                or (getattr(self, "_official_group_openid_cache", {}) or {}).get(str(group_id), ""))
                     if not _gid_ban:
+                        print(f"[封禁操作] ⛔ 无法识别本群 openid: group_id={group_id}")
                         return self._create_reply(message_type, user_id, group_id,
                             "❌ 无法识别本群 openid，请稍后重试")
-                    _ok, _msg = await _bm.本群封禁(_gid_ban, target, full_reason, duration, _操作者)
+                    print(f"[封禁操作] 🏠 本群封禁: target={_目标_id} "
+                          f"op={_操作者_id} 群={str(_gid_ban)[:12]}")
+                    _ok, _msg = await _bm.本群封禁(_gid_ban, _目标_id, full_reason, duration, _操作者_id)
+            except Exception as _e_ban:
+                print(f"[封禁操作] ❌ 执行异常: {_异常详情(_e_ban)}")
+                return self._create_reply(message_type, user_id, group_id,
+                    f"❌ 封禁失败：{_异常详情(_e_ban)}")
 
-                return self._create_reply(message_type, user_id, group_id, _msg)
-
-            return self._create_reply(message_type, user_id, group_id,
-                "📝 格式: !ban @用户 [时长] [原因]")
+            print(f"[封禁操作] {'✅' if _ok else '❌'} 作用域={_作用域} 结果={str(_msg)[:80]}")
+            return self._create_reply(message_type, user_id, group_id, _msg)
 
         # ============================================================
         # 【解封 !unban】严格防越权：群管不能解全局封禁
@@ -12643,6 +12738,8 @@ class MessageHandler:
 
         # "正在下载"提示：搜视频路径自己发；自动解析路径已在 _bili_auto_parse 发过，用标志位避免重复
         entry_flag = entry.get("_auto_parse_sending", False)
+        # ===== 供 download_task 取用的外层标题快照（避免闭包里读未绑定的局部 title）=====
+        _初始标题快照 = str(title or "").strip() or "B站视频"
         if not entry_flag:
             self._bili_send_bg(group_id, user_id, f"⏬ 正在下载《{title}》...", msg_id=_pick_mid, group_openid=_pick_gopen)
 
@@ -12650,6 +12747,20 @@ class MessageHandler:
             try:
                 import os
                 import official_bot_adapter as _oba
+
+                # ===== 【修复】强制初始化 title，杜绝 UnboundLocalError =====
+                # 原因：本函数内后面有 `title = _dash_title` 赋值，Python 会把 title 判定为
+                #       download_task 的局部变量；一旦走到"复用本地 mp4"分支（_dash_title 为空）
+                #       或 DASH 失败分支，局部 title 就从未绑定 → UnboundLocalError。
+                # ⚠️ 注意：这里**不能再写** `title = str(title ...)`，那等于读自己（未绑定）会当场炸。
+                #       改用闭包默认参数在外层作用域取一次快照，之后再重新绑定名字就安全了。
+                title = "B站视频"
+                try:
+                    _outer_title = str(_初始标题快照 or "").strip()
+                    if _outer_title:
+                        title = _outer_title
+                except Exception:
+                    pass
 
                 # ===== 取真实 group_openid 与原始事件的 msg_id（被动消息必须用） =====
                 _cache_go = getattr(self, "_official_group_openid_cache", {}) or {}
@@ -12663,12 +12774,18 @@ class MessageHandler:
                 _ok_dash, _dash_res, _dash_title = await 下载B站视频DASH(bvid, 消息_id=_orig_mid)
                 if _ok_dash:
                     mp4_path = _dash_res
-                    if _dash_title:
-                        title = _dash_title
+                    # 【修复】_dash_title 为空（本地复用分支就是返回空串）时，保留已初始化的 title
+                    _dt = str(_dash_title or "").strip()
+                    if _dt:
+                        title = _dt
+                    else:
+                        print(f"[B站视频] ℹ️ DASH 未返回标题（可能是本地复用），沿用 title={title!r}")
                     print(f"[B站视频] ✅ DASH 下载完成: {mp4_path}")
                 else:
                     # DASH 失败：可能是时长超限提示，或是流获取失败 → 尝试 yt-dlp 兜底
-                    if isinstance(_dash_res, str) and "视频太长" in _dash_res:
+                    # 【防御】兜底内容里若拼了 title，此处统一保证非空，杜绝 UnboundLocalError
+                    _dash_res = str(_dash_res or "")
+                    if "视频太长" in _dash_res:
                         print(f"[B站视频] ⏱️ 时长超限，不下载")
                         if _g_open and _orig_mid:
                             try:
@@ -16531,56 +16648,42 @@ async def 发送图文入群欢迎(群openid: str, 新人openid: str,
                        自定义文案: str = None,
                        附加提示: str = None,
                        带验证按钮: bool = False,
-                       event_id: str = "") -> bool:
-    """发送「图文」入群欢迎（QQ 官方 API）
+                        event_id: str = "") -> bool:
+    """入群欢迎（QQ 官方 API）——按是否有合法 event_id 二选一发送，无循环重试。
 
-    流程（全程 aiohttp 异步，绝无同步阻塞库）：
-      1. 读取本地图片 → 调用官方富媒体上传接口拿 file_info
-      2. 先发图片富媒体消息（msg_type=7, media.file_info）
-      3. 再发 Markdown 文本欢迎语（msg_type=2）
-    容错：图片上传失败 / 超时 / 读文件失败 → 直接降级为纯文本欢迎语，绝不抛出、绝不崩主线程。
+    分支：
+      ① 传入了合法 UUID event_id → 发**被动 Markdown** 图文欢迎
+         （<@openid> 语法仅 Markdown 支持；被动回复不占主动消息配额）
+      ② 无 event_id 或被动失败 → 发**一条主动纯文本**（不带 msg_id / event_id）
+         · 200       → 群主开了主动发言权限，保留
+         · 40034105  → 无权限，静默失败，不再重试
+         · 其他错误  → 记录日志后返回 False
 
-    参数：
-      群openid   ：真实 group_openid（官方接口必需）
-      新人openid ：新成员的 openid（用于 <@openid> @ 他）
-      图片路径   ：本地图片路径，默认 data/assets/ENDFIELD_SHARE_1792681693.png
-      自定义文案 ：可选，覆盖默认 Markdown 欢迎语
-    返回 True/False。
+    返回 True 表示发送成功。
     """
     import aiohttp as _aiohttp
     from datetime import datetime as _dt
 
-    # ---------- 默认参数 ----------
-    _默认图 = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                          "data", "assets", "ENDFIELD_SHARE_1792681693.png")
-    if not 图片路径:
-        图片路径 = _默认图
-
-    # ---------- 欢迎文本（Markdown，msg_type=2） ----------
+    # ---------- 欢迎文本 ----------
     _进入时间 = _dt.now().strftime("%Y-%m-%d %H:%M:%S")
     if 自定义文案:
-        _markdown文本 = 自定义文案.replace("{新人}", f"<@{新人openid}>").replace("{时间}", _进入时间)
+        _文本 = 自定义文案.replace("{新人}", "").replace("{时间}", _进入时间).strip()
     else:
-        _markdown文本 = (
-            f"✨ **欢迎新朋友** <@{新人openid}> **入驻！**\n\n"
+        # 【修复】不带 <@openid>：主动消息不支持该语法，会显示成一串尖括号
+        _文本 = (
+            f"✨ 欢迎新朋友入驻！\n\n"
             f"🕒 进入时间：{_进入时间}\n"
             f"📜 请熟读群规，文明发言。\n"
-            f"☁️ *我是云朵，不要骂我，千万别试哦。*"
+            f"☁️ 我是云朵，不要骂我，千万别试哦。"
         )
-
-    # 纯文本降级版本（图片失败时用）
-    _纯文本 = (
-        f"✨ 欢迎新朋友 <@{新人openid}> 入驻！\n\n"
-        f"🕒 进入时间：{_进入时间}\n"
-        f"📜 请熟读群规，文明发言。\n"
-        f"☁️ 我是云朵，不要骂我，千万别试哦。"
-    )
+    if 附加提示:
+        _文本 += f"\n\n{附加提示}"
 
     if not 群openid:
-        print("[图文欢迎] ❌ 缺少 group_openid，无法发送")
+        print("[入群欢迎] ❌ 缺少 group_openid，无法发送")
         return False
 
-    # 清洗 group_ 前缀（旧缓存污染会导致发送 11321）
+    # 清洗 group_ 前缀（旧缓存污染会导致 11321）
     try:
         import official_bot_adapter as _oba0
         if hasattr(_oba0, "清洗群openid"):
@@ -16588,99 +16691,71 @@ async def 发送图文入群欢迎(群openid: str, 新人openid: str,
     except Exception:
         pass
 
-    print(f"[图文欢迎] 📨 目标群={群openid[:12]}... 新人={新人openid[:12]}... 图片={图片路径}")
-    print(f"[图文欢迎] 🔑 被动回复 event_id={event_id or '（缺失！将无法发送）'}")
+    print(f"[入群欢迎] 📨 目标群={str(群openid)[:12]}... 新人={str(新人openid)[:12]}...")
 
-    # ---------- ① 读取本地图片（2MB，不压缩） ----------
-    _图片数据 = None
-    try:
-        if os.path.exists(图片路径):
-            with open(图片路径, "rb") as _f:
-                _图片数据 = _f.read()
-            print(f"[图文欢迎] 🖼️ 已读取图片: {len(_图片数据)} bytes")
-        else:
-            print(f"[图文欢迎] ⚠️ 图片不存在，将降级纯文本: {图片路径}")
-    except Exception as _e:
-        print(f"[图文欢迎] ⚠️ 读取图片失败，将降级纯文本: {_e}")
-
-    # ---------- ② 上传到官方「素材管理」拿 qqbot-media:// 引用（失败即降级） ----------
-    _媒体链接 = None
-    if _图片数据:
+    # ============================================================
+    # 【分支 1】有合法 event_id → 走被动 Markdown 图文欢迎（不占主动消息配额）
+    # ============================================================
+    _eid = ""
+    if event_id:
         try:
-            import official_bot_adapter as _oba
-            _媒体链接 = await asyncio.wait_for(
-                _oba.upload_media_image(_图片数据, "welcome.png"),
-                timeout=120
-            )
-            if _媒体链接:
-                print(f"[图文欢迎] ✅ 图片素材上传成功，可在 Markdown 内嵌引用")
-            else:
-                print("[图文欢迎] ⚠️ 图片素材上传失败，将降级纯文本")
-        except asyncio.TimeoutError:
-            print("[图文欢迎] ⏱️ 图片素材上传超时（120s），降级纯文本")
-        except Exception as _e:
-            print(f"[图文欢迎] ⚠️ 图片素材上传异常，降级纯文本: {_e}")
+            import official_bot_adapter as _oba_e
+            _eid = _oba_e._规范化event_id(event_id)
+        except Exception:
+            _eid = ""
 
-    # ---------- ③ 一条 Markdown 消息同时发出「图片 + 文字」（msg_type=2） ----------
-    if _媒体链接:
-        # Markdown 图片语法：![说明 #宽px #高px](qqbot-media://image/v1/<token>)
-        _图文markdown = f"![欢迎 #440px #220px]({_媒体链接})\n\n{_markdown文本}"
+    if _eid:
+        _md = (f"✨ **欢迎新朋友** <@{新人openid}> **入驻！**\n\n"
+               f"🕒 进入时间：{_进入时间}\n"
+               f"📜 请熟读群规，文明发言。\n"
+               f"☁️ *我是云朵，不要骂我，千万别试哦。*")
         if 附加提示:
-            _图文markdown += f"\n\n{附加提示}"
+            _md += f"\n\n{附加提示}"
         try:
-            import official_bot_adapter as _oba
-            _ok, _err = await asyncio.wait_for(
-                _oba.send_group_markdown(群openid, _图文markdown, None,
-                                         keyboard=(验证按钮组件 if 带验证按钮 else None),
-                                         event_id=event_id),
-                timeout=40
-            )
+            import official_bot_adapter as _oba_md
+            _ok, _err = await _oba_md.send_group_markdown(
+                群openid, _md, None,
+                keyboard=(验证按钮组件 if 带验证按钮 else None),
+                event_id=_eid)
             if _ok:
-                print("[图文欢迎] ✅ 图文欢迎已发送（单条 Markdown 含图片）")
+                print(f"[入群欢迎] ✅ 已发送被动 Markdown 欢迎 (event_id={_eid})")
                 return True
-            print(f"[图文欢迎] ⚠️ 图文 Markdown 发送失败，降级纯文本: {_err}")
-        except asyncio.TimeoutError:
-            print("[图文欢迎] ⏱️ 图文 Markdown 发送超时，降级纯文本")
+            print(f"[入群欢迎] ⚠️ 被动 Markdown 失败: {_err}")
+            # 只有「event_id 无效」才值得退到主动消息；其他错误也一并退，但只退一次
         except Exception as _e:
-            print(f"[图文欢迎] ⚠️ 图文 Markdown 发送异常，降级纯文本: {_e}")
+            print(f"[入群欢迎] ⚠️ 被动 Markdown 异常: {_异常详情(_e)}")
 
-    # ---------- ④ 降级：Markdown 纯文字 → 再退到 msg_type=0 纯文本 ----------
-    try:
-        import official_bot_adapter as _oba
-        _ok, _err = await _oba.send_group_markdown(
-            群openid,
-            _markdown文本 + (f"\n\n{附加提示}" if 附加提示 else ""),
-            None,
-            keyboard=(验证按钮组件 if 带验证按钮 else None),
-            event_id=event_id)
-        if _ok:
-            print("[图文欢迎] ✅ 已降级发送 Markdown 文字欢迎（无图）")
-            return True
-        print(f"[图文欢迎] ⚠️ Markdown 文字也失败，退回纯文本: {_err}")
-    except Exception as _e:
-        print(f"[图文欢迎] ⚠️ Markdown 文字发送异常，退回纯文本: {_e}")
-
+    # ============================================================
+    # 【分支 2】无 event_id（或被动失败）→ 单次主动纯文本
+    # ============================================================
     try:
         _token = ensure_token()
         if not _token:
-            print("[图文欢迎] ❌ 无有效 Token")
+            print("[入群欢迎] ❌ 无有效 Token")
             return False
         _url = f"https://api.bot.qq.com/v2/groups/{群openid}/messages"
         _headers = {"Authorization": f"QQBot {_token}", "Content-Type": "application/json"}
+        _payload = {"msg_type": 0, "content": _文本}
+        print(f"[入群欢迎] 📤 发送主动文本（无 event_id）: {_文本[:60]!r}")
         async with _aiohttp.ClientSession() as _sess:
             async with _sess.post(
-                _url, json={"msg_type": 0, "content": _纯文本}, headers=_headers,
+                _url, json=_payload, headers=_headers,
                 timeout=_aiohttp.ClientTimeout(total=30, connect=15, sock_read=30)
             ) as _resp:
-                if _resp.status == 200:
-                    print("[图文欢迎] ✅ 已降级发送纯文本欢迎")
-                    return True
                 _body = await _resp.text()
-                print(f"[图文欢迎] ❌ 纯文本也失败: HTTP {_resp.status} - {_body[:200]}")
+                if _resp.status == 200:
+                    print("[入群欢迎] ✅ 欢迎已发送（主动消息）")
+                    return True
+                # 无权限发主动消息 → 静默失败，绝不重试
+                if "40034105" in _body or _resp.status == 403:
+                    print("[入群欢迎] 🔕 群主未开放主动发言权限（40034105），静默跳过")
+                    return False
+                print(f"[入群欢迎] ❌ 发送失败: HTTP {_resp.status} - {_body[:200]}")
+                return False
+    except asyncio.TimeoutError:
+        print("[入群欢迎] ⏱️ 发送超时（30s），放弃")
     except Exception as _e:
-        print(f"[图文欢迎] ❌ 纯文本发送异常（已静默）: {_e}")
-
-    print("[图文欢迎] ❌ 所有发送方式均失败（已静默，未抛出）")
+        print(f"[入群欢迎] ❌ 发送异常: {_异常详情(_e)}")
     return False
 
 
@@ -16869,8 +16944,61 @@ async def _安全气囊AI复核(文本: str) -> bool:
         return False
 
 
+async def 转码为mp3(输入路径: str, 输出目录: str = None) -> str:
+    """用 FFmpeg 把音频转成标准兼容 mp3（语音条失败时的兜底底牌）。
+
+    命令：ffmpeg -y -i input.m4a -b:a 64k -ac 1 output.mp3
+    返回 mp3 路径；失败返回 ""（绝不抛出）。
+    """
+    import asyncio as _as
+    import os as _os
+    try:
+        _src = str(输入路径 or "")
+        if not _src or not _os.path.exists(_src):
+            print(f"[点歌转码] ❌ 源文件不存在: {_src}")
+            return ""
+
+        # 已经是 mp3 且非空 → 直接复用
+        if _src.lower().endswith(".mp3") and _os.path.getsize(_src) > 0:
+            print(f"[点歌转码] ℹ️ 源即 mp3，直接复用: {_src}")
+            return _src
+
+        _ff = await _找ffmpeg()
+        if not _ff:
+            print("[点歌转码] ❌ 未找到可用 ffmpeg，无法生成 mp3 兜底")
+            return ""
+
+        _dir = 输出目录 or _os.path.dirname(_src) or "data/temp_music"
+        _os.makedirs(_dir, exist_ok=True)
+        _dst = _os.path.join(_dir, _os.path.splitext(_os.path.basename(_src))[0] + ".mp3")
+
+        print(f"[点歌转码] 🔄 FFmpeg 转 mp3: {_os.path.basename(_src)} → {_os.path.basename(_dst)}")
+        _proc = await _as.create_subprocess_exec(
+            _ff, "-y", "-i", _src, "-b:a", "64k", "-ac", "1", _dst,
+            stdout=_as.subprocess.PIPE, stderr=_as.subprocess.STDOUT,
+        )
+        try:
+            _out, _ = await _as.wait_for(_proc.communicate(), timeout=120)
+        except _as.TimeoutError:
+            print("[点歌转码] ⏱️ FFmpeg 转 mp3 超时，终止进程")
+            try:
+                _proc.kill()
+            except Exception:
+                pass
+            return ""
+
+        if _proc.returncode == 0 and _os.path.exists(_dst) and _os.path.getsize(_dst) > 0:
+            print(f"[点歌转码] ✅ mp3 兜底已生成: {_dst} ({_os.path.getsize(_dst)} bytes)")
+            return _dst
+        print(f"[点歌转码] ❌ 转码失败 rc={_proc.returncode}: {(_out or b'')[-300:]}")
+        return ""
+    except Exception as _e:
+        print(f"[点歌转码] ❌ 转码异常: {_异常详情(_e)}")
+        return ""
+
+
 async def 发送点歌结果(群openid: str, 触发事件id: str, 歌曲信息: dict) -> bool:
-    """【点歌结果分条发送】绑定同一 msg_id/event_id，msg_seq 递增避免 40054005 去重。
+    """【点歌结果发送】主发语音条，失败自动降级为 MP3 文件（双保险）。
 
     官方被动消息规则（/v2/groups/{group_openid}/messages）：
       · 同一 msg_id（或 event_id）60 分钟内可多次回复
@@ -16889,11 +17017,12 @@ async def 发送点歌结果(群openid: str, 触发事件id: str, 歌曲信息: 
       }
 
     发送顺序：
-      msg_seq=1 → msg_type=0 文本「☁️ 正在为您提取歌曲，请稍候...」
-      msg_seq=2 → msg_type=7 封面图（富媒体；无封面则跳过并顺延 seq）
-      msg_seq=3 → msg_type=7 语音条（富媒体，media.file_info 填音频上传凭证）
+      msg_seq=1 → 文本「☁️ 正在发送歌曲...」
+      msg_seq=2 → 封面图（富媒体；无封面则跳过，seq 不占用）
+      msg_seq=3 → 语音条（file_type=3）
+      失败则降级 → msg_seq=4 → MP3 群文件（file_type=4），msg_type=7 富媒体发送
 
-    返回 True 表示语音已成功发出。
+    返回 True 表示语音或 MP3 至少有一项发送成功。
     """
     import asyncio as _as
     import official_bot_adapter as _oba
@@ -16914,36 +17043,34 @@ async def 发送点歌结果(群openid: str, 触发事件id: str, 歌曲信息: 
 
     print(f"[点歌] 🎬 开始发送: 群={_gid[:12]}... msg_id={_mid[:24] if _mid else '-'} 歌曲={_title}")
 
-    # ===== msg_seq 统一计数器（本函数内严格递增，不依赖全局，避免并发错乱）=====
+    # ===== msg_seq 统一计数器（本函数内严格递增）=====
     _seq = 0
     async def _下一条():
         nonlocal _seq
         _seq += 1
         return _seq
 
-    _某个成功 = False
+    _语音成功 = False
+    _文件成功 = False
+    _mp3_path = ""
 
-    # ---------- ① 文本提示：msg_type=0, msg_seq=1 ----------
+    # ---------- ① 文本提示：msg_seq=1 ----------
     try:
         _s1 = await _下一条()
         _ok1, _err1 = await _oba.发送群消息_显式seq(
             _gid, _mid, _s1, msg_type=0,
-            content="☁️ 正在为您提取歌曲，请稍候...")
-        if _ok1:
-            print(f"[点歌] ✅ ① 文本提示已发送 (seq={_s1})")
-        else:
-            print(f"[点歌] ⚠️ ① 文本提示失败: {_err1}")
+            content="☁️ 正在发送歌曲...")
+        print(f"[点歌] {'✅' if _ok1 else '⚠️'} ① 文本提示 (seq={_s1}): {_err1 or 'OK'}")
     except Exception as _e1:
         print(f"[点歌] ⚠️ ① 文本提示异常: {_异常详情(_e1)}")
 
-    # ---------- ② 封面图：msg_type=7, msg_seq=2 ----------
+    # ---------- ② 封面图：msg_seq=2 ----------
     _封面已发 = False
     if _cover and os.path.exists(_cover):
         try:
             with open(_cover, "rb") as _f:
                 _cover_data = _f.read()
             _cover_name = os.path.basename(_cover) or "cover.jpg"
-            # 上传封面拿 file_info
             _cover_fi = await _as.wait_for(
                 _oba.upload_image_official_group(_gid, _cover_data, _cover_name),
                 timeout=60)
@@ -16965,64 +17092,131 @@ async def 发送点歌结果(群openid: str, 触发事件id: str, 歌曲信息: 
     else:
         print("[点歌] ℹ️ 无封面或封面不存在，跳过封面（seq 顺延）")
 
-    # ---------- ③ 语音条：msg_type=7, msg_seq=3 ----------
+    # ---------- 音频文件检查 + 预先生成 MP3 兜底 ----------
     if not _audio or not os.path.exists(_audio):
-        print(f"[点歌] ❌ ③ 音频文件不存在: {_audio}")
-        # 语音失败 → 降级发一条文本告知
+        print(f"[点歌] ❌ 音频文件不存在: {_audio}")
         try:
-            _s3 = await _下一条()
+            _sx = await _下一条()
             await _oba.发送群消息_显式seq(
-                _gid, _mid, _s3, msg_type=0,
+                _gid, _mid, _sx, msg_type=0,
                 content=f"❌ 《{_title}》提取失败，请稍后再试~")
         except Exception:
             pass
         return False
 
+    # 立刻转出 mp3 兜底底牌（失败不影响主流程，只是没有兜底）
+    try:
+        _mp3_path = await 转码为mp3(_audio)
+        if _mp3_path:
+            print(f"[点歌] 🎧 MP3 兜底就绪: {_mp3_path}")
+        else:
+            print("[点歌] ⚠️ MP3 兜底生成失败，语音失败时将只能回文本")
+    except Exception as _e_mp3:
+        print(f"[点歌] ⚠️ MP3 兜底异常: {_异常详情(_e_mp3)}")
+        _mp3_path = ""
+
+    # ---------- ③ 主发语音条：file_type=3 ----------
+    _voice_err = ""
     try:
         with open(_audio, "rb") as _f:
             _audio_data = _f.read()
         _audio_name = os.path.basename(_audio) or "song.m4a"
-        print(f"[点歌] 🎵 音频大小: {len(_audio_data)} bytes")
+        print(f"[点歌] 🎵 音频大小: {len(_audio_data)} bytes, 上传语音(file_type=3)")
 
-        # 上传语音拿 file_info
         _audio_fi = await _as.wait_for(
             _oba.upload_voice_official_group(_gid, _audio_data, _audio_name),
             timeout=120)
-        if not _audio_fi:
-            print("[点歌] ❌ ③ 语音上传失败")
-            try:
-                _s3 = await _下一条()
-                await _oba.发送群消息_显式seq(
-                    _gid, _mid, _s3, msg_type=0,
-                    content=f"❌ 《{_title}》语音发送失败，请稍后再试~")
-            except Exception:
-                pass
-            return False
 
-        _s3 = await _下一条()
-        _ok3, _err3 = await _oba.发送群消息_显式seq(
-            _gid, _mid, _s3, msg_type=7, file_info=_audio_fi)
-        if _ok3:
-            _某个成功 = True
-            print(f"[点歌] ✅ ③ 语音条已发送 (seq={_s3})")
+        if _audio_fi:
+            _s3 = await _下一条()
+            _ok3, _err3 = await _oba.发送群消息_显式seq(
+                _gid, _mid, _s3, msg_type=7, file_info=_audio_fi)
+            if _ok3:
+                _语音成功 = True
+                print(f"[点歌] ✅ ③ 语音条已发送 (seq={_s3})")
+            else:
+                _voice_err = str(_err3 or "")
+                print(f"[点歌] ❌ ③ 语音条发送失败: {_voice_err}")
         else:
-            print(f"[点歌] ❌ ③ 语音条发送失败: {_err3}")
-            try:
-                _s3b = await _下一条()
-                await _oba.发送群消息_显式seq(
-                    _gid, _mid, _s3b, msg_type=0,
-                    content=f"❌ 《{_title}》语音发送失败: {_err3[:60]}")
-            except Exception:
-                pass
+            _voice_err = "语音上传返回空 file_info"
+            print("[点歌] ❌ ③ 语音上传失败（file_info 为空）")
     except _as.TimeoutError:
+        _voice_err = "语音上传超时(120s)"
         print("[点歌] ⏱️ ③ 语音上传超时")
     except Exception as _e3:
-        print(f"[点歌] ❌ ③ 语音处理异常: {_异常详情(_e3)}")
+        _voice_err = _异常详情(_e3)
+        print(f"[点歌] ❌ ③ 语音处理异常: {_voice_err}")
 
-    print(f"[点歌] 📊 发送完成: 封面={'成功' if _封面已发 else '跳过'} 语音={'成功' if _某个成功 else '失败'} "
+    # ---------- ④ 降级兜底：上传 MP3 当群文件发送 ----------
+    if not _语音成功:
+        # 识别常见失败原因（40093013 = 语音时长超限）
+        if "40093013" in _voice_err:
+            print(f"[点歌] ⚠️ 语音时长超限(40093013)，走文件降级: {_voice_err[:120]}")
+        print("\033[93m⚠️ 语音发送失败，自动降级为 MP3 文件发送\033[0m")
+
+        if not _mp3_path or not os.path.exists(_mp3_path):
+            print("[点歌] ❌ 无可用 MP3 兜底，改为发送文本提示")
+            try:
+                _sf = await _下一条()
+                await _oba.发送群消息_显式seq(
+                    _gid, _mid, _sf, msg_type=0,
+                    content=f"❌ 《{_title}》语音发送失败，且无法生成 MP3 兜底，请稍后再试~")
+            except Exception:
+                pass
+        else:
+            try:
+                with open(_mp3_path, "rb") as _f:
+                    _mp3_data = _f.read()
+                _mp3_name = os.path.basename(_mp3_path) or "song.mp3"
+                print(f"[点歌] 📦 MP3 大小: {len(_mp3_data)} bytes, 上传群文件(file_type=4)")
+
+                _mp3_fi = await _as.wait_for(
+                    _oba.upload_file_official_group(_gid, _mp3_data, _mp3_name),
+                    timeout=180)
+
+                if _mp3_fi:
+                    # 降级消息：seq 继续递增（seq=3 已占用 → 这里拿 seq=4）
+                    _s4 = await _下一条()
+                    _ok4, _err4 = await _oba.发送群消息_显式seq(
+                        _gid, _mid, _s4, msg_type=7, file_info=_mp3_fi)
+                    if _ok4:
+                        _文件成功 = True
+                        print(f"[点歌] ✅ ④ MP3 文件已发送 (seq={_s4})")
+                    else:
+                        print(f"[点歌] ❌ ④ MP3 文件发送失败 (seq={_s4}): {_err4}")
+                else:
+                    print("[点歌] ❌ ④ MP3 群文件上传失败")
+            except _as.TimeoutError:
+                print("[点歌] ⏱️ ④ MP3 上传超时(180s)")
+            except Exception as _e4:
+                print(f"[点歌] ❌ ④ MP3 降级异常: {_异常详情(_e4)}")
+
+            # 兜底也失败 → 至少回一句文本，别让用户干等
+            if not _文件成功:
+                try:
+                    _sf2 = await _下一条()
+                    await _oba.发送群消息_显式seq(
+                        _gid, _mid, _sf2, msg_type=0,
+                        content=f"❌ 《{_title}》语音与文件均发送失败，请稍后再试~")
+                except Exception:
+                    pass
+
+    # ---------- ⑤ 清理临时文件（m4a + mp3 都删） ----------
+    for _p in {_audio, _mp3_path}:
+        if not _p:
+            continue
+        try:
+            if os.path.exists(_p):
+                os.remove(_p)
+                print(f"[点歌] 🧹 已清理: {_p}")
+        except Exception as _e_del:
+            print(f"[点歌] ⚠️ 清理失败 {_p}: {_异常详情(_e_del)}")
+
+    print(f"[点歌] 📊 发送完成: 封面={'成功' if _封面已发 else '跳过'} "
+          f"语音={'成功' if _语音成功 else '失败'} "
+          f"MP3文件={'成功' if _文件成功 else ('未尝试' if _语音成功 else '失败')} "
           f"共使用 {_seq} 个 msg_seq")
-    return _某个成功
-
+    return _语音成功 or _文件成功
 
 async def send_message_official(message: str, user_openid=None, group_openid=None, official_msg_id=None,
                                 channel_id=None, markdown=None, bypass_check: bool = False):
@@ -18362,13 +18556,77 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                             if _evt_type == "GROUP_MEMBER_ADD":
                                 try:
                                     _d = data.get("d", {}) or {}
+
+                                    # ============================================================
+                                    # 【诊断】把 GROUP_MEMBER_ADD 的 d 字典完整打印出来
+                                    # ============================================================
+                                    print("=" * 70)
+                                    print(f"入群事件 d 字段完整键值: {list(_d.keys())}")
+                                    print(f"入群事件 d 字段完整内容: {_d}")
+                                    print(f"入群事件顶层键值: {list(data.keys())}")
+                                    print(f"入群事件顶层 id: {data.get('id')!r}  t={data.get('t')!r}")
+                                    # 递归查找所有疑似 id 的字段
+                                    _id_hits = []
+                                    def _扫id(obj, path="d"):
+                                        try:
+                                            if isinstance(obj, dict):
+                                                for _kk, _vv in obj.items():
+                                                    _p = f"{path}.{_kk}"
+                                                    if str(_kk).lower() in ("id", "msg_id", "event_id",
+                                                                            "message_id", "msgid", "eventid"):
+                                                        _id_hits.append((_p, _vv))
+                                                    _扫id(_vv, _p)
+                                            elif isinstance(obj, list):
+                                                for _ii, _vv in enumerate(obj):
+                                                    _扫id(_vv, f"{path}[{_ii}]")
+                                        except Exception:
+                                            pass
+                                    _扫id(_d)
+                                    if _id_hits:
+                                        for _pth, _val in _id_hits:
+                                            print(f"🔎 发现 id 字段: {_pth} = {_val!r}")
+                                    else:
+                                        print("🔎 d 内未发现任何 id / msg_id / event_id 字段")
+                                    print("=" * 70)
+
                                     _goid = _d.get("group_openid", "") or _d.get("group_id", "")
                                     _mid = _d.get("member_openid", "") or (_d.get("author", {}) or {}).get("id", "")
-                                    # ===== 从最外层 WS 原始数据提取事件 id，截取冒号后的纯 UUID =====
+                                    # ===== 提取事件 id：优先内层 d.id（官方真实 UUID）=====
+                                    # 【修复 40034025 event_id无效】
+                                    #   · 官方 event_id 必须是事件体里的纯 UUID
+                                    #   · 顶层 data.id 形如 "GROUP_MEMBER_ADD:<uuid>"，是拼接出来的，直接发会被腾讯拒
+                                    #   · 内层 _d.id 才是官方原始 UUID，优先用它
+                                    import re as _re_evt
+                                    _UUID_RE = _re_evt.compile(
+                                        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                                        r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+                                    def _取UUID(_v):
+                                        """从任意值里抠出第一个合法 UUID，抠不到返回空串。"""
+                                        _s = str(_v or "").strip()
+                                        if _UUID_RE.fullmatch(_s):
+                                            return _s
+                                        _m = _UUID_RE.search(_s)
+                                        return _m.group(0) if _m else ""
+
                                     _raw_evt_id = str(data.get("id", "") or "")
-                                    _evt_uuid = _raw_evt_id.split(":", 1)[1] if ":" in _raw_evt_id else _raw_evt_id
-                                    _evt_uuid = _evt_uuid.strip()
-                                    print(f"[适配器] 🔑 入群事件 event_id: raw={_raw_evt_id!r} → uuid={_evt_uuid!r}")
+                                    _inner_evt_id = str((_d or {}).get("id", "") or "")
+                                    # 候选优先顺序：内层 d.id → 内层任意 id 字段 → 顶层 id
+                                    _evt_uuid = _取UUID(_inner_evt_id)
+                                    if not _evt_uuid:
+                                        for _pth, _val in _id_hits:
+                                            _cand = _取UUID(_val)
+                                            if _cand:
+                                                _evt_uuid = _cand
+                                                print(f"[适配器] 🔑 采用备选 id 字段 {_pth}={_val!r}")
+                                                break
+                                    if not _evt_uuid:
+                                        _evt_uuid = _取UUID(_raw_evt_id)
+                                    print(f"[适配器] 🔑 入群事件 event_id: 顶层={_raw_evt_id!r} "
+                                          f"内层={_inner_evt_id!r} → 采用={_evt_uuid or '（无合法UUID）'}")
+                                    if not _evt_uuid:
+                                        print("[适配器] ⚠️ GROUP_MEMBER_ADD 无可用的被动回复凭证，"
+                                              "欢迎将走主动消息（无 event_id）")
                                     if _goid and _mid:
                                         _fg = openid_to_int(_goid)
                                         _fu = openid_to_int(_mid)
@@ -18450,14 +18708,25 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                                             _cmd_reply = await handler.handle_message(onebot)
                                             if _cmd_reply:
                                                 try:
-                                                    _payload_c = dict(_cmd_reply)
-                                                    for _k in ("_official_user_openid", "_official_group_openid",
-                                                               "_official_msg_id", "_official_channel_id"):
-                                                        _v = onebot.get(_k)
-                                                        if _v:
-                                                            _payload_c[_k] = _v
-                                                    async with session.post("http://127.0.0.1:3001/send", json=_payload_c) as _sr:
-                                                        print(f"[指令] ✅ 指令回复已发送: {_sr.status}")
+                                                    _msg_c = (_cmd_reply.get("message")
+                                                              or _cmd_reply.get("params", {}).get("message")
+                                                              or "")
+                                                    _goid_c = onebot.get("_official_group_openid") or ""
+                                                    _uoid_c = onebot.get("_official_user_openid") or ""
+                                                    _mid_c = onebot.get("_official_msg_id") or ""
+                                                    if _msg_c and _goid_c:
+                                                        import official_bot_adapter as _oba_c
+                                                        _seq_c, _ = await _oba_c.分配msg_seq(_mid_c) if _mid_c else (None, [])
+                                                        if _mid_c and _seq_c:
+                                                            await _oba_c.发送群消息_显式seq(
+                                                                _goid_c, _mid_c, _seq_c,
+                                                                msg_type=0, content=_msg_c)
+                                                        else:
+                                                            await _oba_c.send_message_official(
+                                                                _msg_c, group_openid=_goid_c, user_openid=_uoid_c)
+                                                        print(f"[指令] ✅ 指令回复已通过官方接口发送")
+                                                    else:
+                                                        print(f"[指令] ⚠️ 缺少 group_openid 或回复内容，无法发送")
                                                 except Exception as _e_cs:
                                                     print(f"[指令] ⚠️ 指令回复发送失败: {_e_cs}")
                                             continue
@@ -18545,13 +18814,14 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                                                 _raw_text = "".join([s.get("data", {}).get("text", "") if isinstance(s, dict) else "" for s in _raw_text])
                                             import re as _vre
                                             _bili_url = None
-                                            for _m in _vre.finditer(r'(?:https?://)?(?:www\.)?bilibili\.com/video/(?:BV\w+|av\d+)', _raw_text, _vre.IGNORECASE):
+                                            for _m in _vre.finditer(r'(?:https?://)?(?:www\.)?bilibili\.com/video/(?:BV[0-9A-Za-z]{10}|av\d+)', _raw_text, _vre.IGNORECASE):
                                                 _bili_url = _m.group(0); break
                                             if not _bili_url:
                                                 for _m in _vre.finditer(r'https?://(?:b23\.tv|bili2233\.cn|bili22\.cn|bili23\.cn|bili\d+\.cn)/\w+', _raw_text, _vre.IGNORECASE):
                                                     _bili_url = _m.group(0); break
-                                            print(f"[B站解析] 🚀 检测到链接，准备进入解析流: {_bili_url or '（未匹配到B站链接）'} | 原文={str(_raw_text)[:60]!r}")
+                                            # 【修复】匹配不到直接跳过，绝不打印"准备进入解析流"（普通文字如"99"不应触发）
                                             if _bili_url:
+                                                print(f"[B站解析] 🚀 检测到链接，准备进入解析流: {_bili_url} | 原文={str(_raw_text)[:60]!r}")
                                                 if not _bili_url.startswith("http"):
                                                     _bili_url = "https://" + _bili_url
                                                 _gs = str(onebot.get("group_id", ""))
@@ -18885,14 +19155,25 @@ async def poll_adapter(handler):
                                         _cmd_reply2 = await handler.handle_message(data)
                                         if _cmd_reply2:
                                             try:
-                                                _payload_c2 = dict(_cmd_reply2)
-                                                for _k in ("_official_user_openid", "_official_group_openid",
-                                                           "_official_msg_id", "_official_channel_id"):
-                                                    _v = data.get(_k)
-                                                    if _v:
-                                                        _payload_c2[_k] = _v
-                                                async with session.post("http://127.0.0.1:3001/send", json=_payload_c2) as _sr2:
-                                                    print(f"[指令] ✅ 指令回复已发送: {_sr2.status}")
+                                                _msg_c2 = (_cmd_reply2.get("message")
+                                                           or _cmd_reply2.get("params", {}).get("message")
+                                                           or "")
+                                                _goid_c2 = data.get("_official_group_openid") or ""
+                                                _uoid_c2 = data.get("_official_user_openid") or ""
+                                                _mid_c2 = data.get("_official_msg_id") or ""
+                                                if _msg_c2 and _goid_c2:
+                                                    import official_bot_adapter as _oba_c2
+                                                    _seq_c2, _ = await _oba_c2.分配msg_seq(_mid_c2) if _mid_c2 else (None, [])
+                                                    if _mid_c2 and _seq_c2:
+                                                        await _oba_c2.发送群消息_显式seq(
+                                                            _goid_c2, _mid_c2, _seq_c2,
+                                                            msg_type=0, content=_msg_c2)
+                                                    else:
+                                                        await _oba_c2.send_message_official(
+                                                            _msg_c2, group_openid=_goid_c2, user_openid=_uoid_c2)
+                                                    print(f"[指令] ✅ 指令回复已通过官方接口发送")
+                                                else:
+                                                    print(f"[指令] ⚠️ 缺少 group_openid 或回复内容，无法发送")
                                             except Exception as _e_cs2:
                                                 print(f"[指令] ⚠️ 指令回复发送失败: {_e_cs2}")
                                         continue
@@ -18963,13 +19244,14 @@ async def poll_adapter(handler):
                                             _raw_text = "".join([s.get("data", {}).get("text", "") if isinstance(s, dict) else "" for s in _raw_text])
                                         import re as _vre
                                         _bili_url = None
-                                        for _m in _vre.finditer(r'(?:https?://)?(?:www\.)?bilibili\.com/video/(?:BV\w+|av\d+)', _raw_text, _vre.IGNORECASE):
+                                        for _m in _vre.finditer(r'(?:https?://)?(?:www\.)?bilibili\.com/video/(?:BV[0-9A-Za-z]{10}|av\d+)', _raw_text, _vre.IGNORECASE):
                                             _bili_url = _m.group(0); break
                                         if not _bili_url:
                                             for _m in _vre.finditer(r'https?://(?:b23\.tv|bili2233\.cn|bili22\.cn|bili23\.cn|bili\d+\.cn)/\w+', _raw_text, _vre.IGNORECASE):
                                                 _bili_url = _m.group(0); break
-                                        print(f"[B站解析] 🚀 检测到链接，准备进入解析流: {_bili_url or '（未匹配到B站链接）'} | 原文={str(_raw_text)[:60]!r}")
+                                        # 【修复】匹配不到直接跳过，绝不打印"准备进入解析流"（普通文字如"99"不应触发）
                                         if _bili_url:
+                                            print(f"[B站解析] 🚀 检测到链接，准备进入解析流: {_bili_url} | 原文={str(_raw_text)[:60]!r}")
                                             if not _bili_url.startswith("http"):
                                                 _bili_url = "https://" + _bili_url
                                             _gs = str(data.get("group_id", ""))
@@ -19018,11 +19300,17 @@ async def poll_adapter(handler):
                                         payload["_official_group_openid"] = ctx_group_openid
                                     if ctx_msg_id:
                                         payload["_official_msg_id"] = ctx_msg_id
-                                    async with session.post("http://127.0.0.1:3001/send", json=payload) as send_resp:
-                                        if send_resp.status == 200:
-                                            print(f"[主程序] ✅ 已发送回复")
-                                        else:
-                                            print(f"[主程序] ❌ 发送回复失败: {send_resp.status}")
+                                    # 【修复】session 在此作用域未定义 → 自建临时会话
+                                    import aiohttp as _ah_p
+                                    async with _ah_p.ClientSession() as _sess_p:
+                                        async with _sess_p.post(
+                                            "http://127.0.0.1:3001/send", json=payload,
+                                            timeout=_ah_p.ClientTimeout(total=30)
+                                        ) as send_resp:
+                                            if send_resp.status == 200:
+                                                print(f"[主程序] ✅ 已发送回复")
+                                            else:
+                                                print(f"[主程序] ❌ 发送回复失败: {send_resp.status}")
                                 except Exception as e:
                                     print(f"[主程序] ❌ 发送回复异常: {e}")
         except aiohttp.ClientConnectorError:

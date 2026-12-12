@@ -55,6 +55,8 @@
 - 直接让 QQ 服务器代劳转码，无需本地 FFmpeg 环境。（注：B 站视频下载功能建议保留本地 FFmpeg 环境以备合并流使用）
 - 发送歌曲封面图和详情链接。
 - 内置用户级与群聊级 30 秒双重冷却防刷机制。
+- **语音条 + MP3 文件双保险**：下载 `.m4a` 后立即用 FFmpeg 预生成标准 `mp3`（`-b:a 64k -ac 1`）作为兜底底牌；先发语音条（`file_type=3`），若因 **`40093013` 语音时长超限**或任何上传失败，自动降级为 `file_type=4` 群文件 + `msg_type=7` 富媒体发送，控制台打印「⚠️ 语音发送失败，自动降级为 MP3 文件发送」。无论走哪条路径，`.m4a` 与 `.mp3` 临时文件都会清理。
+- **msg_seq 严格递增**：同一 `msg_id` 下的文本提示 / 封面 / 语音 / 降级文件统一走 `分配msg_seq()` 取号，失败的语音不占号，彻底避免 `40054005 消息被去重`。
 
 ### 🛡️ 防撤回系统 (媒体级)
 - 消息撤回保护。
@@ -70,7 +72,7 @@
 - ❤️ 好感度系统（签到、商店、称号、排行榜）
 - 📅 自动打卡（每日 00:00）
 - 🎋 抽签系统（运势、财运、姻缘等）
-- 🎉 入群欢迎（图文一条消息：本地图片经官方素材管理转为 `qqbot-media://` 引用，与欢迎语在**同一条 Markdown 消息**内发出，失败自动降级纯文本）
+- 🎉 入群欢迎（有合法 `event_id` 时发**被动 Markdown** 图文欢迎；无 `event_id` 时发**单次主动纯文本**，命中 `40034105` 无权限则静默跳过，不做循环降级）
 - 📝 改名功能、黑名单管理、阴阳库、群管理、刷屏检测等。
 
 ### 📡 官方 API 模式（群聊为主；频道 Guild 开发中）
@@ -314,8 +316,18 @@ python 云朵主程序彩色日志版.py
 
 ## 📝 更新日志
 
-- **🔧 修复 B站解析三个致命 Bug**：①**短链重定向**：`_resolve_b23_shortlink()` 改为 `allow_redirects=True` 由 aiohttp 跟随完整 302 链并取 `resp.url` 最终地址，同时检查跳转链每一跳、`Location` 头与页面正文，任一层拿到 `BV/av` 即返回；自动跟随失败再退化为手动逐跳（最多 6 跳）。②**幽灵导入**：文件头 `import aiohttp` / `from bilibili_api import video` 本已存在，真正原因是 `_bili_pick` 内局部变量 `video = items[index-1]` **遮蔽**了模块级 `video` 模块，导致 `name 'video' is not defined`；已重命名为 `video_item`，全文件遮蔽扫描已清零。③**收起 BV 号造假正则**：`video_parser.extract_bvid()` 原来第 3 条正则 `(?:b23\.tv|bili2233\.cn|...)/(\w+)` 会把短链路径段直接当 BV 号返回（日志里的 `bili2233.cn/Dm90BMn` 就是它造的假），现只认 `BV+10位` / `av+数字`；`_bili_auto_parse` 在去重与下载前新增**严格校验**（`fullmatch` 不通过直接回「解析失败」文本，不再下载），`_bili_pick` 同步加校验并支持从 link 重挖。实测真实短链 `bili2233.cn/Dm90BMn` → `BV1yKkfzaEtH` 全链路通过。
 - **🛡️ 重构防撤回缓存与消息日志（附件优先 + 严格降级）**：`anti_recall.py` 新增 `解析官方附件()` / `清洗表情代码()` / `_提取附件真实url()` 三个统一入口，`record_message` 改为**优先解析官方 `attachments` 数组**，把纯文本、图片真实 URL、语音信息、文件与未知富媒体一起写入同一条缓存（`text` / `images` / `voices` / `files` / `unknown` 五个字段）。表情代码 `<faceType=...>` / `<emoji>` / `<mface>` 统一替换为 `[表情]`；**拉不出 url 的附件、非 dict 畸形附件、未知富媒体类型一律降级为 `[未知附件/表情]` 并打印原因日志**，绝不产出半成品。撤回重发改为 `_build_revenge_by_cache()` 按缓存类型分流：文本发文本、图片 url 发 `[CQ:image,file=<url>]`、无可重发内容回复「☁️ 对方撤回了一条无法解析的消息」，全程 try 包裹异常同样降级为该话术。`logger.py` 的 `群消息日志()` 同步支持多层附件结构解析与表情代码清洗；`official_bot_adapter.py` 的 `convert_official_to_onebot` 透传原始 `attachments`（保留 `content_type` / `filename`），下游才能精确判定类型。
+- **🔧 修复 B站解析三个致命 Bug**：①**短链重定向**：`_resolve_b23_shortlink()` 改为 `allow_redirects=True` 由 aiohttp 跟随完整 302 链并取 `resp.url` 最终地址，同时检查跳转链每一跳、`Location` 头与页面正文，任一层拿到 `BV/av` 即返回；自动跟随失败再退化为手动逐跳（最多 6 跳）。②**幽灵导入**：文件头 `import aiohttp` / `from bilibili_api import video` 本已存在，真正原因是 `_bili_pick` 内局部变量 `video = items[index-1]` **遮蔽**了模块级 `video` 模块（详见下条）。③**收起 BV 号造假正则**：`video_parser.extract_bvid()` 原来第 3 条正则 `(?:b23\.tv|bili2233\.cn|...)/(\w+)` 会把短链路径段直接当 BV 号返回（日志里的 `bili2233.cn/Dm90BMn` 就是它造的假），现只认 `BV+10位` / `av+数字`。实测真实短链 `bili2233.cn/Dm90BMn` → `BV1yKkfzaEtH` 全链路通过。
+- **🎵 点歌「语音条 + MP3 文件」双保险**：新增 `转码为mp3()`（`ffmpeg -y -i in.m4a -b:a 64k -ac 1 out.mp3`，120s 超时+kill 保护）与 `upload_file_official_group()`（`file_type=4`，<5MB 直传 / ≥5MB 分片）；`发送点歌结果()` 在下载后**立即预生成 mp3 底牌**，随后文本(seq1) → 封面(seq2) → 语音条(`file_type=3`)；语音失败（尤其 `40093013` 时长超限）自动打印警告并降级为 MP3 群文件 + `msg_type=7` 发送，失败的语音不占 seq 号；无论哪条路径成功都清理 `.m4a` 与 `.mp3`。
+- **🛡️ 修复 AI 上下文串台（回答上一轮内容）**：根因不是变量污染，而是 `ai_memory.get_conversation_context()` 把历史拼在前面、末尾又写「请根据我们的对话历史来回复」，诱导模型顺着历史最后一条复读上一轮回复。现改为**当前输入置顶**并显式标注，历史降级为「仅参考不要复读」，结尾指令改为「直接回答【现在用户说的是】」；同时去重、丢弃与当前输入相同的历史条目。新增 `sanitize_memory()` 在启动时清洗历史脏数据（相邻记录回复相同但问题不同 / 完全重复的 `(message, response)`），`add_conversation()` 写入前拦截复读回复。实测历史含「臭猫→你干嘛骂人」，再问「你主人是谁」已能正常作答。
+- **🐛 修复 B站下载 `UnboundLocalError: title`**：`download_task` 内存在 `title = _dash_title` 赋值，Python 因此把 `title` 判为局部变量；走「本地已有 mp4 复用」分支时 `_dash_title` 为空、赋值被跳过 → 未绑定即被引用。现于 `download_task` 开头强制初始化，并改用外层快照 `_初始标题快照` 取初始值（**不可写 `title = str(title ...)`，那等于读未绑定的自己会当场炸**）；`下载B站视频DASH()` 复用分支改为真实查询 API 原标题，查不到用 `B站视频 {BVID}` 兜底，不再返回空串。字节码验证 `title` 首条指令为 `STORE_FAST`。
+- **🐛 修复 B站解析误判普通消息**：`🚀 检测到链接，准备进入解析流` 原为无条件打印，导致「99」等普通文字也被当成链接检测；现移入正则匹配成功的分支内，匹配不到直接跳过。`video_parser.extract_bvid()` 移除会把短链路径段当 BV 号返回的伪正则（历史 bug：`bili2233.cn/Dm90BMn` 被当作 bvid），只认 `BV[0-9A-Za-z]{10}` / `av\d+`；`_bili_auto_parse` 在去重与下载前加 `fullmatch` 严格校验，不合格直接回「解析失败」文本。短链解析改为 `allow_redirects=True` 跟随完整 302 链并检查每一跳。
+- **🐛 修复 `_bili_pick` 内 `video` 变量遮蔽**：局部变量 `video = items[index-1]` 遮蔽了模块级 `from bilibili_api import video`，导致 `name 'video' is not defined`（加 import 无效）。已重命名为 `video_item`，全文件 AST 遮蔽扫描清零。
+- **🐛 修复图片发送 10s 超时丢图**：`send_message_official` 的群/私聊发图改为 3 次重试，首次 10s、重试放宽至 20s，1s/2s 退避；`40054005` 等确定性错误不重试。
+- **🛡️ 入群欢迎改为「按有能力则被动、否则主动」双分支**：`GROUP_MEMBER_ADD` 的 `d` 体不提供可用被动回复凭证，历史上把顶层拼接 id 当 `event_id` 发给腾讯导致 `40034025 请求参数event_id无效`。现删除全部 event_id 拼接与「图文→Markdown→纯文本」死循环降级，改为：有合法 UUID `event_id` → 单次被动 Markdown；否则 → **单次主动纯文本**（不带 msg_id/event_id），命中 `40034105` 无权限静默跳过。欢迎语不再包含纯文本不支持的 `<@openid>` 语法。
+- **🔢 重构 `!ban` 封禁最高级防呆**：目标仅从 @ 提取（不再猜参数/正则数字）；依次拦截「未 @ 任何人」「默认管理员」「操作者自己」「目标为群主/管理员且操作者非超管」「权限不足」，命中即 return。超管判定同时比对数字形与 openid 形（修复换 openid 形态即可封超管的漏洞）；超管/AI管理员→全局黑名单，群主/群管→本群黑名单，写盘走 `asyncio.Lock`。
+- **🔧 修复 `session` 未定义**：`poll_adapter` 等两处指令回复与主回复路径直接引用未定义的 `session`，改为自建临时 `aiohttp.ClientSession` 并改走官方接口发送。
+- **🪐 赛博养成系动态人格**：新增基于 JSON 记忆（`data/memory.json`）的动态情感养成。AI 会记住每个用户（互动次数、关系状态、记忆摘要），随互动次数自动成长（陌生→友好→亲密），动态调整语气与称呼；每轮对话后台自动复盘更新记忆。
 - **🐛 修复 B站视频发送两大防呆 Bug**：① 删除 `发送视频()` 里「文件小于 5MB 判定为纯音频直接放弃」的硬阈值，改为新增 `_mp4含视频流()` 检测：优先 `ffprobe` 探测 `v:0` 流，不可用时退化为读取 mp4 `hdlr` box（`vide`=视频轨 / `soun`=音频轨），判定不了则**保守放行**，只有确认无视频流才拦截，几 MB 的短视频/动态视频恢复正常发送。② 新增 `official_bot_adapter.分配msg_seq()` 统一取号器（原子递增、支持 `reserve=N` 预占连续号段），修复 `send_group_text()` 完全不设置 `msg_seq`（默认全为 1）、`发送视频()` 硬编码 `msg_seq=1/2`、`_bili_pick` 内两处失败提示写死 `msg_seq=1` 三处撞号源，彻底解决 `HTTP 400 40054005 消息被去重`。
 - **🪐 赛博养成系动态人格**：新增基于 JSON 记忆（`data/memory.json`）的动态情感养成。AI 会记住每个用户（互动次数、关系状态、记忆摘要），随互动次数自动成长（陌生→友好→亲密），动态调整语气与称呼；每轮对话后台自动复盘更新记忆。
 - **🔧 配置改为 config.json 读取**：所有密钥/配置从 `config.json` 读取（废弃环境变量），保留旧 env 兜底；`config.json` / `memory.json` 等均被 `.gitignore` 忽略，不会上传到 Git。
