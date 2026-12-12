@@ -236,6 +236,33 @@ class BannedWordDetector:
             #    同时剔除会导致大面积误杀的高危短词（如单独的"给"、"是给"）
             #    这类侮辱性黑话应交由 AI 语义审核判断，绝不进本地词库！
             _high_risk_bare_words = {"给", "是给"}
+            # ==================== 【放宽】中性词 / 表情符号 绝不进本地词库 ====================
+            # 这些词要么是纯 emoji（😂💀🤡🙄 等正常聊天就会用），
+            # 要么是中性/调侃表达（复读机、绕晕、好家伙、傻瓜 等），
+            # 本地硬匹配会造成大面积误杀，语义判断统一交给 AI 审核。
+            _neutral_words = {
+                "复读机", "绕晕", "好家伙", "不是吧", "又来这一套", "离谱",
+                "追剧", "听歌", "看番", "打游戏", "刷视频", "吃什么",
+                "无语", "服了", "救命", "笑死", "笑不活了", "绝了",
+                "雪球", "滚雪球", "滑板", "滑轮", "滚轮",
+                "傻白甜", "傻瓜", "废话", "闭嘴",
+            }
+
+            def _是纯表情(_w: str) -> bool:
+                """整词只由 emoji / 符号组成 → 视为表情，不进违禁词库。"""
+                try:
+                    import unicodedata as _ud
+                    if not _w:
+                        return False
+                    for _ch in _w:
+                        _cat = _ud.category(_ch)
+                        # So(其他符号) / Sk(修饰符号) / Cs(代理) → emoji 类
+                        if _cat not in ("So", "Sk", "Cs"):
+                            return False
+                    return True
+                except Exception:
+                    return False
+
             clean_words = []
             for w in raw_words:
                 clean_w = str(w).strip().replace(" ", "").replace("\n", "").replace("\r", "")
@@ -243,6 +270,12 @@ class BannedWordDetector:
                     continue
                 if clean_w in _high_risk_bare_words:
                     print(f"[违禁词底层调试] ⚠️ 剔除高危短词（避免误杀，交 AI 审核）: {clean_w!r}")
+                    continue
+                if clean_w in _neutral_words:
+                    print(f"[违禁词底层调试] ℹ️ 剔除中性词（避免误杀）: {clean_w!r}")
+                    continue
+                if _是纯表情(clean_w):
+                    print(f"[违禁词底层调试] ℹ️ 剔除表情符号（避免误杀）: {clean_w!r}")
                     continue
                 clean_words.append(clean_w)
             self.words = list(set(clean_words))  # 去重
