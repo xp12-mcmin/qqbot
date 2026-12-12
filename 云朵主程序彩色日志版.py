@@ -8182,8 +8182,170 @@ class MessageHandler:
             return message.replace('@', f'[CQ:at,qq={user_id}]')
 
         
+    async def _前置防刷屏(self, data: Dict):
+        """【最高优先级】表情清洗 + @ 高频刷屏拦截。
+
+        返回 None  → 放行，继续正常流程
+        返回 dict  → 已处理，直接 return（静默丢弃 / 已回复提示）
+                    ⚠️ 丢弃时返回 {"_handled": True, "_丢弃": True}，
+                    绝不能返回 None，否则会被当成"放行"继续往下走。
+
+        规则：
+          · 同一用户 5 秒内 @ 机器人 >3 条 → 拦截
+          · 能禁言 → 禁言 10 分钟并静默丢弃
+          · 不能禁言 → 回复一次「☁️ 请勿刷屏，云朵已被你弄晕了」
+        """
+        try:
+            import re as _re_fs
+
+            # ---------- ① 表情标签预清洗：避免纯表情消息继续走下载/视觉审核 ----------
+            _raw = data.get("message", "")
+            _文本片段 = ""
+            if isinstance(_raw, str):
+                _文本片段 = _raw
+            elif isinstance(_raw, list):
+                _parts = []
+                for _seg in _raw:
+                    if isinstance(_seg, dict) and _seg.get("type") == "text":
+                        _parts.append(str((_seg.get("data") or {}).get("text", "")))
+                _文本片段 = "".join(_parts)
+
+            # <faceType=...> / <face ...> / <emoji ...> / <mface ...> → [表情]
+            _清洗后 = _re_fs.sub(
+                r"<(?:faceType|emoji|mface|face)\b[^>]*>", "[表情]", _文本片段 or "",
+                flags=_re_fs.IGNORECASE)
+
+            # 去掉 CQ:at、@xxx、空白后的"有效内容"
+            _有效 = _re_fs.sub(r"\[CQ:at,[^\]]*\]", "", _清洗后)
+            _有效 = _re_fs.sub(r"@\S+", "", _有效)
+            _有效 = _有效.replace("[表情]", "").strip()
+
+            _有附件 = bool(data.get("attachments")) or bool(data.get("_attachment_image_urls")) \
+                or bool(data.get("_local_image_paths"))
+            if isinstance(_raw, list):
+                _有附件 = _有附件 or any(
+                    isinstance(s, dict) and s.get("type") in ("image", "record", "video", "file")
+                    for s in _raw)
+
+            # 纯表情 / 纯 @ / 空文本且无附件 → 直接丢弃，绝不触发后续下载与 AI
+            if not _有效 and not _有附件:
+                print(f"[前置防刷屏] 🧹 纯表情/空文本消息，直接丢弃（不下载图片、不调 AI）: "
+                      f"原始={str(_文本片段)[:40]!r}")
+                return {"_handled": True, "_丢弃": True}
+
+            # ---------- ② @ 高频刷屏检测 ----------
+            _uid = str(data.get("user_id") or "")
+            _gid = str(data.get("group_id") or "")
+            if not _uid:
+                return None
+
+            # 只在「@ 了机器人」的消息上计数
+            try:
+                _is_at = self.is_at_bot(data)
+            except Exception:
+                _is_at = False
+            if not _is_at:
+                return None
+
+            # 管理员豁免
+            try:
+                if self.admin_manager and self.admin_manager.is_admin(_uid):
+                    return None
+            except Exception:
+                pass
+
+            if not hasattr(self, "_前置刷屏时间戳"):
+                self._前置刷屏时间戳 = {}
+
+            _now = time.time()
+            _窗口 = 5.0        # 5 秒
+            _上限 = 3          # 超过 3 条即触发
+            _推入键 = f"{_gid}:{_uid}"
+
+            _ts = [t for t in (self._前置刷屏时间戳.get(_推入键) or []) if _now - t <= _窗口]
+            _ts.append(_now)
+            self._前置刷屏时间戳[_推入键] = _ts
+
+            # 顺手清理长期不活跃的键，防内存增长
+            if len(self._前置刷屏时间戳) > 2000:
+                for _k in [k for k, v in self._前置刷屏时间戳.items()
+                           if not v or _now - v[-1] > 60]:
+                    self._前置刷屏时间戳.pop(_k, None)
+
+            if len(_ts) <= _上限:
+                return None
+
+            print(f"[前置防刷屏] 🚫 用户 {_uid} 在 {_窗口:.0f}s 内 @ 了 {len(_ts)} 次，触发拦截"
+                  f"（群={_gid}），后续消息静默丢弃")
+
+            # ---------- ③ 处罚：能禁言就禁言，否则回复一次 ----------
+            _已处罚 = getattr(self, "_前置刷屏已处罚", None)
+            if _已处罚 is None:
+                self._前置刷屏已处罚 = set()
+                _已处罚 = self._前置刷屏已处罚
+
+            if _推入键 in _已处罚:
+                # 本窗口内已处理过 → 静默丢弃，不重复禁言/回复
+                return {"_handled": True}
+
+            _已处罚.add(_推入键)
+            # 窗口滑过后允许再次处罚
+            if len(_已处罚) > 2000:
+                _已处罚.clear()
+
+            _禁言成功 = False
+            try:
+                _mopen = str(data.get("_official_user_openid") or "")
+                _gopen = str(data.get("_official_group_openid") or "")
+                if _mopen and _gopen:
+                    import official_bot_adapter as _oba_fs
+                    _ok_mute, _err_mute = await asyncio.wait_for(
+                        _oba_fs.restrict_group_member(_gopen, _mopen, 600), timeout=15)
+                    _禁言成功 = bool(_ok_mute)
+                    print(f"[前置防刷屏] {'✅ 已禁言10分钟' if _禁言成功 else '⚠️ 禁言失败'} "
+                          f"user={_mopen[:10]}... {_err_mute or ''}")
+                else:
+                    print(f"[前置防刷屏] ⚠️ 缺少 openid，无法禁言"
+                          f"(gopen={bool(_gopen)} mopen={bool(_mopen)})")
+            except Exception as _e_mute:
+                print(f"[前置防刷屏] ⚠️ 禁言异常: {_异常详情(_e_mute)}")
+
+            if _禁言成功:
+                # 禁言成功 → 静默丢弃，不再发提示
+                return {"_handled": True}
+
+            # 无法禁言 → 回复一次提示
+            _mid = str(data.get("_official_msg_id") or "")
+            _gopen2 = str(data.get("_official_group_openid") or "")
+            if _mid and _gopen2:
+                try:
+                    import official_bot_adapter as _oba_fs2
+                    _seq_fs, _ = await _oba_fs2.分配msg_seq(_mid)
+                    await _oba_fs2.发送群消息_显式seq(
+                        _gopen2, _mid, _seq_fs, msg_type=0,
+                        content="☁️ 请勿刷屏，云朵已被你弄晕了")
+                    print("[前置防刷屏] ✅ 已回复刷屏提示")
+                except Exception as _e_r:
+                    print(f"[前置防刷屏] ⚠️ 回复失败: {_异常详情(_e_r)}")
+            return {"_handled": True}
+        except Exception as _e:
+            print(f"[前置防刷屏] ⚠️ 整体异常（放行）: {_异常详情(_e)}")
+            return None
+
     async def handle_message(self, data: Dict) -> Optional[Dict]:
         try:
+            # ============================================================
+            # 【最高优先级拦截网】必须在任何下载/审核/AI 之前
+            #   ① 表情标签预清洗：<faceType=...> 等 → [表情]，纯表情直接丢弃
+            #   ② @ 高频刷屏：同一用户 5s 内 >3 条 @ → 静默丢弃 + 短时禁言
+            # ============================================================
+            try:
+                _early = await self._前置防刷屏(data)
+                if _early is not None:
+                    return _early
+            except Exception as _e_early:
+                print(f"[前置防刷屏] ⚠️ 检测异常（放行）: {_异常详情(_e_early)}")
+
             # ========== 🆕 过滤防撤回消息 ==========
             raw_msg = data.get("message", "")
             if isinstance(raw_msg, str):
