@@ -1311,6 +1311,18 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
             b64_data = file_ref.split(',', 1)[-1]
             image_data = base64.b64decode(b64_data)
             filename = "help.png"
+        elif file_ref.startswith('base64://'):
+            # ===== 兼容 [CQ:image,file=base64://<纯base64>] 格式 =====
+            # 官方接口要的是文件流，这里就地解码成 bytes 上传，绝不把它当路径
+            import base64
+            _b64 = file_ref[len('base64://'):]
+            try:
+                image_data = base64.b64decode(_b64)
+                print(f"[官方适配] ✅ base64:// 已解码为 {len(image_data)} bytes")
+            except Exception as _e_b64:
+                print(f"[官方适配] ❌ base64:// 解码失败: {_e_b64}")
+                return False
+            filename = f"image_{int(time.time())}.png"
         else:
             raw_path = file_ref
             if raw_path.startswith('file:///'):

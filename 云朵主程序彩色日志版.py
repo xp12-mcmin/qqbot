@@ -12628,17 +12628,61 @@ class MessageHandler:
                 gopen = _cache.get(str(group_id)) or official_bot_adapter.group_id_map.get(str(group_id))
                 gmsg_id = official_bot_adapter.get_group_msg_id(int(group_id))
                 if gopen:
-                    # 下载封面到本地再上传
+                    # ===== 下载封面到本地临时文件 → 直接走官方富媒体上传 =====
+                    # 【修复】原先把图片转成 [CQ:image,file=base64://...] 字符串，
+                    #        send_message_official 只认 data:image / 本地路径，
+                    #        base64:// 被当成路径去查 → 报"图片不存在"。
+                    #        官方接口本就需要文件流，落盘后传真实路径即可。
                     import aiohttp
-                    async with aiohttp.ClientSession() as _sess:
-                        async with _sess.get(cover_url, timeout=aiohttp.ClientTimeout(total=10, connect=5)) as _r:
-                            if _r.status == 200:
-                                _img = await _r.read()
-                                await official_bot_adapter.send_message_official(
-                                    f"[CQ:image,file=base64://{__import__('base64').b64encode(_img).decode()}]",
-                                    group_openid=gopen, official_msg_id=gmsg_id,
-                                )
-                    print(f"[B站视频] 🖼️ 官方模式封面已发送")
+                    import tempfile
+                    _tmp_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                            "data", "temp_video")
+                    try:
+                        os.makedirs(_tmp_dir, exist_ok=True)
+                    except Exception:
+                        _tmp_dir = tempfile.gettempdir()
+                    _ext = ".jpg"
+                    _low = str(cover_url).lower().split("?")[0]
+                    for _e in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
+                        if _low.endswith(_e):
+                            _ext = _e
+                            break
+                    _cover_file = os.path.join(
+                        _tmp_dir, f"_cover_{group_id}_{int(time.time() * 1000)}{_ext}")
+                    _img_ok = False
+                    try:
+                        async with aiohttp.ClientSession() as _sess:
+                            async with _sess.get(
+                                cover_url,
+                                headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.bilibili.com/"},
+                                timeout=aiohttp.ClientTimeout(total=20, connect=8),
+                            ) as _r:
+                                if _r.status == 200:
+                                    _img = await _r.read()
+                                    if _img:
+                                        with open(_cover_file, "wb") as _f:
+                                            _f.write(_img)
+                                        _img_ok = True
+                                        print(f"[B站视频] 🖼️ 封面已落盘: {_cover_file} ({len(_img)} bytes)")
+                                else:
+                                    print(f"[B站视频] ⚠️ 封面下载 HTTP {_r.status}")
+                    except Exception as _e_dl:
+                        print(f"[B站视频] ⚠️ 封面下载异常: {_异常详情(_e_dl)}")
+
+                    if _img_ok:
+                        # 传真实本地路径，由 send_message_official 读取文件流上传素材拿 file_info
+                        await official_bot_adapter.send_message_official(
+                            f"[CQ:image,file=file:///{os.path.abspath(_cover_file).replace(chr(92), '/')}]",
+                            group_openid=gopen, official_msg_id=gmsg_id,
+                        )
+                        print(f"[B站视频] 🖼️ 官方模式封面已发送")
+                        try:
+                            os.remove(_cover_file)
+                            print(f"[B站视频] 🧹 已清理封面临时文件")
+                        except Exception:
+                            pass
+                    else:
+                        print(f"[B站视频] ⚠️ 封面未能下载，跳过")
                 else:
                     print(f"[B站视频] ⚠️ 官方模式缺 group_openid，封面发送跳过")
             else:
