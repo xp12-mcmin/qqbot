@@ -12661,6 +12661,8 @@ class MessageHandler:
                 # 原事件 msg_id（被动消息回复必须用）
                 "_orig_msg_id": _mid,
                 "_orig_group_openid": _g_open,
+                # 封面本地路径（_bili_auto_parse 已下载；_bili_pick 通过 entry 取用）
+                "_cover_local": _cover_local,
             }
 
             async def auto_video_task():
@@ -13133,8 +13135,14 @@ class MessageHandler:
                 print(f"[B站视频] 发送视频，模式: {'官方' if is_official else 'OneBot'} path={mp4_path}")
 
                 if is_official and _g_open:
+                    # 【修复】封面路径从 entry 取（_cover_local 是 _bili_auto_parse 的局部变量，
+                    #        在 _bili_pick / download_task 里不可见 → 曾报 name '_cover_local' is not defined）
+                    _cover_for_send = str(entry.get("_cover_local") or "").strip()
+                    if _cover_for_send and not os.path.exists(_cover_for_send):
+                        print(f"[B站视频] ⚠️ 封面文件已不存在，跳过封面: {_cover_for_send}")
+                        _cover_for_send = ""
                     _ok = await 发送视频(_g_open, _orig_mid, mp4_path, str(title), str(user_id),
-                                     封面路径=_cover_local)
+                                     封面路径=_cover_for_send)
                     if not _ok:
                         print(f"[B站视频] ❌ 官方发送视频失败（上传已内部重试3次），降级发链接: {mp4_path}")
                         # 【兜底】视频实在发不出去，至少把链接给用户，别让人干等
