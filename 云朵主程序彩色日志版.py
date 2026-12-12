@@ -18763,8 +18763,8 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                                             "user_name": str(_fu),
                                             "_official_group_openid": _goid,
                                             "_official_user_openid": _mid,
-                                            # ===== 被动回复必需：纯 UUID 事件 id =====
-                                            "_official_event_id": _evt_uuid,
+                                            # 入群欢迎走主动消息，不使用 event_id（官方该事件无可用被动凭证）
+                                            "_official_event_id": "",
                                         }
                                         # _handle_group_increase 是同步函数，不能 await
                                         handler._handle_group_increase(_notice)
