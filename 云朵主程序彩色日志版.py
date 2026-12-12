@@ -6620,6 +6620,8 @@ class MessageHandler:
             notify          = result["notify"]
             should_blacklist = result.get("should_blacklist", False)
             total_strikes    = result.get("total_strikes", 0)
+            _是谐音辱骂       = bool(result.get("is_homophone", False))
+            _违禁类型说明     = "（谐音辱骂，实为严重脏话）" if _是谐音辱骂 else ""
 
             # 获取原始 message_id（用于撤回）
             # 官方 API 模式下 _official_msg_id 是官方真实 message id；OneBot 模式下 message_id 是 OneBot int
@@ -6688,7 +6690,9 @@ class MessageHandler:
                     f"🚫 [CQ:at,qq={user_id}] 已被加入本群黑名单\n"
                     f"━━━━━━━━━━━━━━━━━━━━\n"
                     f"⚠️ {window_hours}h 内累计违规 {total_strikes} 次\n"
-                    f"🔨 已自动踢出本群\n"
+                    + (f"🏷️ 违规类型：谐音辱骂（{matched_word}），已按严重脏话处理\n"
+                       if _是谐音辱骂 else "")
+                    + f"🔨 已自动踢出本群\n"
                     f"📝 如有异议请联系管理员"
                 )
                 actions.append({
@@ -6708,10 +6712,10 @@ class MessageHandler:
             elif notify:
                 if should_mute:
                     mute_desc = self._format_duration(mute_duration)
-                    tip = (f"[CQ:at,qq={user_id}] 🚫 检测到违禁词\n"
+                    tip = (f"[CQ:at,qq={user_id}] 🚫 检测到违禁词{_违禁类型说明}\n"
                            f"⚠️ 已累计 {threshold} 次，禁言 {mute_desc}")
                 else:
-                    tip = (f"[CQ:at,qq={user_id}] 🚫 检测到违禁词\n"
+                    tip = (f"[CQ:at,qq={user_id}] 🚫 检测到违禁词{_违禁类型说明}\n"
                            f"⚠️ 警告 {count}/{threshold} 次")
                 actions.append({
                     "action": "send_msg",

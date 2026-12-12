@@ -7,6 +7,15 @@ from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
 
+# ==================== 【最高危】谐音辱骂词表 ====================
+# 这些是「傻逼」一类严重脏话的谐音写法，语义审核容易漏判，必须本地硬拦。
+# 命中后不走 AI 审核，直接进入处罚流程，并在提示/记录里标注「谐音辱骂」。
+谐音辱骂词 = ("扎啤", "杂皮", "咋皮")
+
+# 谐音辱骂的展示说明（写进群提示与违规记录）
+谐音辱骂说明 = "（谐音辱骂，实为严重脏话）"
+
+
 # ==================== 默认违禁词库 ====================
 # 规则：
 #   1. 只保留 2 字以上的组合词，单字和 2 字母缩写一律不加（会误杀）
@@ -245,7 +254,7 @@ class BannedWordDetector:
                 "追剧", "听歌", "看番", "打游戏", "刷视频", "吃什么",
                 "无语", "服了", "救命", "笑死", "笑不活了", "绝了",
                 "雪球", "滚雪球", "滑板", "滑轮", "滚轮",
-                "傻白甜", "傻瓜", "废话", "闭嘴",
+                "傻白甜", "废话", "闭嘴",
             }
 
             def _是纯表情(_w: str) -> bool:
@@ -288,6 +297,12 @@ class BannedWordDetector:
             if "滚" not in self.words:
                 self.words.append("滚")
                 print("[违禁词底层调试] ⚠️ 发现缺失，已强制将'滚'注入内存词库！")
+
+            # 4. 【最高危】强制注入谐音辱骂词，保证无论 config 怎么清洗都在词库中
+            for _hom in 谐音辱骂词:
+                if _hom not in self.words:
+                    self.words.append(_hom)
+                    print(f"[违禁词] 🚨 已强制注入谐音辱骂词: {_hom!r}")
 
             # 回写清洗后的词库到 config（保证后续 save 用干净词库）
             self.config["banned_words"] = list(self.words)
@@ -430,21 +445,33 @@ class BannedWordDetector:
         print(f"[违禁词] 清洗后文本长度={len(text_norm)} 内容={text_norm!r}")
 
         matched_word = None
-        for word in self.config["banned_words"]:
-            word = word.strip()
-            if not word:
-                continue
-            if has_emoji(word):
-                # Emoji / 符号词：对原文做精确包含匹配（也需 strip 过的 text）
-                if word in text:
-                    matched_word = word
-                    break
-            else:
-                word_norm = normalize(word)
-                # 允许单字词（如 "滚"）命中；len>=1 即可
-                if len(word_norm) >= 1 and word_norm in text_norm:
-                    matched_word = word
-                    break
+        # ============================================================
+        # 【最高危优先】谐音辱骂词表：先于普通词库匹配，命中即直接处罚
+        # 这些是「难听词」的谐音写法，语义审核容易漏，必须本地硬拦。
+        # ============================================================
+        for _hom in 谐音辱骂词:
+            if _hom in text_norm:
+                matched_word = _hom
+                break
+        if matched_word:
+            print(f"[违禁词] 🚨 命中谐音辱骂词: {matched_word!r}（含义近似严重脏话）")
+        else:
+            # 只有没命中谐音词，才走普通词库匹配（谐音词优先级最高，不被覆盖）
+            for word in self.config["banned_words"]:
+                word = word.strip()
+                if not word:
+                    continue
+                if has_emoji(word):
+                    # Emoji / 符号词：对原文做精确包含匹配（也需 strip 过的 text）
+                    if word in text:
+                        matched_word = word
+                        break
+                else:
+                    word_norm = normalize(word)
+                    # 允许单字词（如 "滚"）命中；len>=1 即可
+                    if len(word_norm) >= 1 and word_norm in text_norm:
+                        matched_word = word
+                        break
 
         if not matched_word:
             return None
@@ -492,6 +519,11 @@ class BannedWordDetector:
         print(f"[违禁词] ⚠️ 群{group_id} 用户{user_id} 触发违禁词: {matched_word} "
               f"(禁言计数 {current_count}, 窗口累计 {total_strikes})")
 
+        # 是否属于谐音辱骂（用于提示语与违规记录备注）
+        _is_homophone = matched_word in 谐音辱骂词
+        if _is_homophone:
+            print(f"[违禁词] 🏷️ 本次违规类型：谐音辱骂（{matched_word!r} ≈ 严重脏话）")
+
         if should_mute:
             user_record["count"] = 0
             user_record["muted_at"] = now
@@ -499,9 +531,11 @@ class BannedWordDetector:
             print(f"[违禁词] 🔨 用户 {user_id} 达到 {self.config['mute_threshold']} 次，执行禁言")
 
         if should_blacklist:
+            _reason_word = (f"{matched_word}，谐音辱骂" if _is_homophone else matched_word)
             self.add_to_blacklist(
                 group_id, user_id,
-                reason=f"{self.config['blacklist_window_hours']}h 内违规 {total_strikes} 次（最后触发词：{matched_word}）",
+                reason=f"{self.config['blacklist_window_hours']}h 内违规 {total_strikes} 次"
+                       f"（最后触发词：{_reason_word}）",
                 is_global=False
             )
             user_record["total_strikes"] = 0
@@ -512,6 +546,7 @@ class BannedWordDetector:
 
         return {
             "matched_word": matched_word,
+            "is_homophone": _is_homophone,          # 是否谐音辱骂
             "count": current_count,
             "total_strikes": total_strikes,
             "should_mute": should_mute,
