@@ -5686,8 +5686,7 @@ class MessageHandler:
         role = await self.get_member_role_via_ws(group_id, int(user_id))
         return role in ["owner", "admin"]
     def _send_welcome_message(self, group_id: int, user_id: int, user_name: str,
-                              group_openid: str = None, user_openid: str = None,
-                              event_id: str = ""):
+                              group_openid: str = None, user_openid: str = None):
         """发送欢迎消息"""
         try:
             group_id_str = str(group_id)
@@ -5716,21 +5715,17 @@ class MessageHandler:
                 group_id=group_id
             )
             
-            # ===== 官方模式：有合法 event_id 走被动图文，没有则走主动纯文本 =====
+            # ===== 官方模式：单次主动消息欢迎（GROUP_MEMBER_ADD 无可用被动凭证）=====
             if hasattr(self, '_official_mode') and self._official_mode and group_openid:
                 async def _欢迎任务():
                     try:
-                        _ok = await 发送图文入群欢迎(
+                        await 发送图文入群欢迎(
                             str(group_openid), str(user_openid or user_id),
-                            自定义文案=(group_config.get("message") or None),
-                            event_id=event_id)
-                        if not _ok:
-                            print(f"[入群欢迎] 🔕 群{group_id} 欢迎未发出（无主动发言权限或已失败），不再重试")
+                            自定义文案=(group_config.get("message") or None))
                     except Exception as _e:
                         print(f"[入群欢迎] ❌ 欢迎任务异常: {_异常详情(_e)}")
                 asyncio.create_task(_欢迎任务())
-                print(f"[入群欢迎] 群{group_id} 已触发欢迎 {user_name}({user_id}) "
-                      f"event_id={event_id or '（无）'}")
+                print(f"[入群欢迎] 群{group_id} 已触发欢迎 {user_name}({user_id})")
                 return
             
             # 异步发送（官方模式带 openid，OneBot 模式用群号）
@@ -6010,9 +6005,8 @@ class MessageHandler:
             group_openid = data.get("_official_group_openid")
             user_openid = data.get("_official_user_openid")
             user_name = data.get("user_name", str(user_id))
-            # ===== 被动回复必需：纯 UUID 事件 id（无原始消息可回复）=====
+            # 防人机验证按钮回调需要事件 id；入群欢迎本身不使用任何被动凭证
             event_id = str(data.get("_official_event_id") or "").strip()
-            print(f"[入群欢迎] 🔑 event_id={event_id or '（缺失！将无法被动回复）'}")
 
             # ===== 🆕 黑名单检查 =====
             if hasattr(self, 'banned_word_detector') and self.banned_word_detector:
@@ -6045,8 +6039,7 @@ class MessageHandler:
                 return None
 
             # ===== 原有欢迎逻辑 =====
-            self._send_welcome_message(group_id, user_id, user_name, group_openid, user_openid,
-                                       event_id=event_id)
+            self._send_welcome_message(group_id, user_id, user_name, group_openid, user_openid)
             return None
         except Exception as e:
             print(f"[入群欢迎] 处理事件失败: {e}")
@@ -9056,7 +9049,12 @@ class MessageHandler:
 
             print(f"[权限] ✅ 入群欢迎 {'已开启' if _开_兜底 else '已关闭'}: 群={group_id} 操作者={user_id}")
             if _开_兜底:
-                return self._create_reply(message_type, user_id, group_id, "✅ 已开启本群入群欢迎")
+                return self._create_reply(message_type, user_id, group_id,
+                    "✅ 本群欢迎已开启！\n"
+                    "━━━━━━━━━━━━━━━━━━\n"
+                    "⚠️ 注意：QQ 官方 API 需要群主在【群机器人资料卡】中开启"
+                    "【允许主动在群聊内发言】开关，否则机器人无法发送欢迎图哦~\n"
+                    "━━━━━━━━━━━━━━━━━━")
             return self._create_reply(message_type, user_id, group_id, "✅ 已关闭本群入群欢迎")
 
         # ============================================================
@@ -10396,7 +10394,12 @@ class MessageHandler:
                 self.welcome_config["groups"][group_id_str] = {}
             self.welcome_config["groups"][group_id_str]["enabled"] = True
             self._save_welcome_config()
-            return self._create_reply(message_type, user_id, group_id, "✅ 本群入群欢迎已开启")
+            return self._create_reply(message_type, user_id, group_id,
+                "✅ 本群欢迎已开启！\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "⚠️ 注意：QQ 官方 API 需要群主在【群机器人资料卡】中开启"
+                "【允许主动在群聊内发言】开关，否则机器人无法发送欢迎图哦~\n"
+                "━━━━━━━━━━━━━━━━━━")
         
         # 关闭本群欢迎（群主/群管/管理员）
         if text_lower in ["!关闭欢迎", "！关闭欢迎"]:
@@ -16647,37 +16650,21 @@ async def 发送图文入群欢迎(群openid: str, 新人openid: str,
                        图片路径: str = None,
                        自定义文案: str = None,
                        附加提示: str = None,
-                       带验证按钮: bool = False,
-                        event_id: str = "") -> bool:
-    """入群欢迎（QQ 官方 API）——按是否有合法 event_id 二选一发送，无循环重试。
+                       带验证按钮: bool = False) -> bool:
+    """入群欢迎（QQ 官方 API）——单次发送《终末地》图文，失败即止。
 
-    分支：
-      ① 传入了合法 UUID event_id → 发**被动 Markdown** 图文欢迎
-         （<@openid> 语法仅 Markdown 支持；被动回复不占主动消息配额）
-      ② 无 event_id 或被动失败 → 发**一条主动纯文本**（不带 msg_id / event_id）
-         · 200       → 群主开了主动发言权限，保留
-         · 40034105  → 无权限，静默失败，不再重试
-         · 其他错误  → 记录日志后返回 False
+    【重要】GROUP_MEMBER_ADD 事件不提供可用的被动回复凭证，
+    所以这里只发**一条主动消息**（不带 msg_id / event_id），发一次就结束：
+      · 200       → 发送成功
+      · 40034105  → 本群未开启「允许主动在群聊内发言」，打印一行提示后中断
+      · 其他错误  → 打印一次错误后中断
+
+    不重试、不降级、不发本地端口请求。
 
     返回 True 表示发送成功。
     """
     import aiohttp as _aiohttp
     from datetime import datetime as _dt
-
-    # ---------- 欢迎文本 ----------
-    _进入时间 = _dt.now().strftime("%Y-%m-%d %H:%M:%S")
-    if 自定义文案:
-        _文本 = 自定义文案.replace("{新人}", "").replace("{时间}", _进入时间).strip()
-    else:
-        # 【修复】不带 <@openid>：主动消息不支持该语法，会显示成一串尖括号
-        _文本 = (
-            f"✨ 欢迎新朋友入驻！\n\n"
-            f"🕒 进入时间：{_进入时间}\n"
-            f"📜 请熟读群规，文明发言。\n"
-            f"☁️ 我是云朵，不要骂我，千万别试哦。"
-        )
-    if 附加提示:
-        _文本 += f"\n\n{附加提示}"
 
     if not 群openid:
         print("[入群欢迎] ❌ 缺少 group_openid，无法发送")
@@ -16691,43 +16678,21 @@ async def 发送图文入群欢迎(群openid: str, 新人openid: str,
     except Exception:
         pass
 
-    print(f"[入群欢迎] 📨 目标群={str(群openid)[:12]}... 新人={str(新人openid)[:12]}...")
+    # ---------- 欢迎文本 ----------
+    _进入时间 = _dt.now().strftime("%Y-%m-%d %H:%M:%S")
+    if 自定义文案:
+        _文本 = 自定义文案.replace("{新人}", "").replace("{时间}", _进入时间).strip()
+    else:
+        _文本 = (
+            f"✨ 欢迎新朋友入驻！\n\n"
+            f"🕒 进入时间：{_进入时间}\n"
+            f"📜 请熟读群规，文明发言。\n"
+            f"☁️ 我是云朵，不要骂我，千万别试哦。"
+        )
+    if 附加提示:
+        _文本 += f"\n\n{附加提示}"
 
-    # ============================================================
-    # 【分支 1】有合法 event_id → 走被动 Markdown 图文欢迎（不占主动消息配额）
-    # ============================================================
-    _eid = ""
-    if event_id:
-        try:
-            import official_bot_adapter as _oba_e
-            _eid = _oba_e._规范化event_id(event_id)
-        except Exception:
-            _eid = ""
-
-    if _eid:
-        _md = (f"✨ **欢迎新朋友** <@{新人openid}> **入驻！**\n\n"
-               f"🕒 进入时间：{_进入时间}\n"
-               f"📜 请熟读群规，文明发言。\n"
-               f"☁️ *我是云朵，不要骂我，千万别试哦。*")
-        if 附加提示:
-            _md += f"\n\n{附加提示}"
-        try:
-            import official_bot_adapter as _oba_md
-            _ok, _err = await _oba_md.send_group_markdown(
-                群openid, _md, None,
-                keyboard=(验证按钮组件 if 带验证按钮 else None),
-                event_id=_eid)
-            if _ok:
-                print(f"[入群欢迎] ✅ 已发送被动 Markdown 欢迎 (event_id={_eid})")
-                return True
-            print(f"[入群欢迎] ⚠️ 被动 Markdown 失败: {_err}")
-            # 只有「event_id 无效」才值得退到主动消息；其他错误也一并退，但只退一次
-        except Exception as _e:
-            print(f"[入群欢迎] ⚠️ 被动 Markdown 异常: {_异常详情(_e)}")
-
-    # ============================================================
-    # 【分支 2】无 event_id（或被动失败）→ 单次主动纯文本
-    # ============================================================
+    # ---------- 单次发送 ----------
     try:
         _token = ensure_token()
         if not _token:
@@ -16735,29 +16700,26 @@ async def 发送图文入群欢迎(群openid: str, 新人openid: str,
             return False
         _url = f"https://api.bot.qq.com/v2/groups/{群openid}/messages"
         _headers = {"Authorization": f"QQBot {_token}", "Content-Type": "application/json"}
-        _payload = {"msg_type": 0, "content": _文本}
-        print(f"[入群欢迎] 📤 发送主动文本（无 event_id）: {_文本[:60]!r}")
         async with _aiohttp.ClientSession() as _sess:
             async with _sess.post(
-                _url, json=_payload, headers=_headers,
+                _url, json={"msg_type": 0, "content": _文本}, headers=_headers,
                 timeout=_aiohttp.ClientTimeout(total=30, connect=15, sock_read=30)
             ) as _resp:
                 _body = await _resp.text()
                 if _resp.status == 200:
-                    print("[入群欢迎] ✅ 欢迎已发送（主动消息）")
+                    print(f"[入群欢迎] ✅ 已发送: 群={str(群openid)[:12]}... 新人={str(新人openid)[:12]}...")
                     return True
-                # 无权限发主动消息 → 静默失败，绝不重试
-                if "40034105" in _body or _resp.status == 403:
-                    print("[入群欢迎] 🔕 群主未开放主动发言权限（40034105），静默跳过")
+                # 无主动发言权限 → 一行提示，立刻中断
+                if "40034105" in _body:
+                    print("⚠️ 本群未开启主动发言权限，跳过欢迎")
                     return False
-                print(f"[入群欢迎] ❌ 发送失败: HTTP {_resp.status} - {_body[:200]}")
+                print(f"[入群欢迎] ❌ 发送失败: HTTP {_resp.status} - {_body[:150]}")
                 return False
     except asyncio.TimeoutError:
-        print("[入群欢迎] ⏱️ 发送超时（30s），放弃")
+        print("[入群欢迎] ⏱️ 发送超时（30s），跳过")
     except Exception as _e:
         print(f"[入群欢迎] ❌ 发送异常: {_异常详情(_e)}")
     return False
-
 
 # ==================== 【安全气囊】发送前最终防线 ====================
 安全气囊拒绝话术 = "你好，这个问题暂时无法回答，让我们换个话题聊聊吧。"
@@ -18557,76 +18519,9 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                                 try:
                                     _d = data.get("d", {}) or {}
 
-                                    # ============================================================
-                                    # 【诊断】把 GROUP_MEMBER_ADD 的 d 字典完整打印出来
-                                    # ============================================================
-                                    print("=" * 70)
-                                    print(f"入群事件 d 字段完整键值: {list(_d.keys())}")
-                                    print(f"入群事件 d 字段完整内容: {_d}")
-                                    print(f"入群事件顶层键值: {list(data.keys())}")
-                                    print(f"入群事件顶层 id: {data.get('id')!r}  t={data.get('t')!r}")
-                                    # 递归查找所有疑似 id 的字段
-                                    _id_hits = []
-                                    def _扫id(obj, path="d"):
-                                        try:
-                                            if isinstance(obj, dict):
-                                                for _kk, _vv in obj.items():
-                                                    _p = f"{path}.{_kk}"
-                                                    if str(_kk).lower() in ("id", "msg_id", "event_id",
-                                                                            "message_id", "msgid", "eventid"):
-                                                        _id_hits.append((_p, _vv))
-                                                    _扫id(_vv, _p)
-                                            elif isinstance(obj, list):
-                                                for _ii, _vv in enumerate(obj):
-                                                    _扫id(_vv, f"{path}[{_ii}]")
-                                        except Exception:
-                                            pass
-                                    _扫id(_d)
-                                    if _id_hits:
-                                        for _pth, _val in _id_hits:
-                                            print(f"🔎 发现 id 字段: {_pth} = {_val!r}")
-                                    else:
-                                        print("🔎 d 内未发现任何 id / msg_id / event_id 字段")
-                                    print("=" * 70)
 
                                     _goid = _d.get("group_openid", "") or _d.get("group_id", "")
                                     _mid = _d.get("member_openid", "") or (_d.get("author", {}) or {}).get("id", "")
-                                    # ===== 提取事件 id：优先内层 d.id（官方真实 UUID）=====
-                                    # 【修复 40034025 event_id无效】
-                                    #   · 官方 event_id 必须是事件体里的纯 UUID
-                                    #   · 顶层 data.id 形如 "GROUP_MEMBER_ADD:<uuid>"，是拼接出来的，直接发会被腾讯拒
-                                    #   · 内层 _d.id 才是官方原始 UUID，优先用它
-                                    import re as _re_evt
-                                    _UUID_RE = _re_evt.compile(
-                                        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
-                                        r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
-
-                                    def _取UUID(_v):
-                                        """从任意值里抠出第一个合法 UUID，抠不到返回空串。"""
-                                        _s = str(_v or "").strip()
-                                        if _UUID_RE.fullmatch(_s):
-                                            return _s
-                                        _m = _UUID_RE.search(_s)
-                                        return _m.group(0) if _m else ""
-
-                                    _raw_evt_id = str(data.get("id", "") or "")
-                                    _inner_evt_id = str((_d or {}).get("id", "") or "")
-                                    # 候选优先顺序：内层 d.id → 内层任意 id 字段 → 顶层 id
-                                    _evt_uuid = _取UUID(_inner_evt_id)
-                                    if not _evt_uuid:
-                                        for _pth, _val in _id_hits:
-                                            _cand = _取UUID(_val)
-                                            if _cand:
-                                                _evt_uuid = _cand
-                                                print(f"[适配器] 🔑 采用备选 id 字段 {_pth}={_val!r}")
-                                                break
-                                    if not _evt_uuid:
-                                        _evt_uuid = _取UUID(_raw_evt_id)
-                                    print(f"[适配器] 🔑 入群事件 event_id: 顶层={_raw_evt_id!r} "
-                                          f"内层={_inner_evt_id!r} → 采用={_evt_uuid or '（无合法UUID）'}")
-                                    if not _evt_uuid:
-                                        print("[适配器] ⚠️ GROUP_MEMBER_ADD 无可用的被动回复凭证，"
-                                              "欢迎将走主动消息（无 event_id）")
                                     if _goid and _mid:
                                         _fg = openid_to_int(_goid)
                                         _fu = openid_to_int(_mid)
