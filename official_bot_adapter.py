@@ -838,22 +838,62 @@ async def upload_file_official_group(group_openid: str, file_data: bytes, filena
 #   · >= 5MB → 分片上传（upload_prepare → PUT 分片 → part_finish → /files 合并）
 _VIDEO_SMALL_LIMIT = 5 * 1024 * 1024  # 5MB
 
-async def upload_video_official_group(group_openid: str, video_data: bytes, filename: str = "video.mp4"):
-    """群聊上传视频，返回 file_info。小文件直接传，大文件分片传。"""
-    token = ensure_token()
-    if not token:
-        print("[官方适配] ❌ 视频上传失败：无有效 Token")
-        return None
-    file_size = len(video_data)
-    file_md5 = calc_md5(video_data)
-    print(f"[官方适配] 📤 视频上传: {filename} ({file_size} bytes) 模式={'直接' if file_size < _VIDEO_SMALL_LIMIT else '分片'}")
+async def upload_video_official_group(group_openid: str, video_data: bytes, filename: str = "video.mp4",
+                                      retries: int = 3):
+    """群聊上传视频，返回 file_info。小文件直接传，大文件分片传。
 
-    if file_size < _VIDEO_SMALL_LIMIT:
-        # ===== < 5MB：直接上传二进制 =====
-        return await _upload_video_direct(group_openid, video_data, filename)
-    else:
-        # ===== >= 5MB：分片上传 =====
-        return await _upload_video_chunked(group_openid, video_data, filename)
+    【自动重试】官方上传偶发失败（超时 / 空 file_info / 5xx），默认最多试 3 次：
+      · 每次失败等待递增退避（2s → 4s）
+      · 每次重试前刷新 Token（长视频上传耗时长，Token 可能临期）
+      · 全部失败返回 None，绝不抛出
+    """
+    if not video_data:
+        print("[官方适配] ❌ 视频上传失败：数据为空")
+        return None
+    _g = str(group_openid or "")
+    if not _g:
+        print("[官方适配] ❌ 视频上传失败：缺少 group_openid")
+        return None
+
+    file_size = len(video_data)
+    _mode = "直接" if file_size < _VIDEO_SMALL_LIMIT else "分片"
+    print(f"[官方适配] 📤 视频上传: {filename} ({file_size} bytes) 模式={_mode}")
+
+    _n = max(1, int(retries or 1))
+    for _try in range(1, _n + 1):
+        try:
+            # 每次尝试前确保 Token 有效（上传耗时长，可能临期）
+            token = ensure_token()
+            if not token:
+                print(f"[官方适配] ❌ 视频上传第{_try}次：无有效 Token")
+            elif _mode == "直接":
+                _fi = await _upload_video_direct(_g, video_data, filename)
+                if _fi:
+                    if _try > 1:
+                        print(f"[官方适配] ✅ 视频上传成功（第{_try}次尝试）")
+                    return _fi
+                print(f"[官方适配] ⚠️ 视频直接上传第{_try}次未拿到 file_info")
+            else:
+                _fi = await _upload_video_chunked(_g, video_data, filename)
+                if _fi:
+                    if _try > 1:
+                        print(f"[官方适配] ✅ 视频上传成功（第{_try}次尝试）")
+                    return _fi
+                print(f"[官方适配] ⚠️ 视频分片上传第{_try}次未拿到 file_info")
+        except Exception as e:
+            print(f"[官方适配] ❌ 视频上传第{_try}次异常: {type(e).__name__}: {e}")
+
+        if _try < _n:
+            _wait = 2 * _try
+            print(f"[官方适配] 🔄 {_wait}s 后重试视频上传（{_try}/{_n}）")
+            try:
+                await asyncio.sleep(_wait)
+            except Exception:
+                pass
+
+    print(f"[官方适配] ❌ 视频上传最终失败（已重试 {_n} 次）: {filename}")
+    return None
+
 
 async def _upload_video_direct(group_openid: str, video_data: bytes, filename: str):
     """直接上传（<5MB）：POST /files，file_type=2 + file_data(base64 二进制)"""
@@ -877,7 +917,8 @@ async def _upload_video_direct(group_openid: str, video_data: bytes, filename: s
         }
         print(f"[官方适配] 📤 视频直接上传: url={files_url} size={file_size}")
         async with aiohttp.ClientSession() as session:
-            async with session.post(files_url, json=payload, headers=headers, timeout=60) as resp:
+            async with session.post(files_url, json=payload, headers=headers,
+                                    timeout=aiohttp.ClientTimeout(total=120, connect=15)) as resp:
                 resp_body = await resp.text()
                 if resp.status == 200:
                     data = await resp.json()

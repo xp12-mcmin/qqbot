@@ -13003,7 +13003,21 @@ class MessageHandler:
                 if is_official and _g_open:
                     _ok = await 发送视频(_g_open, _orig_mid, mp4_path, str(title), str(user_id))
                     if not _ok:
-                        print(f"[B站视频] ❌ 官方发送视频失败，保留本地文件 {mp4_path}")
+                        print(f"[B站视频] ❌ 官方发送视频失败（上传已内部重试3次），降级发链接: {mp4_path}")
+                        # 【兜底】视频实在发不出去，至少把链接给用户，别让人干等
+                        try:
+                            _seq_fb, _ = await _oba.分配msg_seq(_orig_mid) if _orig_mid else (None, [])
+                            _fb_txt = (f"❌ 《{str(title)[:30]}》视频发送失败（文件过大或网络异常）\n"
+                                       f"🎬 可前往B站观看：\nhttps://www.bilibili.com/video/{bvid}")
+                            if _orig_mid and _seq_fb:
+                                await _oba.发送群消息_显式seq(
+                                    _g_open, _orig_mid, _seq_fb, msg_type=0, content=_fb_txt)
+                            elif _g_open:
+                                await _oba.send_message_official(_fb_txt, group_openid=_g_open)
+                            print("[B站视频] ✅ 已发送降级链接提示")
+                        except Exception as _e_fb:
+                            print(f"[B站视频] ⚠️ 降级链接发送失败: {_异常详情(_e_fb)}")
+                        print(f"[B站视频] 📁 本地文件已保留: {mp4_path}")
                 else:
                     # ===== OneBot 模式：发到 127.0.0.1:3000 =====
                     import aiohttp
