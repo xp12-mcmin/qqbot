@@ -688,25 +688,33 @@ async function load(){
   if(autoScroll) box.scrollTop=0;
   if(gid==='') loadGroups();
 }
-function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
 function imgSrc(u,localPath){
   // 本地化图片优先走 /api/image（url 带时效签名会裂图）；否则用远端 url
   if(localPath) return '/api/image?sid='+encodeURIComponent(sid)+'&p='+encodeURIComponent(localPath);
   return u;
 }
+// 图片加载失败回退远端 url（防无限重试）；data-fb 存回退地址，onerror 无内联引号，规避 JS 转义问题
+function imgFail(el){
+  if(el.dataset.f) return;
+  el.dataset.f='1';
+  el.onerror=null;
+  el.src=el.dataset.fb;
+}
 function renderMsg(m){
   const local=(m.local_paths||[]);
-  const imgs=(m.images||[]).map((u,i)=>'<img src="'+esc(imgSrc(u,local[i]))+'" loading="lazy" onerror="this.src=\''+esc(u)+'\'">').join('');
+  const imgs=(m.images||[]).map((u,i)=>'<img src="'+esc(imgSrc(u,local[i]))+'" data-fb="'+esc(u)+'" loading="lazy" onerror="imgFail(this)">').join('');
   const recTag=m.recalled?'<span class="rec-tag">[已撤回]</span>':'';
   const mid=esc(m.member_openid||m.user_id||'');
   return '<div class="msg'+(m.recalled?' recalled':'')+'"><div class="head"><span><span class="nick">'+esc(m.nickname)+'</span>('+esc(m.user_id)+')</span><span>群 '+esc(m.group_id)+' · '+esc(m.time)+'</span></div>'+
     '<div class="t">'+esc(m.text)+'</div>'+(imgs?'<div class="imgs">'+imgs+'</div>':'')+
     '<div class="meta">'+recTag+'<span>ID: '+esc(m.msg_id)+'</span>'+
-    '<button class="btn-red" onclick="recall('+esc(m.group_id)+','+esc(m.msg_id)+',this)">撤回</button>'+
-    '<input class="dur-input" id="dur-'+esc(m.msg_id)+'" value="10min" title="禁言时长，支持 s/m/h/d 如 30s 5m 2h 1d">'+
-    '<button class="btn-red" onclick="mute('+esc(m.group_id)+',\''+mid+'\','+esc(m.msg_id)+',this)">禁言</button></div></div>';
+    '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+esc(m.msg_id)+'" onclick="recall(this)">撤回</button>'+
+    '<input class="dur-input" data-gid="'+esc(m.group_id)+'" data-mid="'+esc(m.msg_id)+'" value="10min" title="禁言时长，支持 s/m/h/d 如 30s 5m 2h 1d">'+
+    '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+mid+'" data-msgid="'+esc(m.msg_id)+'" onclick="mute(this)">禁言</button></div></div>';
 }
-async function recall(gid,mid,btn){
+async function recall(btn){
+  const gid=btn.dataset.gid, mid=btn.dataset.mid;
   if(!mid){alert('该消息无ID');return;}
   if(!confirm('确认撤回？'))return;
   btn.disabled=true;btn.textContent='撤回中...';
@@ -719,9 +727,11 @@ function adminLabel(){
   // 透传管理员身份：当前登录会话即管理员，可取会话标识
   return localStorage.getItem('wp_admin')||('web-admin#'+String(sid).slice(0,6));
 }
-async function mute(gid,mid,msgId,btn){
+async function mute(btn){
+  const gid=btn.dataset.gid, mid=btn.dataset.mid, msgId=btn.dataset.msgid;
   if(!mid){alert('无法确定成员 OpenID（可能是私聊或历史消息），禁言失败');return;}
-  const dur=document.getElementById('dur-'+msgId).value.trim();
+  const durEl=document.querySelector('.dur-input[data-mid="'+msgId+'"]');
+  const dur=(durEl?durEl.value:'').trim();
   if(!dur){alert('请输入禁言时长');return;}
   if(!confirm('确认禁言该用户 '+dur+' ？'))return;
   btn.disabled=true;btn.textContent='禁言中...';
