@@ -19684,15 +19684,23 @@ async def official_bot_main(handler):
             except Exception:
                 return ""
         # 网页禁言回调：带重试 + 监控记录，复用主程序官方禁言方法
-        async def _wp_mute_fn(goid, mid, seconds):
+        async def _wp_mute_fn(goid, mid, seconds, admin=""):
             try:
+                print(f"[中控台] 👮 网页禁言: 操作者={admin or '未知'} 时长={seconds}s")
                 return await handler._official_mute_with_retry(goid, mid, seconds)
             except Exception as e:
                 print(f"[中控台] ⚠️ 网页禁言失败: {_异常详情(e)}")
                 return False, _异常详情(e)
+        def _wp_recall_fn(goid, mid, admin=""):
+            try:
+                print(f"[中控台] 👮 网页撤回: 操作者={admin or '未知'}")
+                return delete_official_group_message(goid, mid)
+            except Exception as e:
+                print(f"[中控台] ⚠️ 网页撤回失败: {_异常详情(e)}")
+                return False, _异常详情(e)
         web_panel.start(
             _wp_loop,
-            recall_fn=lambda goid, mid: delete_official_group_message(goid, mid),
+            recall_fn=_wp_recall_fn,
             send_fn=lambda text, group_openid=None: send_message_official(text, group_openid=group_openid),
             group_openid_resolver=_wp_group_openid,
             mute_fn=_wp_mute_fn,

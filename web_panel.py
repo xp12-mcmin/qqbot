@@ -186,14 +186,24 @@ def _store_message(onebot: dict):
                         images.append(u)
                 elif isinstance(a, str):
                     images.append(a)
+        # ===== 本地化图片：官方附件已被适配器同步下载到本地（.qq-images），
+        # url 带时效签名会过期裂图，前端优先用本地路径经 /api/image 展示 =====
+        local_paths = []
+        _lp = onebot.get("_local_image_paths") or []
+        if isinstance(_lp, list):
+            for _p in _lp:
+                if isinstance(_p, str) and _p.strip():
+                    local_paths.append(_p)
         entry = {
             "time": time.strftime("%H:%M:%S"),
             "group_id": str(onebot.get("group_id", "")),
             "group_openid": onebot.get("_official_group_openid", ""),
             "user_id": str(onebot.get("user_id", "")),
+            "member_openid": str(onebot.get("_official_user_openid") or ""),
             "nickname": str(sender.get("nickname") or sender.get("card") or onebot.get("user_id", "")),
             "text": text[:2000],
             "images": images[:6],
+            "local_paths": local_paths[:6],
             "videos": videos[:3],
             # 撤回必须用官方真实 msg_id（ROBOT1.0_...），不能用 OneBot message_id/假QQ
             "msg_id": str(onebot.get("_official_msg_id") or onebot.get("message_id") or ""),
@@ -244,6 +254,15 @@ def _resolve_group_openid(group_id: str):
                 return v
         except Exception:
             pass
+    # 兜底1：直接查适配器群映射表
+    try:
+        import official_bot_adapter as _oba
+        _g = str(group_id)
+        _gid = _oba.group_id_map.get(_g) or _oba.group_id_map.get(str(int(group_id))) if _g else ""
+        if _gid:
+            return _gid
+    except Exception:
+        pass
     with _lock:
         for m in reversed(_msgs):
             if m["group_id"] == str(group_id) and m["group_openid"]:
@@ -251,7 +270,30 @@ def _resolve_group_openid(group_id: str):
     return ""
 
 
-def do_recall(group_id: str, msg_id: str):
+def _resolve_member_openid(user_or_openid: str) -> str:
+    """把数字 user_id（假QQ）反查成官方 member_openid；传入的已是 openid 则原样返回。"""
+    _v = str(user_or_openid or "")
+    if not _v:
+        return ""
+    # 已是 openid（长串含大写/ROBOT），直接返回
+    if _v.isdigit():
+        try:
+            import official_bot_adapter as _oba
+            _u = (_oba.user_id_map or {}).get(_v, "")
+            if _u:
+                return _u
+        except Exception:
+            pass
+        # 兜底：从缓存里反查
+        with _lock:
+            for _m in reversed(_msgs):
+                if _m["user_id"] == _v and _m.get("member_openid"):
+                    return _m["member_openid"]
+        return ""
+    return _v
+
+
+def do_recall(group_id: str, msg_id: str, admin: str = ""):
     if not msg_id:
         return False, "缺少消息 ID"
     goid = _resolve_group_openid(group_id)
@@ -259,21 +301,40 @@ def do_recall(group_id: str, msg_id: str):
         return False, "无法解析群 OpenID"
     if _recall_fn is None:
         return False, "撤回回调未注册"
-    return _run_coro(_recall_fn(goid, msg_id))
+    return _run_coro(_recall_fn(goid, msg_id, admin))
 
 
-def do_mute(group_id: str, member_id: str, seconds: int):
-    """网页禁言：调主程序注册的禁言回调。member_id 为官方 member_openid。"""
+def do_mute(group_id: str, member_id: str, duration_text: str = "", admin: str = ""):
+    """网页禁言：member_id 可为数字假QQ或官方 member_openid；时长用多单位文本（s/m/h/d）。
+    复用主程序 mute_monitor.解析时长文本 解析，时长不得写死。"""
     if not member_id:
         return False, "缺少成员 ID"
-    if not seconds or seconds <= 0:
-        return False, "禁言时长必须大于0"
+    mid = _resolve_member_openid(member_id)
+    if not mid:
+        return False, "无法解析成员 OpenID，禁言失败"
+    # ===== 解析时长（支持 30s / 5m / 2h / 1d / 30min / 1天 等组合） =====
+    _txt = str(duration_text or "").strip()
+    if not _txt:
+        return False, "请输入禁言时长，如 30s / 5m / 2h / 1d"
+    try:
+        import mute_monitor
+        seconds, _err = mute_monitor.解析时长文本(_txt)
+    except Exception:
+        return False, "时长解析模块不可用"
+    if seconds is None:
+        return False, _err or "时长格式错误"
     goid = _resolve_group_openid(group_id)
     if not goid:
         return False, "无法解析群 OpenID"
     if _mute_fn is None:
         return False, "禁言回调未注册"
-    return _run_coro(_mute_fn(goid, member_id, seconds))
+    _r = _run_coro(_mute_fn(goid, mid, seconds, admin))
+    # 回调可能返回 (ok, err) 元组或裸布尔，统一规整成 (ok, err)
+    if isinstance(_r, tuple):
+        if len(_r) >= 2:
+            return bool(_r[0]), _r[1]
+        return bool(_r[0]), ""
+    return bool(_r), ("禁言成功" if _r else "禁言失败")
 
 
 def do_send(group_id: str, text: str):
@@ -318,6 +379,51 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return {}
 
+    def _serve_local_image(self, rel: str):
+        """把本地图片文件安全地返回给前端（防目录穿越）。rel 可为相对 .qq-images 的路径或绝对路径。"""
+        try:
+            if not rel:
+                self._send_json({"ok": False, "error": "bad path"}, 400)
+                return
+            root = os.path.dirname(os.path.abspath(__file__))
+            base = os.path.abspath(os.path.join(root, ".qq-images"))
+            # 归一化：绝对路径时剥离 .qq-images 前缀（base 与 rel 统一转正斜杠比较）
+            _norm = rel.replace("\\", "/")
+            _base = base.replace("\\", "/")
+            if _norm.lower().startswith((_base + "/").lower()):
+                rel = _norm[len(_base) + 1:]
+            elif _norm.lower().startswith(".qq-images/"):
+                rel = _norm[len(".qq-images/"):]
+            rel = rel.replace("\\", "/")
+            if not rel or ".." in rel or rel.startswith("/") or ":" in rel:
+                self._send_json({"ok": False, "error": "bad path"}, 400)
+                return
+            target = os.path.abspath(os.path.join(base, rel))
+            if os.path.commonpath([base, target]) != base:
+                self._send_json({"ok": False, "error": "bad path"}, 400)
+                return
+            if not os.path.isfile(target):
+                self._send_json({"ok": False, "error": "not found"}, 404)
+                return
+            ext = os.path.splitext(target)[1].lower()
+            _ct = {
+                ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
+            }.get(ext, "application/octet-stream")
+            with open(target, "rb") as f:
+                data = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", _ct)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(data)
+        except Exception:
+            try:
+                self._send_json({"ok": False, "error": "read error"}, 500)
+            except Exception:
+                pass
+
     # ---------- GET ----------
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -352,6 +458,10 @@ class Handler(BaseHTTPRequestHandler):
             with _lock:
                 groups = sorted({m["group_id"] for m in _msgs if m["group_id"]})
             self._send_json({"ok": True, "groups": groups})
+        elif path == "/api/image":
+            # 本地化图片展示：把 .qq-images/本机图片路径安全地返回给前端（防目录穿越）
+            _p = query.get("p", [""])[0] if query.get("p") else ""
+            self._serve_local_image(_p)
         else:
             self._send_json({"ok": False, "error": "not found"}, 404)
 
@@ -400,7 +510,13 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": "未登录"}, 401)
             return
         if path == "/api/recall":
-            ok, err = do_recall(str(body.get("group_id", "")), str(body.get("msg_id", "")))
+            _admin = str(body.get("admin", "") or "")
+            ok, err = do_recall(str(body.get("group_id", "")), str(body.get("msg_id", "")), _admin)
+            self._send_json({"ok": ok, "error": err})
+        elif path == "/api/mute":
+            _admin = str(body.get("admin", "") or "")
+            _dur = str(body.get("duration", "") or body.get("duration_text", "") or "")
+            ok, err = do_mute(str(body.get("group_id", "")), str(body.get("member_id", "")), _dur, _admin)
             self._send_json({"ok": ok, "error": err})
         elif path == "/api/send":
             ok, err = do_send(str(body.get("group_id", "")), str(body.get("text", "")))
@@ -418,6 +534,9 @@ def start(loop=None, recall_fn=None, send_fn=None, group_openid_resolver=None, m
         return
     if loop:
         register_handlers(loop, recall_fn, send_fn, group_openid_resolver)
+        # register_handlers 未接收 mute_fn，这里补设禁言回调
+        global _mute_fn
+        _mute_fn = mute_fn
 
     def _run_server():
         try:
@@ -476,6 +595,7 @@ button:hover{border-color:var(--accent);color:var(--accent)}
 .msg .imgs{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}
 .msg .imgs img{max-width:120px;max-height:120px;border-radius:6px;border:1px solid var(--border)}
 .msg .meta{margin-top:6px;font-size:11px;color:var(--muted);display:flex;gap:10px;align-items:center}
+.dur-input{width:64px;padding:2px 6px;font-size:11px;background:var(--bg);border:1px solid var(--border);color:var(--fg);border-radius:4px}
 .msg.recalled{opacity:.5}
 .empty{color:var(--muted);text-align:center;padding:40px 0}
 </style>
@@ -559,39 +679,56 @@ async function load(){
   const q=document.getElementById('q').value.trim(), gid=document.getElementById('gid').value;
   const r=await api('/api/messages?limit=200&group='+encodeURIComponent(gid)+'&q='+encodeURIComponent(q));
   if(!r.ok){ if(r.error==='未登录'){ location.reload(); return; } document.getElementById('msgs').innerHTML='<div class="empty">加载失败</div>'; return; }
-  const msgs=r.messages||[], box=document.getElementById('msgs'), atBottom=box.scrollHeight-box.scrollTop-box.clientHeight<60;
-  if(!msgs.length) box.innerHTML='<div class="empty">暂无消息</div>';
-  else box.innerHTML=msgs.map(renderMsg).join('');
-  document.getElementById('stats').textContent='显示 '+msgs.length+' 条';
-  if(autoScroll&&atBottom) box.scrollTop=box.scrollHeight;
+  const msgs=r.messages||[], box=document.getElementById('msgs');
+  // 倒序：最新消息在最上面，新消息自动滚到顶部
+  const rev=msgs.slice().reverse();
+  if(!rev.length) box.innerHTML='<div class="empty">暂无消息</div>';
+  else box.innerHTML=rev.map(renderMsg).join('');
+  document.getElementById('stats').textContent='显示 '+msgs.length+' 条（最新在上）';
+  if(autoScroll) box.scrollTop=0;
   if(gid==='') loadGroups();
 }
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function imgSrc(u,localPath){
+  // 本地化图片优先走 /api/image（url 带时效签名会裂图）；否则用远端 url
+  if(localPath) return '/api/image?sid='+encodeURIComponent(sid)+'&p='+encodeURIComponent(localPath);
+  return u;
+}
 function renderMsg(m){
-  const imgs=(m.images||[]).map(u=>'<img src="'+esc(u)+'" loading="lazy">').join('');
+  const local=(m.local_paths||[]);
+  const imgs=(m.images||[]).map((u,i)=>'<img src="'+esc(imgSrc(u,local[i]))+'" loading="lazy" onerror="this.src=\''+esc(u)+'\'">').join('');
   const recTag=m.recalled?'<span class="rec-tag">[已撤回]</span>':'';
+  const mid=esc(m.member_openid||m.user_id||'');
   return '<div class="msg'+(m.recalled?' recalled':'')+'"><div class="head"><span><span class="nick">'+esc(m.nickname)+'</span>('+esc(m.user_id)+')</span><span>群 '+esc(m.group_id)+' · '+esc(m.time)+'</span></div>'+
     '<div class="t">'+esc(m.text)+'</div>'+(imgs?'<div class="imgs">'+imgs+'</div>':'')+
     '<div class="meta">'+recTag+'<span>ID: '+esc(m.msg_id)+'</span>'+
-    '<button class="btn-red" onclick="recall('+esc(m.group_id)+','+esc(m.msg_id)+',this)">撤回</button>'+'<button class="btn-red" onclick="mute('+esc(m.group_id)+','+esc(m.msg_id)+',this)">禁言1小时</button></div></div>';
+    '<button class="btn-red" onclick="recall('+esc(m.group_id)+','+esc(m.msg_id)+',this)">撤回</button>'+
+    '<input class="dur-input" id="dur-'+esc(m.msg_id)+'" value="10min" title="禁言时长，支持 s/m/h/d 如 30s 5m 2h 1d">'+
+    '<button class="btn-red" onclick="mute('+esc(m.group_id)+',\''+mid+'\','+esc(m.msg_id)+',this)">禁言</button></div></div>';
 }
 async function recall(gid,mid,btn){
   if(!mid){alert('该消息无ID');return;}
   if(!confirm('确认撤回？'))return;
   btn.disabled=true;btn.textContent='撤回中...';
-  const r=await api('/api/recall',{method:'POST',body:JSON.stringify({group_id:gid,msg_id:mid})});
+  const r=await api('/api/recall',{method:'POST',body:JSON.stringify({group_id:gid,msg_id:mid,admin:adminLabel()})});
   btn.disabled=false;btn.textContent='撤回';
   if(r.ok)btn.parentElement.innerHTML='<span class="rec-tag">已撤回</span>';
-  else alert('失败：'+(r.error||'未知'));
+  else alert('撤回失败：'+(r.error||'未知'));
 }
-async function mute(gid,mid,btn){
-  if(!mid){alert('该消息无ID');return;}
-  if(!confirm('确认禁言该用户1小时？'))return;
+function adminLabel(){
+  // 透传管理员身份：当前登录会话即管理员，可取会话标识
+  return localStorage.getItem('wp_admin')||('web-admin#'+String(sid).slice(0,6));
+}
+async function mute(gid,mid,msgId,btn){
+  if(!mid){alert('无法确定成员 OpenID（可能是私聊或历史消息），禁言失败');return;}
+  const dur=document.getElementById('dur-'+msgId).value.trim();
+  if(!dur){alert('请输入禁言时长');return;}
+  if(!confirm('确认禁言该用户 '+dur+' ？'))return;
   btn.disabled=true;btn.textContent='禁言中...';
-  const r=await api('/api/mute',{method:'POST',body:JSON.stringify({group_id:gid,member_id:mid,seconds:3600})});
-  btn.disabled=false;btn.textContent='禁言1小时';
-  if(r.ok)alert('已禁言该用户1小时');
-  else alert('失败：'+(r.error||'未知'));
+  const r=await api('/api/mute',{method:'POST',body:JSON.stringify({group_id:gid,member_id:mid,duration:dur,admin:adminLabel()})});
+  btn.disabled=false;btn.textContent='禁言';
+  if(r.ok)alert('已禁言 '+dur);
+  else alert('禁言失败：'+(r.error||'未知'));
 }
 async function loadGroups(){
   const r=await api('/api/groups');
