@@ -18578,7 +18578,8 @@ async def _封面失败提示(群openid: str, msg_id: str, 当前seq: int) -> No
         print(f"[点歌] ⚠️ 封面失败提示异常: {_异常详情(_e)}")
 
 async def _send_message_official_impl(message: str, user_openid=None, group_openid=None, official_msg_id=None,
-                                channel_id=None, markdown=None, bypass_check: bool = False):
+                                channel_id=None, markdown=None, bypass_check: bool = False,
+                                at_openids=None):
     """发送官方消息 - 支持纯文本、图片、语音
     channel_id: 可选，频道（Guild）场景传入，用于路由到频道发送接口
     markdown: 可选，频道场景传入 Markdown 内容（msg_type:2），优先于纯文本
@@ -18853,6 +18854,12 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
             _real = _v
         if _real and _real not in _at_openids:
             _at_openids.append(_real)
+    # 补充网页"@人"传入的额外 at_openids（文本里显示 @昵称，openid 单独传）
+    if at_openids:
+        for _ao in at_openids:
+            _ao = str(_ao or "").strip()
+            if _ao and _ao not in _at_openids:
+                _at_openids.append(_ao)
     # ② 去掉 content 里的 [CQ:at] 老格式（避免截断成 @cp=xxx），保留其它文本
     clean_message = _re.sub(r'\[CQ:at,qq=[^\]]+\]', '', message)
     clean_message = _re.sub(r'<@[^>]+>', '', clean_message)
@@ -18939,13 +18946,14 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
 
 
 async def send_message_official(message: str, user_openid=None, group_openid=None, official_msg_id=None,
-                                channel_id=None, markdown=None, bypass_check: bool = False):
+                                channel_id=None, markdown=None, bypass_check: bool = False,
+                                at_openids=None):
     """统一发送入口（兼容所有历史调用）：发送成功后把机器人自己发的群消息写入网页缓存。
     群消息发送成功 → web_panel.push_bot_message(...)；失败不记录。"""
     _ok = await _send_message_official_impl(
         message, user_openid=user_openid, group_openid=group_openid,
         official_msg_id=official_msg_id, channel_id=channel_id, markdown=markdown,
-        bypass_check=bypass_check)
+        bypass_check=bypass_check, at_openids=at_openids)
     if _ok and group_openid:
         try:
             import web_panel

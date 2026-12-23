@@ -720,7 +720,7 @@ def do_mute(group_id: str, member_id: str, duration_text: str = "", admin: str =
     return _ok, (_err or ("禁言成功" if _ok else "禁言失败"))
 
 
-def do_send(group_id_or_openid: str, text: str):
+def do_send(group_id_or_openid: str, text: str, at_openids=None):
     if not text or not text.strip():
         return False, "发送内容为空"
     # group_id_or_openid 可为数字假群号 或 真实 group_openid
@@ -735,7 +735,18 @@ def do_send(group_id_or_openid: str, text: str):
         return False, "无法解析群 OpenID"
     if _send_fn is None:
         return False, "发送回调未注册"
-    _r = _run_coro(_send_fn(text, group_openid=goid))
+    # at_openids：额外 @ 的成员 openid 列表（配合文本中的 @昵称）
+    _ats = []
+    if isinstance(at_openids, (list, tuple)):
+        for _a in at_openids:
+            _ao = str(_a or "").strip()
+            if _ao:
+                _ats.append(_ao)
+    try:
+        _r = _run_coro(_send_fn(text, group_openid=goid, at_openids=_ats))
+    except TypeError:
+        # 旧回调签名不支持 at_openids → 降级只发文本
+        _r = _run_coro(_send_fn(text, group_openid=goid))
     # 规整 (ok, err)
     if isinstance(_r, tuple):
         _ok, _err = (bool(_r[0]), _r[1]) if len(_r) >= 2 else (bool(_r[0]), "")
@@ -938,7 +949,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": ok, "error": err})
         elif path == "/api/send":
             _gt = str(body.get("group_openid", "") or body.get("group_id", "") or "")
-            ok, err = do_send(_gt, str(body.get("text", "")))
+            _at = body.get("at_openids") or body.get("mentions") or []
+            ok, err = do_send(_gt, str(body.get("text", "")), at_openids=_at)
             self._send_json({"ok": ok, "error": err})
         else:
             self._send_json({"ok": False, "error": "not found"}, 404)
@@ -1290,12 +1302,17 @@ function renderMsg(m){
   const recallBtn=canRecall
     ? '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+esc(m.msg_id)+'" onclick="recall(this)">撤回</button>'
     : '<button class="btn-red" disabled title="历史记录缺少 OpenID">撤回</button>';
+  // @人按钮：把该发送者插入到"指定群发消息"输入框
+  const atBtn=(m.is_bot||!mid)
+    ? '<button class="btn" disabled title="'+(m.is_bot?'不能@机器人自己':'缺少 OpenID，无法@')+'">@</button>'
+    : '<button class="btn" data-nick="'+esc(m.nickname)+'" data-oid="'+esc(mid)+'" onclick="atMember(this)">@</button>';
   // 初始禁言徽标（若该发送者当前在禁言中）
   const mRec=mid?muteInfo[mid]:null;
   const initMuteBadge=(mRec && mRec.remaining>0)?'<span class="mute-badge">🔇 禁言中 '+mRec.remaining+'s</span>':'';
   return '<div class="msg'+(m.recalled?' recalled':'')+'" data-msgid="'+esc(m.msg_id)+'" data-member="'+esc(mid)+'"><div class="head"><span><span class="nick">'+botTag+esc(m.nickname)+'</span>('+esc(m.user_id)+')</span><span>群 '+esc(m.group_id)+' · '+esc(m.time)+'</span></div>'+
     body+
     '<div class="meta">'+recTag+initMuteBadge+'<span>ID: '+esc(m.msg_id)+'</span>'+
+    atBtn+
     recallBtn+
     muteDurControl(m)+
     muteBtn+'</div></div>';
@@ -1424,6 +1441,21 @@ async function loadGroups(){
   if(r.ok&&r.groups){const sel=document.getElementById('gid'),cur=sel.value;sel.innerHTML='<option value="">全部群</option>'+r.groups.map(g=>'<option value="'+esc(g)+'">'+esc(g)+'</option>').join('');sel.value=cur;}
 }
 // ===== 指定群发消息面板：加载已映射群（含真实 group_openid）=====
+var atList=[];  // 已@的成员 {oid, nick}，发送时随文本一起送后端
+function atMember(btn){
+  const oid=btn.dataset.oid||'', nick=btn.dataset.nick||'';
+  if(!oid){ alert('缺少 OpenID，无法@'); return; }
+  // 避免重复@同一人
+  const exists=atList.some(function(a){return a.oid===oid;});
+  if(!exists){ atList.push({oid:oid, nick:nick}); }
+  const input=document.getElementById('sendText');
+  // 输入框显示 @昵称，openid 单独存 atList 随发送送后端
+  const label=atList.map(function(a){return '@'+a.nick;}).join(' ');
+  const raw=input.value;
+  // 去掉已有@昵称前缀再重新拼，避免重复堆叠
+  input.value=label+(raw?(' '+raw.replace(/(^|\\s)@[^\\s@]+/g,'').trim()):'');
+  input.focus();
+}
 async function loadSendGroups(){
   try{
     const r=await api('/api/groups/detail');
@@ -1438,12 +1470,23 @@ async function loadSendGroups(){
 }
 async function doSend(){
   const goid=document.getElementById('sendGid').value;
-  const text=document.getElementById('sendText').value.trim();
+  let text=document.getElementById('sendText').value;
   const msg=document.getElementById('sendMsg');
   if(!goid){ msg.textContent='请选择目标群'; msg.style.color='var(--red)'; return; }
-  if(!text){ msg.textContent='请输入发送内容'; msg.style.color='var(--red)'; return; }
-  const r=await api('/api/send',{method:'POST',body:JSON.stringify({group_openid:goid,text:text})});
-  if(r.ok){ msg.textContent='已发送到群 '+(goid.slice(0,12)); msg.style.color='var(--green)'; document.getElementById('sendText').value=''; }
+  // 把 @昵称 从文本里剥掉（@ 由 at_openids 送后端构建 mentions），保留真实输入
+  const atOids=atList.map(function(a){return a.oid;});
+  const labels=atList.map(function(a){return '@'+a.nick;});
+  let clean=text;
+  for(let i=0;i<labels.length;i++){ clean=clean.split(labels[i]).join(''); }
+  clean=clean.replace(/^\\s+|\\s+$/g,'');
+  if(!clean){ msg.textContent='请输入发送内容（可先@人再输入文字）'; msg.style.color='var(--red)'; return; }
+  const r=await api('/api/send',{method:'POST',body:JSON.stringify({group_openid:goid,text:clean,at_openids:atOids})});
+  if(r.ok){
+    msg.textContent='已发送到群 '+(goid.slice(0,12))+(atOids.length?'（@'+atOids.length+'人）':'');
+    msg.style.color='var(--green)';
+    document.getElementById('sendText').value='';
+    atList=[];
+  }
   else{ msg.textContent=r.error||'发送失败'; msg.style.color='var(--red)'; }
 }
 (async function init(){ checkAuth(); })();
