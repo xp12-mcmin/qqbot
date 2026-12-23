@@ -1126,8 +1126,78 @@ async function showApp(){
   document.getElementById('stats').textContent='加载中...';
   await load(); setInterval(load,300);  // 0.3 秒局部增量刷新，不整页重绘
   loadSendGroups();
+  startMuteTicker();  // 禁言倒计时：每秒递减并自动移除到期徽标
 }
 var lastFilter='', lastSearch=null, renderedIds={};  // 已渲染的 msg_id 集合
+var muteInfo={};   // 禁言状态：member_openid -> {remaining(秒), until(时间戳ms)}
+var muteTicker=null;
+// 每 1 秒递减剩余秒数，到 0 自动移除"禁言中"标签
+function startMuteTicker(){
+  if(muteTicker) return;
+  muteTicker=setInterval(function(){
+    var now=Date.now();
+    for(var mid in muteInfo){
+      var rec=muteInfo[mid];
+      if(!rec){ delete muteInfo[mid]; continue; }
+      rec.remaining=Math.max(0, Math.round((rec.until-now)/1000));
+      if(rec.remaining<=0){ delete muteInfo[mid]; }
+    }
+    updateMuteBadges();
+  },1000);
+}
+// 解析时长文本(1m/2h/1d 等)为秒数
+function parseDurSec(s){
+  if(!s) return 0;
+  s=String(s).trim().toLowerCase();
+  var m=/^([0-9]+)\\s*(s|m|h|d|sec|min)?$/.exec(s);
+  if(!m) return 0;
+  var n=parseInt(m[1]);
+  var u=(m[2]||'s');
+  if(u==='m'||u==='min') return n*60;
+  if(u==='h') return n*3600;
+  if(u==='d') return n*86400;
+  return n;
+}
+// 根据 muteInfo 更新所有消息节点上的"禁言中"徽标
+function updateMuteBadges(){
+  var box=document.getElementById('msgs');
+  if(!box) return;
+  var nodes=box.querySelectorAll('.msg[data-member]');
+  for(var i=0;i<nodes.length;i++){
+    var el=nodes[i];
+    var mid=el.dataset.member||'';
+    var rec=mid?muteInfo[mid]:null;
+    var badge=el.querySelector('.mute-badge');
+    if(rec && rec.remaining>0){
+      if(!badge){
+        badge=document.createElement('span');
+        badge.className='mute-badge';
+        var meta=el.querySelector('.meta');
+        if(meta) meta.insertBefore(badge, meta.firstChild);
+      }
+      badge.textContent='🔇 禁言中 '+rec.remaining+'s';
+    } else if(badge){
+      badge.remove();
+    }
+  }
+}
+// 从后端同步禁言状态（权威），更新 muteInfo 并重绘徽标
+async function syncMuteStatus(){
+  try{
+    var r=await api('/api/mute/status');
+    if(!r.ok || !r.mutes) return;
+    var next={};
+    var now=Date.now();
+    for(var i=0;i<r.mutes.length;i++){
+      var m=r.mutes[i];
+      if(m.remaining_seconds>0 && m.member_openid){
+        next[m.member_openid]={remaining:m.remaining_seconds, until:now+m.remaining_seconds*1000};
+      }
+    }
+    muteInfo=next;
+    updateMuteBadges();
+  }catch(e){}
+}
 async function load(){
   const q=document.getElementById('q').value.trim(), gid=document.getElementById('gid').value;
   const r=await api('/api/messages?limit=200&group='+encodeURIComponent(gid)+'&q='+encodeURIComponent(q));
@@ -1169,6 +1239,7 @@ async function load(){
   if(autoScroll && newMsgs.length) box.scrollTop=0;
   if(gid==='') loadGroups();
   loadSendGroups();  // 刷新一次已映射群，供"指定群发消息"面板使用
+  syncMuteStatus(); // 0.3 秒局部刷新时同步禁言状态，到期自动移除"禁言中"徽标
 }
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
 function imgSrc(u,localPath){
@@ -1219,9 +1290,12 @@ function renderMsg(m){
   const recallBtn=canRecall
     ? '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+esc(m.msg_id)+'" onclick="recall(this)">撤回</button>'
     : '<button class="btn-red" disabled title="历史记录缺少 OpenID">撤回</button>';
-  return '<div class="msg'+(m.recalled?' recalled':'')+'" data-msgid="'+esc(m.msg_id)+'"><div class="head"><span><span class="nick">'+botTag+esc(m.nickname)+'</span>('+esc(m.user_id)+')</span><span>群 '+esc(m.group_id)+' · '+esc(m.time)+'</span></div>'+
+  // 初始禁言徽标（若该发送者当前在禁言中）
+  const mRec=mid?muteInfo[mid]:null;
+  const initMuteBadge=(mRec && mRec.remaining>0)?'<span class="mute-badge">🔇 禁言中 '+mRec.remaining+'s</span>':'';
+  return '<div class="msg'+(m.recalled?' recalled':'')+'" data-msgid="'+esc(m.msg_id)+'" data-member="'+esc(mid)+'"><div class="head"><span><span class="nick">'+botTag+esc(m.nickname)+'</span>('+esc(m.user_id)+')</span><span>群 '+esc(m.group_id)+' · '+esc(m.time)+'</span></div>'+
     body+
-    '<div class="meta">'+recTag+'<span>ID: '+esc(m.msg_id)+'</span>'+
+    '<div class="meta">'+recTag+initMuteBadge+'<span>ID: '+esc(m.msg_id)+'</span>'+
     recallBtn+
     muteDurControl(m)+
     muteBtn+'</div></div>';
@@ -1332,11 +1406,13 @@ async function mute(btn){
     sessionStorage.removeItem('wp_mute_dur_'+msgId);
     if(sel){ sel.value=''; }
     if(cust){ cust.style.display='none'; cust.value=''; }
-    const badge=document.createElement('span');
-    badge.className='mute-badge';
-    badge.textContent='🔇 禁言中 '+dur;
-    const meta=btn.closest('.meta');
-    if(meta) meta.insertBefore(badge, btn);
+    // 记录禁言状态并启动倒计时（到 0 自动移除"禁言中"徽标）
+    var secs=parseDurSec(dur);
+    if(secs>0){
+      muteInfo[mid]={remaining:secs, until:Date.now()+secs*1000};
+      startMuteTicker();
+      updateMuteBadges();
+    }
     alert('已禁言 '+dur);
   } else {
     // 40103004（目标为管理员/群主）直接提示不能禁言，不重试
