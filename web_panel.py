@@ -243,6 +243,53 @@ def get_messages(limit=200, group_filter="", search=""):
     return data[-limit:]
 
 
+def get_mute_status():
+    """返回当前禁言中的成员状态（供网页显示剩余时间 / 禁言管理面板同步）。
+    数据源 = mute_monitor._DATA（禁言监控持久化记录，key=完整 member_openid）。"""
+    import time as _t
+    out = []
+    try:
+        import mute_monitor
+        with mute_monitor._LOCK:
+            _data = {k: dict(v) for k, v in (mute_monitor._DATA or {}).items()}
+        now = _t.time()
+        for g_openid, members in _data.items():
+            for mid, rec in members.items():
+                # remaining 从 mute_until 计算
+                _until = rec.get("mute_until") or ""
+                _remaining = int(rec.get("remaining_seconds") or 0)
+                try:
+                    _dt = mute_monitor._parse_rfc3339(_until)
+                    if _dt:
+                        from datetime import datetime as _dt2
+                        _now = _dt2.now(_dt.tzinfo)
+                        _remaining = int((_dt - _now).total_seconds())
+                except Exception:
+                    pass
+                out.append({
+                    "group_openid": g_openid,
+                    "member_openid": mid,
+                    "remaining_seconds": max(_remaining, 0),
+                    "reason": rec.get("reason") or "",
+                    "username": rec.get("username") or "",
+                    # 反查假QQ号，便于展示
+                    "user_id": "",
+                })
+        # 反查 user_id
+        try:
+            import official_bot_adapter as _oba
+            _rmap = {}
+            for _k, _v in (_oba.user_id_map or {}).items():
+                _rmap[str(_v)] = str(_k)
+            for _m in out:
+                _m["user_id"] = _rmap.get(_m["member_openid"], "")
+        except Exception:
+            pass
+    except Exception as e:
+        print(f"[中控台] ⚠️ 读取禁言状态失败: {e}")
+    return out
+
+
 # ==================== 操作回调 ====================
 def register_handlers(loop, recall_fn, send_fn, group_openid_resolver=None):
     global _loop, _recall_fn, _send_fn, _group_openid_resolver
@@ -355,9 +402,15 @@ def do_mute(group_id: str, member_id: str, duration_text: str = "", admin: str =
     # 回调可能返回 (ok, err) 元组或裸布尔，统一规整成 (ok, err)
     if isinstance(_r, tuple):
         if len(_r) >= 2:
-            return bool(_r[0]), _r[1]
-        return bool(_r[0]), ""
-    return bool(_r), ("禁言成功" if _r else "禁言失败")
+            _ok, _err = bool(_r[0]), _r[1]
+        else:
+            _ok, _err = bool(_r[0]), ""
+    else:
+        _ok, _err = bool(_r), ""
+    # 40103004 = 目标为管理员/群主/机器人，直接提示不能禁言，不重试
+    if not _ok and _err and "40103004" in str(_err):
+        return False, "不能禁言该成员（目标为管理员/群主）"
+    return _ok, (_err or ("禁言成功" if _ok else "禁言失败"))
 
 
 def do_send(group_id: str, text: str):
@@ -485,6 +538,9 @@ class Handler(BaseHTTPRequestHandler):
             # 本地化图片展示：把 .qq-images/本机图片路径安全地返回给前端（防目录穿越）
             _p = query.get("p", [""])[0] if query.get("p") else ""
             self._serve_local_image(_p)
+        elif path == "/api/mute/status":
+            # 禁言状态：当前禁言中的成员及剩余时间（供消息列表/禁言管理面板同步）
+            self._send_json({"ok": True, "mutes": get_mute_status()})
         else:
             self._send_json({"ok": False, "error": "not found"}, 404)
 
@@ -618,7 +674,9 @@ button:hover{border-color:var(--accent);color:var(--accent)}
 .msg .imgs{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}
 .msg .imgs img{max-width:120px;max-height:120px;border-radius:6px;border:1px solid var(--border)}
 .msg .meta{margin-top:6px;font-size:11px;color:var(--muted);display:flex;gap:10px;align-items:center}
-.dur-input{width:64px;padding:2px 6px;font-size:11px;background:var(--bg);border:1px solid var(--border);color:var(--fg);border-radius:4px}
+.dur-select{width:74px;padding:2px 4px;font-size:11px;background:var(--bg);border:1px solid var(--border);color:var(--fg);border-radius:4px}
+.dur-custom{width:54px;padding:2px 6px;font-size:11px;background:var(--bg);border:1px solid var(--border);color:var(--fg);border-radius:4px}
+.mute-badge{display:inline-block;color:var(--green);font-size:11px;padding:1px 6px;background:var(--card);border:1px solid var(--green);border-radius:6px;margin-right:4px}
 .voice{display:inline-block;color:var(--accent);font-size:12px;padding:4px 10px;background:var(--card);border:1px solid var(--border);border-radius:8px}
 .msg.recalled{opacity:.5}
 .empty{color:var(--muted);text-align:center;padding:40px 0}
@@ -748,8 +806,31 @@ function renderMsg(m){
     body+
     '<div class="meta">'+recTag+'<span>ID: '+esc(m.msg_id)+'</span>'+
     '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+esc(m.msg_id)+'" onclick="recall(this)">撤回</button>'+
-    '<input class="dur-input" data-gid="'+esc(m.group_id)+'" data-mid="'+esc(m.msg_id)+'" value="10min" title="禁言时长，支持 s/m/h/d 如 30s 5m 2h 1d">'+
+    muteDurControl(m)+
     '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+mid+'" data-msgid="'+esc(m.msg_id)+'" onclick="mute(this)">禁言</button></div></div>';
+}
+// 禁言时长下拉 + 自定义输入（常用档位 1m/5m/10m/30m/1h/12h/1d/7d/30d）
+var MUTE_PRESETS=['1m','5m','10m','30m','1h','12h','1d','7d','30d'];
+function muteDurControl(m){
+  var cur=sessionStorage.getItem('wp_mute_dur')||'';
+  var isCustom=cur && MUTE_PRESETS.indexOf(cur)<0;
+  var opts=MUTE_PRESETS.map(function(p){return '<option value="'+p+'"'+(cur===p?' selected':'')+'>'+p+'</option>';}).join('');
+  var sel='<select class="dur-select" data-msgid="'+esc(m.msg_id)+'" onchange="durChange(this)">'+
+    '<option value="">档位</option>'+opts+'<option value="custom">自定义</option></select>';
+  var cust=isCustom
+    ? '<input class="dur-custom" data-msgid="'+esc(m.msg_id)+'" value="'+esc(cur)+'" title="禁言时长，支持 s/m/h/d 如 30s 5m 2h 1d">'
+    : '<input class="dur-custom" data-msgid="'+esc(m.msg_id)+'" style="display:none" title="禁言时长，支持 s/m/h/d 如 30s 5m 2h 1d">';
+  return sel+cust;
+}
+function durChange(sel){
+  // 选“自定义”→显示输入框；选中档位→记住到 sessionStorage
+  var msgid=sel.dataset.msgid;
+  var cust=document.querySelector('.dur-custom[data-msgid="'+msgid+'"]');
+  if(sel.value==='custom'){ if(cust) cust.style.display='inline-block'; }
+  else {
+    if(cust){ cust.style.display='none'; cust.value=''; }
+    if(sel.value) sessionStorage.setItem('wp_mute_dur', sel.value);
+  }
 }
 async function recall(btn){
   const gid=btn.dataset.gid, mid=btn.dataset.mid;
@@ -773,15 +854,30 @@ function adminLabel(){
 async function mute(btn){
   const gid=btn.dataset.gid, mid=btn.dataset.mid, msgId=btn.dataset.msgid;
   if(!mid){alert('无法确定成员 OpenID（可能是私聊或历史消息），禁言失败');return;}
-  const durEl=document.querySelector('.dur-input[data-mid="'+msgId+'"]');
-  const dur=(durEl?durEl.value:'').trim();
-  if(!dur){alert('请输入禁言时长');return;}
-  if(!confirm('确认禁言该用户 '+dur+' ？'))return;
+  // 从下拉/自定义输入读取时长（不靠手动填 openid，member_openid 已绑定在 data-mid）
+  const sel=document.querySelector('.dur-select[data-msgid="'+msgId+'"]');
+  const cust=document.querySelector('.dur-custom[data-msgid="'+msgId+'"]');
+  let dur='';
+  if(sel && sel.value==='custom'){ dur=(cust?cust.value:'').trim(); }
+  else if(sel && sel.value){ dur=sel.value; }
+  if(!dur){ alert('请选择或输入禁言时长'); return; }
+  if(!confirm('确认禁言该成员 '+dur+' ？'))return;
   btn.disabled=true;btn.textContent='禁言中...';
   const r=await api('/api/mute',{method:'POST',body:JSON.stringify({group_id:gid,member_id:mid,duration:dur,admin:adminLabel()})});
   btn.disabled=false;btn.textContent='禁言';
-  if(r.ok)alert('已禁言 '+dur);
-  else alert('禁言失败：'+(r.error||'未知'));
+  if(r.ok){
+    // 禁言成功：清空已记住的时长（下次重新选），并在消息上显示禁言剩余徽标
+    sessionStorage.removeItem('wp_mute_dur');
+    const badge=document.createElement('span');
+    badge.className='mute-badge';
+    badge.textContent='🔇 禁言中 '+dur;
+    const meta=btn.closest('.meta');
+    if(meta) meta.insertBefore(badge, btn);
+    alert('已禁言 '+dur);
+  } else {
+    // 40103004（目标为管理员/群主）直接提示不能禁言，不重试
+    alert(r.error||'禁言失败');
+  }
 }
 async function loadGroups(){
   const r=await api('/api/groups');
