@@ -19786,7 +19786,7 @@ async def official_bot_main(handler):
         web_panel.start(
             _wp_loop,
             recall_fn=_wp_recall_fn,
-            send_fn=lambda text, group_openid=None: send_message_official(text, group_openid=group_openid),
+            send_fn=lambda text, group_openid=None, at_openids=None: send_message_official(text, group_openid=group_openid, at_openids=at_openids),
             group_openid_resolver=_wp_group_openid,
             mute_fn=_wp_mute_fn,
         )
