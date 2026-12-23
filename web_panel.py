@@ -129,6 +129,76 @@ def _valid_session(sid: str) -> bool:
     return bool(sid) and sid in _sessions
 
 
+# ==================== 合并转发解析 ====================
+def _parse_merged_forward(content: str):
+    """识别并解析合并转发/群聊记录文本为内部消息列表。
+
+    输入样例：
+        [群聊的聊天记录]
+        === 消息 1 ===
+        [消息内容] ...
+        [发送者] nick
+        [附件1] 类型:图片 文件名:x.jpg 尺寸:1920x863 大小:141.5KB URL:https://...
+    返回 [ {sender, text, type, attachments:[{type,file,size,dims,url}]}, ... ]，非合并转发返回 []。
+    """
+    import re as _re
+    try:
+        c = (content or "").replace("\\n", "\n").replace("\r", "")
+        if "[群聊的聊天记录]" not in c and "=== 消息 " not in c:
+            return []
+        # 按 "=== 消息 N ===" 切段
+        sections = _re.split(r"=== 消息 \d+ ===", c)
+        result = []
+        for _sec in sections:
+            _sec = _sec.strip()
+            if not _sec:
+                continue
+            sender = ""
+            text_parts = []
+            attachments = []
+            for _line in _sec.split("\n"):
+                _line = _line.strip()
+                if not _line:
+                    continue
+                if _line.startswith("[发送者]"):
+                    sender = _line[len("[发送者]"):].strip()
+                elif _line.startswith("[消息内容]"):
+                    text_parts.append(_line[len("[消息内容]"):].strip())
+                elif _line.startswith("[附件") and "类型:" in _line:
+                    # 附件行：类型:图片 文件名:x 尺寸:.. 大小:.. URL:..
+                    _att = {"type": "", "file": "", "size": "", "dims": "", "url": ""}
+                    _body = _line[_line.find("类型:"):]
+                    _mt = _re.search(r"类型:([^\s]+)", _body)
+                    _mf = _re.search(r"文件名:([^\s]+)", _body)
+                    _md = _re.search(r"尺寸:([^\s]+)", _body)
+                    _ms = _re.search(r"大小:([^\s]+)", _body)
+                    _mu = _re.search(r"URL:(\S+)", _body)
+                    if _mt: _att["type"] = _mt.group(1)
+                    if _mf: _att["file"] = _mf.group(1)
+                    if _md: _att["dims"] = _md.group(1)
+                    if _ms: _att["size"] = _ms.group(1)
+                    if _mu: _att["url"] = _mu.group(1)
+                    attachments.append(_att)
+                elif _line.startswith("[关联消息]"):
+                    pass  # 关联引用消息略过
+                elif _line.startswith("--- 第") or _line.startswith("[消息类型]"):
+                    pass
+                else:
+                    text_parts.append(_line)
+            # 跳过标题段（无发送者，且内容只是 [群聊的聊天记录] 头部或为空）
+            _txt = " ".join(text_parts).strip()
+            if not sender and (not _txt or _txt == "[群聊的聊天记录]" or "[群聊的聊天记录]" in _txt and not attachments):
+                continue
+            result.append({
+                "sender": sender,
+                "text": _txt,
+                "attachments": attachments,
+            })
+        return result
+    except Exception:
+        return []
+
+
 # ==================== 日志历史恢复 ====================
 def _load_history_from_log(limit=LOG_HISTORY_LINES):
     """启动时从 data/logs/group_messages.log 恢复最近 N 条群消息到内存缓存。
@@ -245,6 +315,11 @@ def _parse_log_line(raw):
                 group_openid = (_oba.group_id_map or {}).get(str(grp), "")
             except Exception:
                 pass
+        # 合并转发/群聊记录结构化解析
+        forwards = _parse_merged_forward(content)
+        if forwards:
+            mtype = "forward"
+            text = f"[群聊的聊天记录] {len(forwards)} 条消息"[:2000]
         return {
             "time": t,
             "group_id": grp,
@@ -260,6 +335,7 @@ def _parse_log_line(raw):
             "videos": videos[:3],
             "msg_id": msg_id,
             "recalled": False,
+            "forwards": forwards,
         }
     except Exception:
         return None
@@ -436,6 +512,7 @@ def _store_message(onebot: dict):
             "videos": videos[:3],
             "msg_id": _seq_id,
             "recalled": False,
+            "forwards": [],
         }
         with _lock:
             _msgs.append(entry)
@@ -951,6 +1028,18 @@ button:hover{border-color:var(--accent);color:var(--accent)}
 .dur-custom{width:54px;padding:2px 6px;font-size:11px;background:var(--bg);border:1px solid var(--border);color:var(--fg);border-radius:4px}
 .mute-badge{display:inline-block;color:var(--green);font-size:11px;padding:1px 6px;background:var(--card);border:1px solid var(--green);border-radius:6px;margin-right:4px}
 .bot-tag{display:inline-block;color:var(--green);font-size:11px;padding:0 6px;border:1px solid var(--green);border-radius:6px;margin-right:6px}
+.forward-block{border-left:3px solid var(--accent);background:var(--bg);border-radius:8px;padding:8px 10px;margin-top:4px}
+.forward-title{font-size:12px;color:var(--accent);margin-bottom:6px;font-weight:600}
+.fwd-msg{padding:6px 8px;border-top:1px solid var(--border)}
+.fwd-msg:first-of-type{border-top:none}
+.fwd-head{display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-bottom:2px}
+.fwd-sender{color:var(--accent);font-weight:600}
+.fwd-idx{color:var(--muted)}
+.fwd-text{font-size:13px;white-space:pre-wrap;word-break:break-word}
+.fwd-atts{margin-top:4px;display:flex;flex-direction:column;gap:4px;font-size:11px}
+.fwd-att{color:var(--muted)}
+.fwd-img{max-width:180px;max-height:180px;border-radius:6px;border:1px solid var(--border);display:block;margin-top:4px}
+.vid-link{color:var(--accent)}
 .voice{display:inline-block;color:var(--accent);font-size:12px;padding:4px 10px;background:var(--card);border:1px solid var(--border);border-radius:8px}
 .msg.recalled{opacity:.5}
 .empty{color:var(--muted);text-align:center;padding:40px 0}
@@ -1100,9 +1189,11 @@ function renderMsg(m){
   const recTag=m.recalled?'<span class="rec-tag">[已撤回]</span>':'';
   const botTag=m.is_bot?'<span class="bot-tag">🤖 Bot</span>':'';
   const mid=esc(m.member_openid||m.user_id||'');
-  // 按消息类型渲染内容：语音→[语音]，视频/文件→[视频]占位(可点预览/下载)，图片→图片，文本→文本
+  // 按消息类型渲染内容：转发→内部消息列表，语音→[语音]，视频→[视频]，图片→图片，文本→文本
   let body='';
-  if(m.type==='voice' || (m.voices&&m.voices.length)){
+  if(m.type==='forward' || (m.forwards&&m.forwards.length)){
+    body=renderForward(m.forwards);
+  } else if(m.type==='voice' || (m.voices&&m.voices.length)){
     const vs=(m.voices||[]).map(function(v){
       var sec=v.duration;
       if(sec>=1000) sec=Math.round(sec/1000); // 兼容毫秒/秒两种单位
@@ -1153,6 +1244,30 @@ function videoPlaceholder(vs){
     return '<span class="voice">'+label+'</span>';
   }).join('');
   return items||'<span class="voice">🎬 [视频]</span>';
+}
+// 合并转发/群聊记录：渲染内部消息列表（文本 + 附件按类型渲染，图片缩略图/链接）
+function renderForward(fwds){
+  var items=(fwds||[]).map(function(f,i){
+    var txt=f&&f.text?f.text:'';
+    var sender=f&&f.sender?f.sender:'';
+    var atts=(f&&f.attachments||[]).map(function(a){
+      var label=a.type||'附件';
+      var meta=[a.file,a.dims,a.size].filter(Boolean).join(' ');
+      if(meta) label+=' '+meta;
+      if(a.url){
+        if(a.type==='图片') return '<span class="fwd-att">🖼️ '+esc(label)+' <img class="fwd-img" src="'+esc(a.url)+'" loading="lazy" onerror="imgFail(this)" data-fb="'+esc(a.url)+'"></span>';
+        if(a.type==='视频') return '<span class="fwd-att">🎬 '+esc(label)+' <a class="vid-link" href="'+esc(a.url)+'" target="_blank" rel="noopener">点击预览/下载</a></span>';
+        if(a.type==='语音') return '<span class="fwd-att">🔊 '+esc(label)+' <a class="vid-link" href="'+esc(a.url)+'" target="_blank" rel="noopener">点击试听/下载</a></span>';
+        return '<span class="fwd-att">📎 '+esc(label)+' <a class="vid-link" href="'+esc(a.url)+'" target="_blank" rel="noopener">下载</a></span>';
+      }
+      return '<span class="fwd-att">📎 '+esc(label)+'</span>';
+    }).join(' ');
+    return '<div class="fwd-msg"><div class="fwd-head">'+(sender?'<span class="fwd-sender">'+esc(sender)+'</span>':'')+'<span class="fwd-idx">#'+(i+1)+'</span></div>'+
+      (txt?'<div class="fwd-text">'+esc(txt)+'</div>':'')+
+      (atts?'<div class="fwd-atts">'+atts+'</div>':'')+
+      '</div>';
+  }).join('');
+  return '<div class="forward-block"><div class="forward-title">📑 群聊的聊天记录 ('+fwds.length+' 条)</div>'+items+'</div>';
 }
 // 禁言时长下拉 + 自定义输入（常用档位 1m/5m/10m/30m/1h/12h/1d/7d/30d）
 // 每个下拉框按各自消息 msg_id 独立维护选中值（存 sessionStorage 的独立 key），不共用全局状态
