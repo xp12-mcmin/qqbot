@@ -159,7 +159,8 @@ def _store_message(onebot: dict):
             print(f"[中控台] 💾 缓存消息: {str(msg)[:20]!r} 当前{len(_msgs)}条")
         except Exception:
             pass
-        images, videos, text_parts = [], [], []
+        images, voices, videos, text_parts = [], [], [], []
+        msg_type = "text"
         if isinstance(msg, list):
             for seg in msg:
                 seg = seg or {}
@@ -170,16 +171,29 @@ def _store_message(onebot: dict):
                 if _type == "text":
                     if _data.get("text"):
                         text_parts.append(str(_data.get("text")))
-                elif _type in ("image", "record", "video", "file"):
+                elif _type == "image":
                     u = _data.get("url") or _data.get("file")
                     if u:
-                        (images if _type == "image" else videos).append(u)
+                        images.append(u)
+                    msg_type = "image"
+                elif _type == "record":
+                    u = _data.get("url") or _data.get("file")
+                    dur = _data.get("duration") or 0
+                    voices.append({"url": str(u or ""), "duration": int(dur or 0)})
+                    msg_type = "voice"
+                elif _type in ("video", "file"):
+                    u = _data.get("url") or _data.get("file")
+                    if u:
+                        videos.append(u)
         elif isinstance(msg, str):
             text_parts.append(msg)
         text = str(onebot.get("raw_message") or " ".join(text_parts) or "")
-        att = onebot.get("attachments") or onebot.get("_attachment_image_urls") or []
-        if isinstance(att, list):
-            for a in att:
+        # 图片附件：_attachment_image_urls 是明确的图片 url；语音消息不把附件当图片渲染
+        _att_only_img = onebot.get("_attachment_image_urls") or []
+        if msg_type != "voice" and not _att_only_img:
+            _att_only_img = onebot.get("attachments") or []
+        if isinstance(_att_only_img, list):
+            for a in _att_only_img:
                 if isinstance(a, dict):
                     u = a.get("url")
                     if u:
@@ -201,9 +215,11 @@ def _store_message(onebot: dict):
             "user_id": str(onebot.get("user_id", "")),
             "member_openid": str(onebot.get("_official_user_openid") or ""),
             "nickname": str(sender.get("nickname") or sender.get("card") or onebot.get("user_id", "")),
+            "type": msg_type,
             "text": text[:2000],
             "images": images[:6],
             "local_paths": local_paths[:6],
+            "voices": voices[:3],
             "videos": videos[:3],
             # 撤回必须用官方真实 msg_id（ROBOT1.0_...），不能用 OneBot message_id/假QQ
             "msg_id": str(onebot.get("_official_msg_id") or onebot.get("message_id") or ""),
@@ -301,7 +317,14 @@ def do_recall(group_id: str, msg_id: str, admin: str = ""):
         return False, "无法解析群 OpenID"
     if _recall_fn is None:
         return False, "撤回回调未注册"
-    return _run_coro(_recall_fn(goid, msg_id, admin))
+    _ok, _err = _run_coro(_recall_fn(goid, msg_id, admin))
+    # 撤回成功 → 同步把缓存里该条消息标记为“已撤回”，刷新后仍保持灰显
+    if _ok and msg_id:
+        with _lock:
+            for _m in _msgs:
+                if _m.get("msg_id") == msg_id:
+                    _m["recalled"] = True
+    return _ok, _err
 
 
 def do_mute(group_id: str, member_id: str, duration_text: str = "", admin: str = ""):
@@ -596,6 +619,7 @@ button:hover{border-color:var(--accent);color:var(--accent)}
 .msg .imgs img{max-width:120px;max-height:120px;border-radius:6px;border:1px solid var(--border)}
 .msg .meta{margin-top:6px;font-size:11px;color:var(--muted);display:flex;gap:10px;align-items:center}
 .dur-input{width:64px;padding:2px 6px;font-size:11px;background:var(--bg);border:1px solid var(--border);color:var(--fg);border-radius:4px}
+.voice{display:inline-block;color:var(--accent);font-size:12px;padding:4px 10px;background:var(--card);border:1px solid var(--border);border-radius:8px}
 .msg.recalled{opacity:.5}
 .empty{color:var(--muted);text-align:center;padding:40px 0}
 </style>
@@ -706,8 +730,22 @@ function renderMsg(m){
   const imgs=(m.images||[]).map((u,i)=>'<img src="'+esc(imgSrc(u,local[i]))+'" data-fb="'+esc(u)+'" loading="lazy" onerror="imgFail(this)">').join('');
   const recTag=m.recalled?'<span class="rec-tag">[已撤回]</span>':'';
   const mid=esc(m.member_openid||m.user_id||'');
+  // 按消息类型渲染内容：语音→[语音]占位，图片→图片，文本→文本（语音不再当图片裂图）
+  let body='';
+  if(m.type==='voice' || (m.voices&&m.voices.length)){
+    const vs=(m.voices||[]).map(function(v){
+      var sec=v.duration;
+      if(sec>=1000) sec=Math.round(sec/1000); // 兼容毫秒/秒两种单位
+      return '<span class="voice">🔊 [语音]'+(sec?(' '+sec+'秒'):'')+'</span>';
+    }).join('');
+    body=vs||'<span class="voice">🔊 [语音]</span>';
+  } else if(imgs){
+    body='<div class="imgs">'+imgs+'</div>';
+  } else {
+    body='<div class="t">'+esc(m.text||'')+'</div>';
+  }
   return '<div class="msg'+(m.recalled?' recalled':'')+'"><div class="head"><span><span class="nick">'+esc(m.nickname)+'</span>('+esc(m.user_id)+')</span><span>群 '+esc(m.group_id)+' · '+esc(m.time)+'</span></div>'+
-    '<div class="t">'+esc(m.text)+'</div>'+(imgs?'<div class="imgs">'+imgs+'</div>':'')+
+    body+
     '<div class="meta">'+recTag+'<span>ID: '+esc(m.msg_id)+'</span>'+
     '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+esc(m.msg_id)+'" onclick="recall(this)">撤回</button>'+
     '<input class="dur-input" data-gid="'+esc(m.group_id)+'" data-mid="'+esc(m.msg_id)+'" value="10min" title="禁言时长，支持 s/m/h/d 如 30s 5m 2h 1d">'+
@@ -720,7 +758,12 @@ async function recall(btn){
   btn.disabled=true;btn.textContent='撤回中...';
   const r=await api('/api/recall',{method:'POST',body:JSON.stringify({group_id:gid,msg_id:mid,admin:adminLabel()})});
   btn.disabled=false;btn.textContent='撤回';
-  if(r.ok)btn.parentElement.innerHTML='<span class="rec-tag">已撤回</span>';
+  if(r.ok){
+    // 立刻给本条消息打“已撤回”灰显标记（后端缓存也会同步，刷新后仍保持）
+    const msgEl=btn.closest('.msg');
+    if(msgEl) msgEl.classList.add('recalled');
+    btn.parentElement.innerHTML='<span class="rec-tag">已撤回</span>';
+  }
   else alert('撤回失败：'+(r.error||'未知'));
 }
 function adminLabel(){
