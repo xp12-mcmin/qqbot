@@ -435,6 +435,12 @@ async def _scan_group(group_openid: str):
                 continue
             # 第二次（间隔>=30s）仍无 → 判定被提前解禁 → 补刀
             if (now - suspect).total_seconds() >= CONFIRM_GAP:
+                # 已补刀过一次仍不在列表 → 说明该成员并非真正被提前解禁（可能是记录残留/错误记录），
+                # 直接清记录避免反复补刀误伤
+                if rec.get("reban_count"):
+                    print(f"[禁言监控] 🧹 {rec.get('username', mid[:12])} 补刀后仍不在禁言列表，判定为残留记录，清除")
+                    clear_mute(group_openid, mid)
+                    continue
                 print(f"♻️ 检测到 {rec.get('username', mid[:12])} 连续两次未在禁言列表，判定被提前解禁，已重新禁言")
                 await _reban(group_openid, mid, local_until, rec)
             # 未满 30s 继续等
@@ -447,10 +453,20 @@ async def _reban(group_openid: str, member_openid: str, until: datetime, rec: di
         return
     try:
         now = _now_dt()
-        remaining = max(1, int((until - now).total_seconds()))
+        remaining = int((until - now).total_seconds())
+        # 记录里的 mute_until 已过期/已到期 → 只清记录，不补刀（避免"重新禁言1秒"等误判）
+        if remaining <= 5:
+            print(f"[禁言监控] ⏭️ {rec.get('username', member_openid[:12])} 记录到期（剩余≤5s），仅清除不补刀")
+            clear_mute(group_openid, member_openid)
+            return
+        remaining = max(1, remaining)
         ok, err = await _RESTRICT_FN(group_openid, member_openid, remaining)
         if ok:
-            print(f"[禁言监控] ✅ 已重新禁言 {rec.get('username', member_openid[:12])}")
+            # 记录"已补刀过"，下次仍不在列表则判定残留记录清除（避免反复误补刀）
+            with _LOCK:
+                if str(group_openid) in _DATA and member_openid in _DATA[str(group_openid)]:
+                    _DATA[str(group_openid)][member_openid]["reban_count"] = int(_DATA[str(group_openid)][member_openid].get("reban_count") or 0) + 1
+            print(f"[禁言监控] ✅ 已重新禁言 {rec.get('username', member_openid[:12])}（剩余 {remaining}s）")
         else:
             errs = str(err or "")
             if "40103004" in errs or "无操作权限" in errs or "无权" in errs:
