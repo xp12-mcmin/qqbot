@@ -9223,7 +9223,7 @@ class MessageHandler:
                     # 优先用原始 message（含完整 CQ 码/段数组），拿不到再用 display_message
                     _raw_for_log = data.get("message") or data.get("raw_message") or display_message
                     # 官方模式图片/文件/视频链接在 attachments 里，必须一并传入
-                    _att_for_log = data.get("attachments") or data.get("_attachment_image_urls")
+                    _att_for_log = data.get("_attachment_image_urls") if data.get("_attachment_image_urls") else data.get("attachments") or []
                     _群消息日志(str(group_id), f"{nickname}({user_id})", _raw_for_log, _att_for_log,
                                本地路径=data.get("_local_image_paths") or [],
                                group_openid=str(data.get("_official_group_openid") or ""),
@@ -17045,7 +17045,7 @@ async def handle_message_event(websocket, handler, data, bot_self_id):
         try:
             from logger import 群消息日志 as _群消息日志
             _raw_for_log = data.get("message") or data.get("raw_message") or display_message
-            _att_for_log = data.get("attachments") or data.get("_attachment_image_urls")
+            _att_for_log = data.get("_attachment_image_urls") if data.get("_attachment_image_urls") else data.get("attachments") or []
             _群消息日志(str(group_id), f"{nickname}({user_id})", _raw_for_log, _att_for_log,
                         本地路径=data.get("_local_image_paths") or [],
                         group_openid=str(data.get("_official_group_openid") or ""),
@@ -20214,7 +20214,8 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                                         try:
                                             from logger import 群消息日志 as _群消息日志
                                             _raw_for_log = onebot.get("message") or onebot.get("raw_message") or _log_text
-                                            _att_for_log = onebot.get("attachments") or onebot.get("_attachment_image_urls")
+                                            # 附件URL优先 _attachment_image_urls（图片真实链接），attachments 可能为空列表被误当有值
+                                            _att_for_log = onebot.get("_attachment_image_urls") if onebot.get("_attachment_image_urls") else onebot.get("attachments") or []
                                             _群消息日志(_log_gid, f"{_log_nick}({_log_uid})", _raw_for_log, _att_for_log,
                                                       本地路径=onebot.get("_local_image_paths") or [],
                                                       group_openid=str(onebot.get("_official_group_openid") or ""),
@@ -20673,7 +20674,7 @@ async def poll_adapter(handler):
                                     try:
                                         from logger import 群消息日志 as _群消息日志
                                         _raw_for_log = data.get("message") or data.get("raw_message") or _log_text
-                                        _att_for_log = data.get("attachments") or data.get("_attachment_image_urls")
+                                        _att_for_log = data.get("_attachment_image_urls") if data.get("_attachment_image_urls") else data.get("attachments") or []
                                         _群消息日志(_log_gid, f"{_log_nick}({_log_uid})", _raw_for_log, _att_for_log,
                                                    本地路径=data.get("_local_image_paths") or [],
                                                    group_openid=str(data.get("_official_group_openid") or ""),

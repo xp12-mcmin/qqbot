@@ -208,7 +208,7 @@ def 展开消息内容(内容) -> str:
 
 
 def _提取附件url(_att) -> str:
-    """从单个官方附件里挖真实 url，挖不到返回 ""。"""
+    """从单个官方附件里挖真实 url（或本地文件路径），挖不到返回 ""。"""
     if not isinstance(_att, dict):
         return ""
     try:
@@ -216,12 +216,12 @@ def _提取附件url(_att) -> str:
                    "audio", "file", "file_info", "media"):
             _sub = _att.get(_k)
             if isinstance(_sub, dict):
-                _u = _sub.get("url") or _sub.get("src") or _sub.get("file_url")
+                _u = _sub.get("url") or _sub.get("src") or _sub.get("file_url") or _sub.get("file") or _sub.get("path") or _sub.get("local_file")
                 if _u:
                     return str(_u)
-            elif isinstance(_sub, str) and _sub.startswith(("http://", "https://")):
+            elif isinstance(_sub, str) and (_sub.startswith(("http://", "https://", "/", "file:")) or ".qq-images" in _sub):
                 return _sub
-        for _k in ("url", "src", "file_url", "download_url"):
+        for _k in ("url", "src", "file_url", "download_url", "file", "path", "local_file"):
             _u = _att.get(_k)
             if _u:
                 return str(_u)
@@ -274,6 +274,13 @@ def 群消息日志(群号, 发送者: str, 内容, 附件=None, 本地路径=No
                         _媒体段.append(f"[图片] {_lp}")
             if isinstance(附件, (list, tuple)):
                 for _att in 附件:
+                    # 附件元素可能是 dict 或 直接是 url 字符串（_attachment_image_urls）
+                    if isinstance(_att, str):
+                        if _att.startswith(("http://", "https://", "/", "file:")) or ".qq-images" in _att:
+                            _媒体段.append(f"[图片] {_att}")
+                        else:
+                            _媒体段.append("[未知附件/表情]")
+                        continue
                     if not isinstance(_att, dict):
                         _媒体段.append("[未知附件/表情]")
                         print(f"[logger] ⚠️ 非 dict 附件，降级: {str(_att)[:60]}")

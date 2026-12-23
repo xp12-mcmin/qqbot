@@ -1298,10 +1298,10 @@ function renderMsg(m){
   const muteBtn=canMute
     ? '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+mid+'" data-msgid="'+esc(m.msg_id)+'" onclick="mute(this)">禁言</button>'
     : '<button class="btn-red" disabled title="'+(m.is_bot?'不能禁言机器人自己':'历史记录缺少 OpenID')+'">禁言</button>';
-  const canRecall=!noOpenid && !noRecMsgId;
+  const canRecall=!noOpenid && !noRecMsgId && !m.is_bot && !/^(local_|hist_)/.test(m.msg_id||'');
   const recallBtn=canRecall
     ? '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+esc(m.msg_id)+'" onclick="recall(this)">撤回</button>'
-    : '<button class="btn-red" disabled title="历史记录缺少 OpenID">撤回</button>';
+    : '<button class="btn-red" disabled title="'+(m.is_bot?'不能撤回机器人自己':'历史记录缺少 OpenID')+'">撤回</button>';
   // @人按钮：把该发送者插入到"指定群发消息"输入框
   const atBtn=(m.is_bot||!mid)
     ? '<button class="btn" disabled title="'+(m.is_bot?'不能@机器人自己':'缺少 OpenID，无法@')+'">@</button>'
