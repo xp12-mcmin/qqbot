@@ -166,6 +166,11 @@ def _load():
                 full_mid = str(mid or "").strip()
                 if not full_mid:
                     continue
+                # 迁移清理：老记录若 key 是截断 openid（<32 位）会引发巡检误判“连续未在禁言列表”，
+                # 直接丢弃这类脏记录（真正的 32 位 member_openid 不受影响）
+                if len(full_mid) < 32:
+                    print(f"[禁言监控] 🧹 清理截断的 member_openid 旧记录: {full_mid!r}")
+                    continue
                 until = _parse_rfc3339(rec.get("mute_until"))
                 if not until:
                     continue

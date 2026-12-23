@@ -8808,7 +8808,7 @@ class MessageHandler:
                                 _到期 = await 获取可信当前时间() + _td_mm(seconds=int(duration))
                                 mute_monitor.record_mute(
                                     group_openid, member_openid, _到期,
-                                    reason="禁言", username=str(member_openid)[:12])
+                                    reason="禁言", username="")  # username 不存截断 openid，避免显示成“假ID”
                             else:
                                 # 解禁成功 → 主动解禁防呆：清除本地记录，巡检不再补刀
                                 mute_monitor.clear_mute(group_openid, member_openid)
@@ -11878,7 +11878,7 @@ class MessageHandler:
                                 _到期_cmd = await 获取可信当前时间() + _td_cmd(seconds=int(duration))
                                 mute_monitor.record_mute(
                                     group_openid, member_openid, _到期_cmd,
-                                    reason="手动禁言", username=str(member_openid)[:12])
+                                    reason="手动禁言", username="")  # username 不存截断 openid
                         except Exception:
                             pass
                         return self._create_reply(

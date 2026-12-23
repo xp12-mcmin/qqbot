@@ -755,19 +755,48 @@ async function showApp(){
   document.getElementById('auth').style.display='none';
   const app=document.getElementById('app'); app.style.display='flex';
   document.getElementById('stats').textContent='加载中...';
-  await load(); setInterval(load,1000);  // 实时性：1 秒轮询，配合后端消息入口即时推送
+  await load(); setInterval(load,300);  // 0.3 秒局部增量刷新，不整页重绘
 }
+var lastFilter='', lastSearch=null, renderedIds={};  // 已渲染的 msg_id 集合
 async function load(){
   const q=document.getElementById('q').value.trim(), gid=document.getElementById('gid').value;
   const r=await api('/api/messages?limit=200&group='+encodeURIComponent(gid)+'&q='+encodeURIComponent(q));
   if(!r.ok){ if(r.error==='未登录'){ location.reload(); return; } document.getElementById('msgs').innerHTML='<div class="empty">加载失败</div>'; return; }
   const msgs=r.messages||[], box=document.getElementById('msgs');
-  // 倒序：最新消息在最上面，新消息自动滚到顶部
+  // 倒序：最新消息在最上面
   const rev=msgs.slice().reverse();
-  if(!rev.length) box.innerHTML='<div class="empty">暂无消息</div>';
-  else box.innerHTML=rev.map(renderMsg).join('');
+  let newMsgs=[];
+  // 过滤/搜索变化 或 首次加载 → 全量渲染；否则只做局部增量
+  const needFull=(q!==lastSearch || gid!==lastFilter || Object.keys(renderedIds).length===0);
+  if(needFull){
+    renderedIds={};
+    if(!rev.length) box.innerHTML='<div class="empty">暂无消息</div>';
+    else box.innerHTML=rev.map(renderMsg).join('');
+    for(let i=0;i<rev.length;i++){ if(rev[i].msg_id) renderedIds[rev[i].msg_id]=true; }
+    lastSearch=q; lastFilter=gid;
+  } else {
+    // 只追加最新未渲染的消息，不重绘已有节点（输入框焦点/内容不丢）
+    for(let i=0;i<rev.length;i++){ if(!renderedIds[rev[i].msg_id]) newMsgs.push(rev[i]); }
+    if(newMsgs.length){
+      if(box.querySelector('.empty')) box.innerHTML='';
+      box.insertAdjacentHTML('afterbegin', newMsgs.map(renderMsg).join(''));
+      for(let i=0;i<newMsgs.length;i++){ if(newMsgs[i].msg_id) renderedIds[newMsgs[i].msg_id]=true; }
+    }
+    // 局部更新撤回状态：只改对应消息节点，不整页重绘
+    for(let i=0;i<rev.length;i++){
+      const m=rev[i];
+      if(!renderedIds[m.msg_id]) continue;
+      const el=box.querySelector('.msg[data-msgid="'+m.msg_id+'"]');
+      if(!el) continue;
+      if(m.recalled && !el.classList.contains('recalled')){
+        el.classList.add('recalled');
+        const mt=el.querySelector('.meta');
+        if(mt && !el.querySelector('.rec-tag')) mt.insertAdjacentHTML('afterbegin','<span class="rec-tag">已撤回</span>');
+      }
+    }
+  }
   document.getElementById('stats').textContent='显示 '+msgs.length+' 条（最新在上）';
-  if(autoScroll) box.scrollTop=0;
+  if(autoScroll && newMsgs.length) box.scrollTop=0;
   if(gid==='') loadGroups();
 }
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
@@ -802,7 +831,7 @@ function renderMsg(m){
   } else {
     body='<div class="t">'+esc(m.text||'')+'</div>';
   }
-  return '<div class="msg'+(m.recalled?' recalled':'')+'"><div class="head"><span><span class="nick">'+esc(m.nickname)+'</span>('+esc(m.user_id)+')</span><span>群 '+esc(m.group_id)+' · '+esc(m.time)+'</span></div>'+
+  return '<div class="msg'+(m.recalled?' recalled':'')+'" data-msgid="'+esc(m.msg_id)+'"><div class="head"><span><span class="nick">'+esc(m.nickname)+'</span>('+esc(m.user_id)+')</span><span>群 '+esc(m.group_id)+' · '+esc(m.time)+'</span></div>'+
     body+
     '<div class="meta">'+recTag+'<span>ID: '+esc(m.msg_id)+'</span>'+
     '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+esc(m.msg_id)+'" onclick="recall(this)">撤回</button>'+
