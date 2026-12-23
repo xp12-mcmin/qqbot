@@ -164,33 +164,53 @@ def _load_history_from_log(limit=LOG_HISTORY_LINES):
 
 
 def _parse_log_line(raw):
-    """解析一行日志为消息 entry（与 _store_message 同构，供前端渲染）。"""
+    """解析一行日志为消息 entry（与 _store_message 同构，供前端渲染）。
+    日志结构字段：群=假群号 | 群openid=真实 | 发送者=nick(uid) | 成员openid=真实 | 消息id=... | 内容=...
+    旧日志可能缺 openid/id 字段 → 能反查则反查，否则留空（前端禁用撤回/禁言并提示）。"""
     import re as _re
     try:
         raw = (raw or "").strip()
         if not raw or "|" not in raw:
             return None
         parts = [p.strip() for p in raw.split("|")]
-        # parts[0]=时间 parts[1]=群 parts[2]=发送者 parts[3]+ =内容（内容里可能含|）
         if len(parts) < 4:
             return None
         t = parts[0]
-        grp = parts[1].replace("群=", "")
-        sender = parts[2].replace("发送者=", "")
-        content = "|".join(parts[3:]).replace("内容=", "", 1)
+        grp = ""
+        group_openid = ""
+        member_openid = ""
+        msg_id = ""
+        sender = ""
+        # 用 key= 前缀识别各字段（兼容旧日志缺字段）
+        _content_parts = []
+        for _p in parts[1:]:
+            if _p.startswith("群="):
+                grp = _p[2:].strip()
+            elif _p.startswith("群openid="):
+                group_openid = _p[len("群openid="):].strip()
+            elif _p.startswith("成员openid="):
+                member_openid = _p[len("成员openid="):].strip()
+            elif _p.startswith("消息id="):
+                msg_id = _p[len("消息id="):].strip()
+            elif _p.startswith("发送者="):
+                sender = _p[len("发送者="):].strip()
+            else:
+                _content_parts.append(_p)
+        content = "|".join(_content_parts)
+        if content.startswith("内容="):
+            content = content[len("内容="):]
         # 发送者 nick(uid)
         uid = ""
         m_uid = _re.search(r"\((\d+)\)\s*$", sender)
         if m_uid:
             uid = m_uid.group(1)
             sender = sender[:m_uid.start()].rstrip()
-        # 提取媒体： [图片] url / [视频] fname url / [语音] url（只取url/path，忽略其后残余文字）
+        # 提取媒体： [图片] url / [视频] fname url / [语音] url
         images, videos, voices, local_paths = [], [], [], []
         def _url_token(seg):
             seg = seg.strip()
             if not seg:
                 return ""
-            # 取第一个像 url/path 的连续 token（http/https 或含 .qq-images 的本地路径）
             for tok in seg.split():
                 if tok.startswith(("http://", "https://")) or ".qq-images" in tok or "/" in tok:
                     return tok
@@ -210,21 +230,27 @@ def _parse_log_line(raw):
                 voices.append({"url": u, "duration": 0})
         for mm in _re.finditer(r"\[(图片|视频|语音|文件)\]\s*([^\[]+)", content):
             _push(mm.group(1), mm.group(2))
-        # 去掉媒体标记得到纯文本
         text = _re.sub(r"\[(图片|视频|语音|文件)\]\s*[^\[]+", "", content).strip()
         mtype = "text"
         if voices:
             mtype = "voice"
         elif videos:
             mtype = "video"
-        elif images:
+        elif images or local_paths:
             mtype = "image"
+        # 旧日志缺 group_openid → 从适配器群映射反查
+        if not group_openid and grp:
+            try:
+                import official_bot_adapter as _oba
+                group_openid = (_oba.group_id_map or {}).get(str(grp), "")
+            except Exception:
+                pass
         return {
             "time": t,
             "group_id": grp,
-            "group_openid": "",
+            "group_openid": group_openid,
             "user_id": uid,
-            "member_openid": "",
+            "member_openid": member_openid,
             "nickname": sender or uid,
             "type": mtype,
             "text": text[:2000],
@@ -232,7 +258,7 @@ def _parse_log_line(raw):
             "local_paths": local_paths[:6],
             "voices": voices[:3],
             "videos": videos[:3],
-            "msg_id": "",
+            "msg_id": msg_id,
             "recalled": False,
         }
     except Exception:
@@ -496,9 +522,15 @@ def _run_coro(coro, timeout=15):
 
 
 def _resolve_group_openid(group_id: str):
+    _g = str(group_id or "")
+    if not _g:
+        return ""
+    # 非纯数字 → 本身已是 group_openid，直接返回
+    if not _g.isdigit():
+        return _g
     if _group_openid_resolver:
         try:
-            v = _group_openid_resolver(group_id)
+            v = _group_openid_resolver(_g)
             if v:
                 return v
         except Exception:
@@ -506,15 +538,14 @@ def _resolve_group_openid(group_id: str):
     # 兜底1：直接查适配器群映射表
     try:
         import official_bot_adapter as _oba
-        _g = str(group_id)
-        _gid = _oba.group_id_map.get(_g) or _oba.group_id_map.get(str(int(group_id))) if _g else ""
+        _gid = _oba.group_id_map.get(_g) or _oba.group_id_map.get(str(int(_g)))
         if _gid:
             return _gid
     except Exception:
         pass
     with _lock:
         for m in reversed(_msgs):
-            if m["group_id"] == str(group_id) and m["group_openid"]:
+            if m["group_id"] == _g and m["group_openid"]:
                 return m["group_openid"]
     return ""
 
@@ -612,15 +643,31 @@ def do_mute(group_id: str, member_id: str, duration_text: str = "", admin: str =
     return _ok, (_err or ("禁言成功" if _ok else "禁言失败"))
 
 
-def do_send(group_id: str, text: str):
+def do_send(group_id_or_openid: str, text: str):
     if not text or not text.strip():
         return False, "发送内容为空"
-    goid = _resolve_group_openid(group_id)
+    # group_id_or_openid 可为数字假群号 或 真实 group_openid
+    _g = str(group_id_or_openid or "")
+    if not _g:
+        return False, "缺少群 ID/OpenID"
+    if _g.isdigit():
+        goid = _resolve_group_openid(_g)
+    else:
+        goid = _g  # 已是 group_openid
     if not goid:
         return False, "无法解析群 OpenID"
     if _send_fn is None:
         return False, "发送回调未注册"
-    return _run_coro(_send_fn(text, group_openid=goid))
+    _r = _run_coro(_send_fn(text, group_openid=goid))
+    # 规整 (ok, err)
+    if isinstance(_r, tuple):
+        _ok, _err = (bool(_r[0]), _r[1]) if len(_r) >= 2 else (bool(_r[0]), "")
+    else:
+        _ok, _err = bool(_r), ""
+    # 40034105 = 群未开启机器人主动发言权限
+    if not _ok and _err and "40034105" in str(_err):
+        return False, "该群未开启机器人主动发言权限"
+    return _ok, (_err or ("发送成功" if _ok else "发送失败"))
 
 
 # ==================== HTTP Handler ====================
@@ -732,6 +779,23 @@ class Handler(BaseHTTPRequestHandler):
             with _lock:
                 groups = sorted({m["group_id"] for m in _msgs if m["group_id"]})
             self._send_json({"ok": True, "groups": groups})
+        elif path == "/api/groups/detail":
+            # 列出已映射群（含真实 group_openid），供"指定群发消息"面板选择
+            _list = []
+            _seen = set()
+            try:
+                import official_bot_adapter as _oba
+                for _fk, _fo in (_oba.group_id_map or {}).items():
+                    _list.append({"group_id": str(_fk), "group_openid": str(_fo)})
+                    _seen.add(str(_fk))
+            except Exception:
+                pass
+            with _lock:
+                for _m in _msgs:
+                    if _m.get("group_id") and _m["group_id"] not in _seen:
+                        _list.append({"group_id": _m["group_id"], "group_openid": _m.get("group_openid") or ""})
+                        _seen.add(_m["group_id"])
+            self._send_json({"ok": True, "groups": _list})
         elif path == "/api/image":
             # 本地化图片展示：把 .qq-images/本机图片路径安全地返回给前端（防目录穿越）
             _p = query.get("p", [""])[0] if query.get("p") else ""
@@ -796,7 +860,8 @@ class Handler(BaseHTTPRequestHandler):
             ok, err = do_mute(str(body.get("group_id", "")), str(body.get("member_id", "")), _dur, _admin)
             self._send_json({"ok": ok, "error": err})
         elif path == "/api/send":
-            ok, err = do_send(str(body.get("group_id", "")), str(body.get("text", "")))
+            _gt = str(body.get("group_openid", "") or body.get("group_id", "") or "")
+            ok, err = do_send(_gt, str(body.get("text", "")))
             self._send_json({"ok": ok, "error": err})
         else:
             self._send_json({"ok": False, "error": "not found"}, 404)
@@ -862,6 +927,9 @@ body{background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,Segoe UI,M
 h1{font-size:18px;margin-bottom:12px;color:var(--accent)}
 h1 small{font-size:12px;color:var(--muted);font-weight:normal}
 .toolbar{display:flex;gap:10px;align-items:center;margin-bottom:12px;flex-wrap:wrap}
+.sendbar{display:flex;gap:10px;align-items:center;margin-bottom:12px;flex-wrap:wrap;padding:10px;border:1px solid var(--border);border-radius:8px;background:var(--card)}
+.sendbar select{max-width:260px}
+.sendbar input[type=text]{flex:1;min-width:160px}
 input,select{background:var(--card);border:1px solid var(--border);color:var(--fg);padding:6px 10px;border-radius:6px;font-size:13px}
 input[type=text]{width:200px}
 button{background:var(--card);border:1px solid var(--border);color:var(--fg);padding:6px 12px;border-radius:6px;cursor:pointer;font-size:13px}
@@ -921,6 +989,12 @@ button:hover{border-color:var(--accent);color:var(--accent)}
     <span style="flex:1"></span>
     <button class="btn-green" onclick="autoScroll=!autoScroll;this.textContent=autoScroll?'自动滚动：开':'自动滚动：关'">自动滚动：开</button>
   </div>
+  <div class="sendbar" id="sendbar">
+    <select id="sendGid"><option value="">指定群发消息 → 选择群</option></select>
+    <input type="text" id="sendText" placeholder="输入要发送的内容..." onkeydown="if(event.key==='Enter')doSend()">
+    <button class="btn-green" onclick="doSend()">发送</button>
+    <span id="sendMsg" class="stats"></span>
+  </div>
   <div class="stats" id="stats"></div>
   <div id="msgs"><div class="empty">暂无消息</div></div>
 </div>
@@ -962,6 +1036,7 @@ async function showApp(){
   const app=document.getElementById('app'); app.style.display='flex';
   document.getElementById('stats').textContent='加载中...';
   await load(); setInterval(load,300);  // 0.3 秒局部增量刷新，不整页重绘
+  loadSendGroups();
 }
 var lastFilter='', lastSearch=null, renderedIds={};  // 已渲染的 msg_id 集合
 async function load(){
@@ -1004,6 +1079,7 @@ async function load(){
   document.getElementById('stats').textContent='显示 '+msgs.length+' 条（最新在上）';
   if(autoScroll && newMsgs.length) box.scrollTop=0;
   if(gid==='') loadGroups();
+  loadSendGroups();  // 刷新一次已映射群，供"指定群发消息"面板使用
 }
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
 function imgSrc(u,localPath){
@@ -1040,14 +1116,22 @@ function renderMsg(m){
   } else {
     body='<div class="t">'+esc(m.text||'')+'</div>';
   }
-  // 禁止禁言机器人自己：机器人消息不显示禁言按钮
-  const muteBtn=(m.is_bot)
-    ? '<button class="btn-red" disabled title="不能禁言机器人自己">禁言</button>'
-    : '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+mid+'" data-msgid="'+esc(m.msg_id)+'" onclick="mute(this)">禁言</button>';
+  // 历史缺字段：缺 group_openid/message_id → 撤回/禁言不可用，提示"历史记录缺少 OpenID"
+  const noOpenid=!m.group_openid;
+  const noRecMsgId=!m.msg_id;
+  // 禁止禁言机器人自己：机器人消息不显示禁言按钮；缺 member_openid 或群 OpenID 也禁用
+  const canMute=!m.is_bot && mid && !noOpenid;
+  const muteBtn=canMute
+    ? '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+mid+'" data-msgid="'+esc(m.msg_id)+'" onclick="mute(this)">禁言</button>'
+    : '<button class="btn-red" disabled title="'+(m.is_bot?'不能禁言机器人自己':'历史记录缺少 OpenID')+'">禁言</button>';
+  const canRecall=!noOpenid && !noRecMsgId;
+  const recallBtn=canRecall
+    ? '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+esc(m.msg_id)+'" onclick="recall(this)">撤回</button>'
+    : '<button class="btn-red" disabled title="历史记录缺少 OpenID">撤回</button>';
   return '<div class="msg'+(m.recalled?' recalled':'')+'" data-msgid="'+esc(m.msg_id)+'"><div class="head"><span><span class="nick">'+botTag+esc(m.nickname)+'</span>('+esc(m.user_id)+')</span><span>群 '+esc(m.group_id)+' · '+esc(m.time)+'</span></div>'+
     body+
     '<div class="meta">'+recTag+'<span>ID: '+esc(m.msg_id)+'</span>'+
-    '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+esc(m.msg_id)+'" onclick="recall(this)">撤回</button>'+
+    recallBtn+
     muteDurControl(m)+
     muteBtn+'</div></div>';
 }
@@ -1147,6 +1231,29 @@ async function mute(btn){
 async function loadGroups(){
   const r=await api('/api/groups');
   if(r.ok&&r.groups){const sel=document.getElementById('gid'),cur=sel.value;sel.innerHTML='<option value="">全部群</option>'+r.groups.map(g=>'<option value="'+esc(g)+'">'+esc(g)+'</option>').join('');sel.value=cur;}
+}
+// ===== 指定群发消息面板：加载已映射群（含真实 group_openid）=====
+async function loadSendGroups(){
+  try{
+    const r=await api('/api/groups/detail');
+    const sel=document.getElementById('sendGid');
+    if(r.ok&&r.groups){
+      const cur=sel.value;
+      sel.innerHTML='<option value="">指定群发消息 → 选择群</option>'+
+        r.groups.map(function(g){return '<option value="'+esc(g.group_openid||g.group_id)+'">'+(g.group_openid?'[真实]':'[映射] ')+esc(g.group_id)+(g.group_openid?' ('+esc(g.group_openid.slice(0,10))+'...)':'')+'</option>';}).join('');
+      sel.value=cur;
+    }
+  }catch(e){}
+}
+async function doSend(){
+  const goid=document.getElementById('sendGid').value;
+  const text=document.getElementById('sendText').value.trim();
+  const msg=document.getElementById('sendMsg');
+  if(!goid){ msg.textContent='请选择目标群'; msg.style.color='var(--red)'; return; }
+  if(!text){ msg.textContent='请输入发送内容'; msg.style.color='var(--red)'; return; }
+  const r=await api('/api/send',{method:'POST',body:JSON.stringify({group_openid:goid,text:text})});
+  if(r.ok){ msg.textContent='已发送到群 '+(goid.slice(0,12)); msg.style.color='var(--green)'; document.getElementById('sendText').value=''; }
+  else{ msg.textContent=r.error||'发送失败'; msg.style.color='var(--red)'; }
 }
 (async function init(){ checkAuth(); })();
 </script>
