@@ -253,25 +253,50 @@ def push_message(onebot: dict):
         pass
 
 
-def push_bot_message(text: str, group_id: str, group_openid: str = "", nickname: str = "云朵"):
+def push_bot_message(text: str, group_id: str, group_openid: str = "", nickname: str = "云朵",
+                     media_url: str = "", media_type: str = "", media_file: str = ""):
     """机器人发送成功回调：把机器人自己发出的消息写入网页消息缓存。
-    供主程序统一发送函数发送成功后调用，标记 sender 为机器人/云朵，前端显示 Bot 标签。"""
+    供主程序统一发送函数发送成功后调用，标记 sender 为机器人/云朵，前端显示 Bot 标签。
+    media_url/media_type/media_file：若有媒体(图片/视频/语音)，传 URL 或本地文件路径及类型。"""
     try:
+        import re as _re
+        _txt = str(text or "")
+        _media_url = str(media_url or "")
+        _media_type = str(media_type or "").lower()
+        _media_file = str(media_file or "")
+        # 从 CQ 码里自动提取媒体（调用方未显式传 media_* 时兜底）
+        _m_img = _re.search(r'\[CQ:image,file=([^\]]+)\]', _txt)
+        _m_video = _re.search(r'\[CQ:video,file=([^\]]+)\]', _txt)
+        _m_record = _re.search(r'\[CQ:record,file=([^\]]+)\]', _txt)
+        if not _media_url:
+            if _m_img:
+                _media_type, _media_url = "image", _m_img.group(1).strip()
+            elif _m_video:
+                _media_type, _media_url = "video", _m_video.group(1).strip()
+            elif _m_record:
+                _media_type, _media_url = "voice", _m_record.group(1).strip()
+        # 去掉 CQ 码，保留纯文本（媒体单独存字段）
+        _clean = _re.sub(r'\[CQ:[^\]]+\]', '', _txt).strip()
         onebot = {
             "post_type": "message",
             "message_type": "group",
             "group_id": str(group_id),
             "user_id": "",
-            "message": str(text or ""),
-            "raw_message": str(text or ""),
+            "message": _txt,
+            "raw_message": _txt,
             "sender": {"nickname": nickname or "云朵"},
             "_official_group_openid": str(group_openid or ""),
             "_official_user_openid": "",
             "_official_msg_id": "",
             "_is_bot": True,
+            # 显式传媒体信息：类型、URL/路径，供 _store_message 正确分派
+            "_bot_media_url": _media_url,
+            "_bot_media_type": _media_type,
+            "_bot_media_file": _media_file,
+            "_bot_text": _clean or _txt,
         }
         _queue.put(onebot)
-        print(f"[中控台] 🤖 机器人发送已记录: group={group_id} text={str(text)[:20]!r}")
+        print(f"[中控台] 🤖 机器人发送已记录: group={group_id} type={_media_type or 'text'} text={_clean[:20]!r} media={_media_url[:40]!r}")
     except Exception:
         pass
 
@@ -295,7 +320,7 @@ def _store_message(onebot: dict):
             print(f"[中控台] 💾 缓存消息: {str(msg)[:20]!r} 当前{len(_msgs)}条")
         except Exception:
             pass
-        images, voices, videos, text_parts = [], [], [], []
+        images, voices, videos, text_parts, local_paths = [], [], [], [], []
         msg_type = "text"
         if isinstance(msg, list):
             for seg in msg:
@@ -326,6 +351,23 @@ def _store_message(onebot: dict):
                         msg_type = "video"
         elif isinstance(msg, str):
             text_parts.append(msg)
+        # 机器人发送的媒体：统一发送出口显式传 _bot_media_type/_bot_media_url/_bot_media_file → 正确分派
+        _bmt = str(onebot.get("_bot_media_type") or "").lower()
+        _bmu = str(onebot.get("_bot_media_url") or "")
+        _bmf = str(onebot.get("_bot_media_file") or "")
+        if _bmt:
+            if _bmt == "image":
+                if _bmu:
+                    images.append(_bmu)
+                if _bmf:
+                    local_paths.append(_bmf)
+                msg_type = "image"
+            elif _bmt == "voice":
+                voices.append({"url": _bmu, "duration": 0})
+                msg_type = "voice"
+            elif _bmt in ("video", "file"):
+                videos.append({"url": _bmu or _bmf, "duration": 0, "size": 0, "file": _bmf})
+                msg_type = "video"
         text = str(onebot.get("raw_message") or " ".join(text_parts) or "")
         # 图片附件：_attachment_image_urls 是明确的图片 url；语音消息不把附件当图片渲染
         _att_only_img = onebot.get("_attachment_image_urls") or []
@@ -341,7 +383,6 @@ def _store_message(onebot: dict):
                     images.append(a)
         # ===== 本地化图片：官方附件已被适配器同步下载到本地（.qq-images），
         # url 带时效签名会过期裂图，前端优先用本地路径经 /api/image 展示 =====
-        local_paths = []
         _lp = onebot.get("_local_image_paths") or []
         if isinstance(_lp, list):
             for _p in _lp:
@@ -519,6 +560,16 @@ def do_recall(group_id: str, msg_id: str, admin: str = ""):
     return _ok, _err
 
 
+def _is_bot_openid(member_openid: str) -> bool:
+    """判断目标 member_openid 是否为机器人自身。"""
+    try:
+        import official_bot_adapter as _oba
+        _bot = _oba.get_bot_openid_sync()
+        return bool(_bot and member_openid and str(member_openid) == str(_bot))
+    except Exception:
+        return False
+
+
 def do_mute(group_id: str, member_id: str, duration_text: str = "", admin: str = ""):
     """网页禁言：member_id 可为数字假QQ或官方 member_openid；时长用多单位文本（s/m/h/d）。
     复用主程序 mute_monitor.解析时长文本 解析，时长不得写死。"""
@@ -527,6 +578,9 @@ def do_mute(group_id: str, member_id: str, duration_text: str = "", admin: str =
     mid = _resolve_member_openid(member_id)
     if not mid:
         return False, "无法解析成员 OpenID，禁言失败"
+    # 禁止禁言机器人自己：目标为机器人自身 openid 直接拒绝，不调腾讯接口
+    if _is_bot_openid(mid):
+        return False, "不能禁言机器人自己"
     # ===== 解析时长（支持 30s / 5m / 2h / 1d / 30min / 1天 等组合） =====
     _txt = str(duration_text or "").strip()
     if not _txt:
@@ -554,7 +608,7 @@ def do_mute(group_id: str, member_id: str, duration_text: str = "", admin: str =
         _ok, _err = bool(_r), ""
     # 40103004 = 目标为管理员/群主/机器人，直接提示不能禁言，不重试
     if not _ok and _err and "40103004" in str(_err):
-        return False, "不能禁言该成员（目标为管理员/群主）"
+        return False, "不能禁言该成员（目标为管理员/群主/机器人）"
     return _ok, (_err or ("禁言成功" if _ok else "禁言失败"))
 
 
@@ -601,26 +655,25 @@ class Handler(BaseHTTPRequestHandler):
             return {}
 
     def _serve_local_image(self, rel: str):
-        """把本地图片文件安全地返回给前端（防目录穿越）。rel 可为相对 .qq-images 的路径或绝对路径。"""
+        """把本地图片文件安全地返回给前端（防目录穿越）。
+        rel 可为绝对路径或相对项目根路径；仅允许项目目录内的文件。"""
         try:
             if not rel:
                 self._send_json({"ok": False, "error": "bad path"}, 400)
                 return
             root = os.path.dirname(os.path.abspath(__file__))
-            base = os.path.abspath(os.path.join(root, ".qq-images"))
-            # 归一化：绝对路径时剥离 .qq-images 前缀（base 与 rel 统一转正斜杠比较）
+            root_abs = os.path.abspath(root)
             _norm = rel.replace("\\", "/")
-            _base = base.replace("\\", "/")
-            if _norm.lower().startswith((_base + "/").lower()):
-                rel = _norm[len(_base) + 1:]
-            elif _norm.lower().startswith(".qq-images/"):
-                rel = _norm[len(".qq-images/"):]
-            rel = rel.replace("\\", "/")
-            if not rel or ".." in rel or rel.startswith("/") or ":" in rel:
+            if _norm.startswith(("http://", "https://")):
                 self._send_json({"ok": False, "error": "bad path"}, 400)
                 return
-            target = os.path.abspath(os.path.join(base, rel))
-            if os.path.commonpath([base, target]) != base:
+            # 绝对路径直接用；相对路径按项目根解析
+            if os.path.isabs(rel):
+                target = os.path.abspath(rel)
+            else:
+                target = os.path.abspath(os.path.join(root_abs, _norm))
+            # 防目录穿越：目标必须落在项目根内
+            if os.path.commonpath([root_abs, target]) != root_abs:
                 self._send_json({"ok": False, "error": "bad path"}, 400)
                 return
             if not os.path.isfile(target):
@@ -987,12 +1040,16 @@ function renderMsg(m){
   } else {
     body='<div class="t">'+esc(m.text||'')+'</div>';
   }
+  // 禁止禁言机器人自己：机器人消息不显示禁言按钮
+  const muteBtn=(m.is_bot)
+    ? '<button class="btn-red" disabled title="不能禁言机器人自己">禁言</button>'
+    : '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+mid+'" data-msgid="'+esc(m.msg_id)+'" onclick="mute(this)">禁言</button>';
   return '<div class="msg'+(m.recalled?' recalled':'')+'" data-msgid="'+esc(m.msg_id)+'"><div class="head"><span><span class="nick">'+botTag+esc(m.nickname)+'</span>('+esc(m.user_id)+')</span><span>群 '+esc(m.group_id)+' · '+esc(m.time)+'</span></div>'+
     body+
     '<div class="meta">'+recTag+'<span>ID: '+esc(m.msg_id)+'</span>'+
     '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+esc(m.msg_id)+'" onclick="recall(this)">撤回</button>'+
     muteDurControl(m)+
-    '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+mid+'" data-msgid="'+esc(m.msg_id)+'" onclick="mute(this)">禁言</button></div></div>';
+    muteBtn+'</div></div>';
 }
 // 视频/文件占位块：显示时长/大小，有URL则提供点击预览或下载，绝不当图片裂图
 function fmtSize(n){

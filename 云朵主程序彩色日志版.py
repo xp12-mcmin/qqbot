@@ -18943,6 +18943,7 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
     if _ok and group_openid:
         try:
             import web_panel
+            import re as _re_bot
             # 反查数字群号：优先适配器群映射，否则用 openid_to_int 兜底
             _gid = ""
             try:
@@ -18955,7 +18956,30 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
                 pass
             if not _gid:
                 _gid = str(openid_to_int(group_openid))
-            web_panel.push_bot_message(message or "", _gid, group_openid=group_openid, nickname="云朵")
+            # 识别媒体类型与路径/URL（从 message 的 CQ 码提取）
+            _media_url = ""
+            _media_type = ""
+            _media_file = ""
+            _mbi = _re_bot.search(r'\[CQ:image,file=([^\]]+)\]', message or "")
+            _mbv = _re_bot.search(r'\[CQ:video,file=([^\]]+)\]', message or "")
+            _mbr = _re_bot.search(r'\[CQ:record,file=([^\]]+)\]', message or "")
+            if _mbi:
+                _media_type = "image"
+                _media_file = _mbi.group(1).strip()
+            elif _mbv:
+                _media_type = "video"
+                _media_file = _mbv.group(1).strip()
+            elif _mbr:
+                _media_type = "voice"
+                _media_file = _mbr.group(1).strip()
+            if _media_file:
+                _f = _media_file.replace("file:///", "").replace("file://", "")
+                if os.path.exists(_f):
+                    _media_url = _f
+                else:
+                    _media_url = _media_file
+            web_panel.push_bot_message(message or "", _gid, group_openid=group_openid, nickname="云朵",
+                                       media_url=_media_url, media_type=_media_type, media_file=_media_file)
         except Exception:
             pass
     return _ok
