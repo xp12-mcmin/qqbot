@@ -30,9 +30,11 @@ from urllib.parse import urlparse, parse_qs
 HOST = "127.0.0.1"
 # 端口：默认 8088，可用环境变量 WEB_PANEL_PORT 覆盖（便于测试/部署避开端口冲突）
 PORT = int(os.environ.get("WEB_PANEL_PORT", "8088") or 8088)
-MAX_MESSAGES = 500          # 缓存最近 500 条
+MAX_MESSAGES = 2000         # 缓存上限（内存+日志历史，最多约 2000 条）
+LOG_HISTORY_LINES = 500     # 启动时从 group_messages.log 恢复的历史条数
 SALT_BYTES = 16
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "logs", "group_messages.log")
 
 # ==================== 全局状态 ====================
 _sessions = set()           # 已登录的 session token
@@ -126,6 +128,112 @@ def _valid_session(sid: str) -> bool:
     return bool(sid) and sid in _sessions
 
 
+# ==================== 日志历史恢复 ====================
+def _load_history_from_log(limit=LOG_HISTORY_LINES):
+    """启动时从 data/logs/group_messages.log 恢复最近 N 条群消息到内存缓存。
+    日志行格式：时间 | 群=xxx | 发送者=nick(uid) | 内容=...
+    媒体以 [图片]/[视频]/[语音] <url或本地路径> 形式内嵌，解析后交给前端按类型渲染。"""
+    try:
+        if not os.path.exists(LOG_FILE):
+            return 0
+        with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+        if not lines:
+            return 0
+        tail = lines[-limit:]
+        loaded = 0
+        with _lock:
+            for raw in tail:
+                ent = _parse_log_line(raw)
+                if ent:
+                    _msgs.append(ent)
+                    loaded += 1
+            if len(_msgs) > MAX_MESSAGES:
+                del _msgs[:len(_msgs) - MAX_MESSAGES]
+        if loaded:
+            print(f"[中控台] 📂 从日志恢复历史消息 {loaded} 条（group_messages.log）")
+        return loaded
+    except Exception as e:
+        print(f"[中控台] ⚠️ 读取日志历史失败: {e}")
+        return 0
+
+
+def _parse_log_line(raw):
+    """解析一行日志为消息 entry（与 _store_message 同构，供前端渲染）。"""
+    import re as _re
+    try:
+        raw = (raw or "").strip()
+        if not raw or "|" not in raw:
+            return None
+        parts = [p.strip() for p in raw.split("|")]
+        # parts[0]=时间 parts[1]=群 parts[2]=发送者 parts[3]+ =内容（内容里可能含|）
+        if len(parts) < 4:
+            return None
+        t = parts[0]
+        grp = parts[1].replace("群=", "")
+        sender = parts[2].replace("发送者=", "")
+        content = "|".join(parts[3:]).replace("内容=", "", 1)
+        # 发送者 nick(uid)
+        uid = ""
+        m_uid = _re.search(r"\((\d+)\)\s*$", sender)
+        if m_uid:
+            uid = m_uid.group(1)
+            sender = sender[:m_uid.start()].rstrip()
+        # 提取媒体： [图片] url / [视频] fname url / [语音] url（只取url/path，忽略其后残余文字）
+        images, videos, voices, local_paths = [], [], [], []
+        def _url_token(seg):
+            seg = seg.strip()
+            if not seg:
+                return ""
+            # 取第一个像 url/path 的连续 token（http/https 或含 .qq-images 的本地路径）
+            for tok in seg.split():
+                if tok.startswith(("http://", "https://")) or ".qq-images" in tok or "/" in tok:
+                    return tok
+            return seg.split()[0]
+        def _push(kind, seg):
+            u = _url_token(seg)
+            if not u:
+                return
+            if kind == "图片":
+                if u.startswith(("http://", "https://")):
+                    images.append(u)
+                else:
+                    local_paths.append(u)
+            elif kind == "视频":
+                videos.append({"url": u, "duration": 0, "size": 0, "file": ""})
+            elif kind == "语音":
+                voices.append({"url": u, "duration": 0})
+        for mm in _re.finditer(r"\[(图片|视频|语音|文件)\]\s*([^\[]+)", content):
+            _push(mm.group(1), mm.group(2))
+        # 去掉媒体标记得到纯文本
+        text = _re.sub(r"\[(图片|视频|语音|文件)\]\s*[^\[]+", "", content).strip()
+        mtype = "text"
+        if voices:
+            mtype = "voice"
+        elif videos:
+            mtype = "video"
+        elif images:
+            mtype = "image"
+        return {
+            "time": t,
+            "group_id": grp,
+            "group_openid": "",
+            "user_id": uid,
+            "member_openid": "",
+            "nickname": sender or uid,
+            "type": mtype,
+            "text": text[:2000],
+            "images": images[:6],
+            "local_paths": local_paths[:6],
+            "voices": voices[:3],
+            "videos": videos[:3],
+            "msg_id": "",
+            "recalled": False,
+        }
+    except Exception:
+        return None
+
+
 # ==================== 消息缓存 ====================
 def push_message(onebot: dict):
     """主程序消息钩子：把一条 OneBot 格式的群消息推入缓存队列。失败静默。"""
@@ -183,8 +291,11 @@ def _store_message(onebot: dict):
                     msg_type = "voice"
                 elif _type in ("video", "file"):
                     u = _data.get("url") or _data.get("file")
-                    if u:
-                        videos.append(u)
+                    dur = _data.get("duration") or 0
+                    size = _data.get("size") or _data.get("file_size") or 0
+                    videos.append({"url": str(u or ""), "duration": int(dur or 0), "size": int(size or 0), "file": str(_data.get("file") or "")})
+                    if msg_type == "text":
+                        msg_type = "video"
         elif isinstance(msg, str):
             text_parts.append(msg)
         text = str(onebot.get("raw_message") or " ".join(text_parts) or "")
@@ -627,6 +738,13 @@ def start(loop=None, recall_fn=None, send_fn=None, group_openid_resolver=None, m
         except Exception as e:
             print(f"[中控台] ❌ 启动失败（不影响主程序）: {e}")
 
+    # 启动时从 group_messages.log 恢复历史消息到内存缓存（重启后网页历史不丢）
+    try:
+        if not _msgs:
+            _load_history_from_log()
+    except Exception:
+        pass
+
     threading.Thread(target=_consume_queue, daemon=True).start()
     threading.Thread(target=_run_server, daemon=True).start()
 
@@ -817,7 +935,7 @@ function renderMsg(m){
   const imgs=(m.images||[]).map((u,i)=>'<img src="'+esc(imgSrc(u,local[i]))+'" data-fb="'+esc(u)+'" loading="lazy" onerror="imgFail(this)">').join('');
   const recTag=m.recalled?'<span class="rec-tag">[已撤回]</span>':'';
   const mid=esc(m.member_openid||m.user_id||'');
-  // 按消息类型渲染内容：语音→[语音]占位，图片→图片，文本→文本（语音不再当图片裂图）
+  // 按消息类型渲染内容：语音→[语音]，视频/文件→[视频]占位(可点预览/下载)，图片→图片，文本→文本
   let body='';
   if(m.type==='voice' || (m.voices&&m.voices.length)){
     const vs=(m.voices||[]).map(function(v){
@@ -826,6 +944,8 @@ function renderMsg(m){
       return '<span class="voice">🔊 [语音]'+(sec?(' '+sec+'秒'):'')+'</span>';
     }).join('');
     body=vs||'<span class="voice">🔊 [语音]</span>';
+  } else if(m.type==='video' || (m.videos&&m.videos.length)){
+    body=videoPlaceholder(m.videos);
   } else if(imgs){
     body='<div class="imgs">'+imgs+'</div>';
   } else {
@@ -837,6 +957,25 @@ function renderMsg(m){
     '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+esc(m.msg_id)+'" onclick="recall(this)">撤回</button>'+
     muteDurControl(m)+
     '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+mid+'" data-msgid="'+esc(m.msg_id)+'" onclick="mute(this)">禁言</button></div></div>';
+}
+// 视频/文件占位块：显示时长/大小，有URL则提供点击预览或下载，绝不当图片裂图
+function fmtSize(n){
+  if(!n) return '';
+  n=parseInt(n);
+  if(n>=1024*1024) return (n/1024/1024).toFixed(1)+'MB';
+  if(n>=1024) return Math.round(n/1024)+'KB';
+  return n+'B';
+}
+function videoPlaceholder(vs){
+  var items=(vs||[]).map(function(v){
+    var label='🎬 [视频]';
+    if(v && v.duration){ var d=v.duration; if(d>=1000) d=Math.round(d/1000); label+=' '+d+'秒'; }
+    var sz=fmtSize(v&&v.size);
+    if(sz) label+=' '+sz;
+    if(v && v.url) return '<span class="voice">'+label+' <a class="vid-link" href="'+esc(v.url)+'" target="_blank" rel="noopener">点击预览/下载</a></span>';
+    return '<span class="voice">'+label+'</span>';
+  }).join('');
+  return items||'<span class="voice">🎬 [视频]</span>';
 }
 // 禁言时长下拉 + 自定义输入（常用档位 1m/5m/10m/30m/1h/12h/1d/7d/30d）
 // 每个下拉框按各自消息 msg_id 独立维护选中值（存 sessionStorage 的独立 key），不共用全局状态
