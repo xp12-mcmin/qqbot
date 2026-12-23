@@ -7826,36 +7826,52 @@ class MessageHandler:
                     # ============================================================
                     # 解析模型回复（严格可信，拒绝自由发挥吐槽）
                     # 格式：第一行=识别出的文字，第二行=YES/NO
+                    # 修复：把 OCR 文本证据 与 YES/NO 判定【分开解析】，
+                    #       再让本地词库对 OCR 文本兜底，避免“模型说NO但图里文字违规”漏判。
                     # ============================================================
                     import re as _re_img
                     _violate = False
                     _ocr_hit = ""
                     _lines = [ln.strip() for ln in answer.split("\n") if ln.strip()]
+                    _verdict_yes = False
+                    _verdict_no = False
+                    _ocr_parts = []
 
-                    # ① 取出"识别文字"（第一行，去掉 YES/NO/空白；便于本地词库匹配）
-                    _ocr_text = ""
+                    # ① 分开解析：判定行（整行去掉YES/NO/空白后无其余文字）只做判定；
+                    #    其余行（含真实OCR文字）才并入 OCR 证据。判定词不再混进 OCR。
                     for _ln in _lines:
-                        _cand = _re_img.sub(r'(?i)\bYES\b|\bNO\b|\s+', '', _ln)
-                        if _cand:
-                            _ocr_text += _cand
-                    # ② 本地词库前置匹配：OCR 文字命中谐音/脏话词 → 直接违规（不看画面判定）
+                        _ln_up = _ln.upper()
+                        _removed = _re_img.sub(r'(?i)\bYES\b|\bNO\b|\s+', '', _ln_up)
+                        if not _removed:
+                            # 纯判定行
+                            if _re_img.search(r'(?i)\bYES\b', _ln_up):
+                                _verdict_yes = True
+                            elif _re_img.search(r'(?i)\bNO\b', _ln_up):
+                                _verdict_no = True
+                        else:
+                            # 含真实文字 → 作为 OCR 证据保留
+                            _ocr_parts.append(_removed)
+                    _ocr_text = ''.join(_ocr_parts)
+                    # 去掉模型“无文字”占位，避免误当词库命中
+                    _ocr_text = _re_img.sub(r'(?i)(无|none|没有文字)', '', _ocr_text)
+
+                    # ② 本地词库对 OCR 证据兜底：命中即违规（不受模型 YES/NO 影响）
                     _bwd_img = getattr(self, "banned_word_detector", None)
                     if _bwd_img is not None and _ocr_text:
-                        _words_img = list(getattr(_bwd_img, "words", []) or [])
+                        _words_img = [str(_w) for _w in (getattr(_bwd_img, "words", []) or []) if _w]
                         for _w in sorted(_words_img, key=len, reverse=True):
                             if _w and _w.lower() in _ocr_text.lower():
                                 _ocr_hit = _w
                                 _violate = True
                                 print(f"[图片审核] 🚨 OCR文字命中本地词库: {_ocr_hit!r}")
                                 break
-                    # ③ 判定 YES/NO：只认明确的 YES（违规），格式不符一律保守放行，绝不误杀正常图片
+                    # ③ 模型判定：只认明确的 YES 违规；本地词库已命中则不覆盖
                     if not _violate:
-                        _has_yes = _re_img.search(r'YES', answer.upper())
-                        if _has_yes:
+                        if _verdict_yes:
                             _violate = True
                         else:
-                            # 无明确 YES（含格式不符/夹杂吐槽/无 YES/NO）→ 保守放行，避免正常图片被误杀
-                            print(f"[图片审核] ⚪ 模型未明确判定违规（无YES），保守放行: {answer[:80]!r}")
+                            # 无明确 YES（含说 NO / 格式不符 / 无判定）→ 保守放行，避免正常图片被误杀
+                            print(f"[图片审核] ⚪ 模型判定未违规(说NO或无YES)，保守放行: {answer[:80]!r}")
 
                     if not _violate:
                         print("[图片审核] ✅ 判定安全，放行")
