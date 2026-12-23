@@ -18571,7 +18571,7 @@ async def _封面失败提示(群openid: str, msg_id: str, 当前seq: int) -> No
     except Exception as _e:
         print(f"[点歌] ⚠️ 封面失败提示异常: {_异常详情(_e)}")
 
-async def send_message_official(message: str, user_openid=None, group_openid=None, official_msg_id=None,
+async def _send_message_official_impl(message: str, user_openid=None, group_openid=None, official_msg_id=None,
                                 channel_id=None, markdown=None, bypass_check: bool = False):
     """发送官方消息 - 支持纯文本、图片、语音
     channel_id: 可选，频道（Guild）场景传入，用于路由到频道发送接口
@@ -18930,6 +18930,35 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
             await asyncio.sleep(2)
     print(f"[官方适配] ❌ 发送文本最终失败（{_max_tries}次均未成功），最后一次错误: {_last_err}")
     return False
+
+
+async def send_message_official(message: str, user_openid=None, group_openid=None, official_msg_id=None,
+                                channel_id=None, markdown=None, bypass_check: bool = False):
+    """统一发送入口（兼容所有历史调用）：发送成功后把机器人自己发的群消息写入网页缓存。
+    群消息发送成功 → web_panel.push_bot_message(...)；失败不记录。"""
+    _ok = await _send_message_official_impl(
+        message, user_openid=user_openid, group_openid=group_openid,
+        official_msg_id=official_msg_id, channel_id=channel_id, markdown=markdown,
+        bypass_check=bypass_check)
+    if _ok and group_openid:
+        try:
+            import web_panel
+            # 反查数字群号：优先适配器群映射，否则用 openid_to_int 兜底
+            _gid = ""
+            try:
+                import official_bot_adapter as _oba
+                for _fk, _fo in (_oba.group_id_map or {}).items():
+                    if _fo == group_openid:
+                        _gid = str(_fk)
+                        break
+            except Exception:
+                pass
+            if not _gid:
+                _gid = str(openid_to_int(group_openid))
+            web_panel.push_bot_message(message or "", _gid, group_openid=group_openid, nickname="云朵")
+        except Exception:
+            pass
+    return _ok
 
 
     

@@ -39,6 +39,7 @@ LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "log
 # ==================== 全局状态 ====================
 _sessions = set()           # 已登录的 session token
 _msgs = []                  # 环形消息缓存
+_msg_seq = [0]              # 消息序号：为无 msg_id 的消息生成唯一合成 id（供增量刷新定位）
 _lock = threading.Lock()
 _queue = queue.Queue()      # 消息推送队列
 _srv = None                 # HTTP server
@@ -146,6 +147,10 @@ def _load_history_from_log(limit=LOG_HISTORY_LINES):
             for raw in tail:
                 ent = _parse_log_line(raw)
                 if ent:
+                    # 日志恢复无官方 msg_id → 生成合成唯一id供前端增量定位
+                    if not ent.get("msg_id"):
+                        _msg_seq[0] += 1
+                        ent["msg_id"] = f"hist_{_msg_seq[0]}"
                     _msgs.append(ent)
                     loaded += 1
             if len(_msgs) > MAX_MESSAGES:
@@ -248,6 +253,29 @@ def push_message(onebot: dict):
         pass
 
 
+def push_bot_message(text: str, group_id: str, group_openid: str = "", nickname: str = "云朵"):
+    """机器人发送成功回调：把机器人自己发出的消息写入网页消息缓存。
+    供主程序统一发送函数发送成功后调用，标记 sender 为机器人/云朵，前端显示 Bot 标签。"""
+    try:
+        onebot = {
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": str(group_id),
+            "user_id": "",
+            "message": str(text or ""),
+            "raw_message": str(text or ""),
+            "sender": {"nickname": nickname or "云朵"},
+            "_official_group_openid": str(group_openid or ""),
+            "_official_user_openid": "",
+            "_official_msg_id": "",
+            "_is_bot": True,
+        }
+        _queue.put(onebot)
+        print(f"[中控台] 🤖 机器人发送已记录: group={group_id} text={str(text)[:20]!r}")
+    except Exception:
+        pass
+
+
 def _consume_queue():
     while True:
         try:
@@ -319,6 +347,11 @@ def _store_message(onebot: dict):
             for _p in _lp:
                 if isinstance(_p, str) and _p.strip():
                     local_paths.append(_p)
+        # 消息唯一ID：优先官方真实 msg_id（ROBOT1.0_...）；机器人发送无官方id → 生成合成唯一id供前端增量定位
+        _seq_id = str(onebot.get("_official_msg_id") or onebot.get("message_id") or "")
+        if not _seq_id:
+            _msg_seq[0] += 1
+            _seq_id = f"local_{_msg_seq[0]}"
         entry = {
             "time": time.strftime("%H:%M:%S"),
             "group_id": str(onebot.get("group_id", "")),
@@ -326,14 +359,15 @@ def _store_message(onebot: dict):
             "user_id": str(onebot.get("user_id", "")),
             "member_openid": str(onebot.get("_official_user_openid") or ""),
             "nickname": str(sender.get("nickname") or sender.get("card") or onebot.get("user_id", "")),
+            # 是否机器人自己发的消息（self_id 命中 或 显式 _is_bot 标记）
+            "is_bot": bool(onebot.get("_is_bot") or (onebot.get("self_id") and onebot.get("user_id") and str(onebot.get("self_id")) == str(onebot.get("user_id")))),
             "type": msg_type,
             "text": text[:2000],
             "images": images[:6],
             "local_paths": local_paths[:6],
             "voices": voices[:3],
             "videos": videos[:3],
-            # 撤回必须用官方真实 msg_id（ROBOT1.0_...），不能用 OneBot message_id/假QQ
-            "msg_id": str(onebot.get("_official_msg_id") or onebot.get("message_id") or ""),
+            "msg_id": _seq_id,
             "recalled": False,
         }
         with _lock:
@@ -795,6 +829,7 @@ button:hover{border-color:var(--accent);color:var(--accent)}
 .dur-select{width:74px;padding:2px 4px;font-size:11px;background:var(--bg);border:1px solid var(--border);color:var(--fg);border-radius:4px}
 .dur-custom{width:54px;padding:2px 6px;font-size:11px;background:var(--bg);border:1px solid var(--border);color:var(--fg);border-radius:4px}
 .mute-badge{display:inline-block;color:var(--green);font-size:11px;padding:1px 6px;background:var(--card);border:1px solid var(--green);border-radius:6px;margin-right:4px}
+.bot-tag{display:inline-block;color:var(--green);font-size:11px;padding:0 6px;border:1px solid var(--green);border-radius:6px;margin-right:6px}
 .voice{display:inline-block;color:var(--accent);font-size:12px;padding:4px 10px;background:var(--card);border:1px solid var(--border);border-radius:8px}
 .msg.recalled{opacity:.5}
 .empty{color:var(--muted);text-align:center;padding:40px 0}
@@ -934,6 +969,7 @@ function renderMsg(m){
   const local=(m.local_paths||[]);
   const imgs=(m.images||[]).map((u,i)=>'<img src="'+esc(imgSrc(u,local[i]))+'" data-fb="'+esc(u)+'" loading="lazy" onerror="imgFail(this)">').join('');
   const recTag=m.recalled?'<span class="rec-tag">[已撤回]</span>':'';
+  const botTag=m.is_bot?'<span class="bot-tag">🤖 Bot</span>':'';
   const mid=esc(m.member_openid||m.user_id||'');
   // 按消息类型渲染内容：语音→[语音]，视频/文件→[视频]占位(可点预览/下载)，图片→图片，文本→文本
   let body='';
@@ -951,7 +987,7 @@ function renderMsg(m){
   } else {
     body='<div class="t">'+esc(m.text||'')+'</div>';
   }
-  return '<div class="msg'+(m.recalled?' recalled':'')+'" data-msgid="'+esc(m.msg_id)+'"><div class="head"><span><span class="nick">'+esc(m.nickname)+'</span>('+esc(m.user_id)+')</span><span>群 '+esc(m.group_id)+' · '+esc(m.time)+'</span></div>'+
+  return '<div class="msg'+(m.recalled?' recalled':'')+'" data-msgid="'+esc(m.msg_id)+'"><div class="head"><span><span class="nick">'+botTag+esc(m.nickname)+'</span>('+esc(m.user_id)+')</span><span>群 '+esc(m.group_id)+' · '+esc(m.time)+'</span></div>'+
     body+
     '<div class="meta">'+recTag+'<span>ID: '+esc(m.msg_id)+'</span>'+
     '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+esc(m.msg_id)+'" onclick="recall(this)">撤回</button>'+
