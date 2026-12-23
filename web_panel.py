@@ -839,9 +839,10 @@ function renderMsg(m){
     '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+mid+'" data-msgid="'+esc(m.msg_id)+'" onclick="mute(this)">禁言</button></div></div>';
 }
 // 禁言时长下拉 + 自定义输入（常用档位 1m/5m/10m/30m/1h/12h/1d/7d/30d）
+// 每个下拉框按各自消息 msg_id 独立维护选中值（存 sessionStorage 的独立 key），不共用全局状态
 var MUTE_PRESETS=['1m','5m','10m','30m','1h','12h','1d','7d','30d'];
 function muteDurControl(m){
-  var cur=sessionStorage.getItem('wp_mute_dur')||'';
+  var cur=sessionStorage.getItem('wp_mute_dur_'+m.msg_id)||'';  // 只读本条消息自己的时长
   var isCustom=cur && MUTE_PRESETS.indexOf(cur)<0;
   var opts=MUTE_PRESETS.map(function(p){return '<option value="'+p+'"'+(cur===p?' selected':'')+'>'+p+'</option>';}).join('');
   var sel='<select class="dur-select" data-msgid="'+esc(m.msg_id)+'" onchange="durChange(this)">'+
@@ -852,13 +853,14 @@ function muteDurControl(m){
   return sel+cust;
 }
 function durChange(sel){
-  // 选“自定义”→显示输入框；选中档位→记住到 sessionStorage
+  // 只更新/显示【本条消息】自己的下拉框，绝不写全局
   var msgid=sel.dataset.msgid;
   var cust=document.querySelector('.dur-custom[data-msgid="'+msgid+'"]');
   if(sel.value==='custom'){ if(cust) cust.style.display='inline-block'; }
   else {
     if(cust){ cust.style.display='none'; cust.value=''; }
-    if(sel.value) sessionStorage.setItem('wp_mute_dur', sel.value);
+    if(sel.value) sessionStorage.setItem('wp_mute_dur_'+msgid, sel.value);  // 存本条消息独立 key
+    else sessionStorage.removeItem('wp_mute_dur_'+msgid);
   }
 }
 async function recall(btn){
@@ -895,8 +897,10 @@ async function mute(btn){
   const r=await api('/api/mute',{method:'POST',body:JSON.stringify({group_id:gid,member_id:mid,duration:dur,admin:adminLabel()})});
   btn.disabled=false;btn.textContent='禁言';
   if(r.ok){
-    // 禁言成功：清空已记住的时长（下次重新选），并在消息上显示禁言剩余徽标
-    sessionStorage.removeItem('wp_mute_dur');
+    // 禁言成功：只清空【本条消息】的时长与输入状态，不影响其他消息
+    sessionStorage.removeItem('wp_mute_dur_'+msgId);
+    if(sel){ sel.value=''; }
+    if(cust){ cust.style.display='none'; cust.value=''; }
     const badge=document.createElement('span');
     badge.className='mute-badge';
     badge.textContent='🔇 禁言中 '+dur;
