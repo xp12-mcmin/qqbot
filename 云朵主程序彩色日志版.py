@@ -7576,42 +7576,19 @@ class MessageHandler:
             if not _warn_content:
                 _warn_content = "🚫 检测到违禁词"
 
-            # ===== 直接用 aiohttp 发主动消息（带随机 msg_seq，不带 msg_id） =====
-            # 这样能彻底避免 send_message_official 内部因 official_msg_id 触发的去重逻辑
-            token = ensure_token()
-            if not token:
-                print(f"[警告] ❌ 无有效 Token，无法发送警告")
-                return False
-            _headers = {"Authorization": f"QQBot {token}", "Content-Type": "application/json"}
-            _url = f"https://api.bot.qq.com/v2/groups/{_group_openid}/messages"
-            _payload = {"msg_type": 0, "content": _warn_content}
-            if _at_ids:
-                _payload["mentions"] = [
-                    {"openid": _o, "is_your_bot": bool(_wbot and _o == _wbot)}
-                    for _o in dict.fromkeys(_at_ids)
-                ]
-            if _seq:
-                _payload["msg_seq"] = _seq
+            # ===== 走统一发送出口（成功后在网页中控台记录本条警告） =====
+            # 带随机 msg_seq 防去重（40054005）；bypass_check=True 系统警告不走 AI 安全气囊
             try:
-                async with aiohttp.ClientSession() as _session:
-                    async with _session.post(
-                        _url, json=_payload, headers=_headers,
-                        timeout=aiohttp.ClientTimeout(total=10, connect=10)
-                    ) as _resp:
-                        _resp_body = await _resp.text()
-                        if _resp.status in (200, 204):
-                            print(f"[警告] ✅ 警告消息发送成功")
-                            return True
-                        else:
-                            # 40054005 等错误码 → 静默降级
-                            print(f"[警告] ⚠️ 本群无主动发言权限，警告消息发送失败，但撤回已生效")
-                            print(f"[警告] 详情: HTTP {_resp.status} - {_resp_body[:300]}")
-                            return False
-            except asyncio.TimeoutError:
-                print(f"[警告] ⏱️ 警告消息发送超时（10s），已静默降级")
+                _ok_warn = await send_message_official(
+                    _warn_content, group_openid=_group_openid,
+                    at_openids=_at_ids, bypass_check=True, official_msg_seq=_seq)
+                if _ok_warn:
+                    print(f"[警告] ✅ 警告消息发送成功（已入中控台）")
+                    return True
+                print(f"[警告] ⚠️ 警告消息发送失败（撤回已生效，未入中控台）")
                 return False
-            except aiohttp.ClientError as _ce:
-                print(f"[警告] ⚠️ 本群无主动发言权限，警告消息发送失败（{type(_ce).__name__}: {_ce}），但撤回已生效")
+            except Exception as _e_warn:
+                print(f"[警告] ⚠️ 警告消息发送异常: {_异常详情(_e_warn)}")
                 return False
         except Exception as e:
             print(f"[警告] ⚠️ 本群无主动发言权限，警告消息发送失败（{type(e).__name__}: {e}），但撤回已生效")
@@ -19023,6 +19000,11 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
     if _has_at:
         _at_prefix = "".join(f"<@{_oid}>" for _oid in dict.fromkeys(_at_openids))
         _content_with_at = (_at_prefix + " " + clean_message).strip()
+    # 记录最终实际发送文本（含 @ 富媒体标记，供网页中控台显示 @ 昵称）
+    if _has_at and not _气囊拦截:
+        _最终发送文本 = _content_with_at
+    elif not _气囊拦截:
+        _最终发送文本 = clean_message
 
     # ===== 频道（Guild）发送路由：若传入 channel_id，走频道发送接口（优先 Markdown msg_type:2） =====
     if channel_id:
@@ -19069,6 +19051,9 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
         }
     if official_msg_id:
         payload["msg_id"] = official_msg_id
+    elif official_msg_seq is not None:
+        # 主动消息也可显式指定 msg_seq（随机值防去重 40054005）
+        payload["msg_seq"] = int(official_msg_seq)
 
     print(f"[官方适配] 📤 发送文本: {clean_message[:50]}...")
 

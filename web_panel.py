@@ -40,6 +40,8 @@ AVATAR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", 
 # 头像缓存：url-hash -> 本地文件路径（避免重复下载；下载失败/过期回退默认头像）
 _avatar_cache = {}
 _avatar_cache_lock = threading.Lock()
+_openid_name_map = {}   # member_openid -> nickname（供前端把 @openid 渲染成 @昵称）
+_openid_name_lock = threading.Lock()
 
 
 def _cache_avatar(avatar_url: str) -> str:
@@ -693,6 +695,15 @@ def _store_message(onebot: dict):
         if not _seq_id:
             _msg_seq[0] += 1
             _seq_id = f"local_{_msg_seq[0]}"
+        # ===== 成员昵称映射：member_openid -> nickname，供前端把 @openid 渲染成 @昵称 =====
+        try:
+            _mid_open = str(onebot.get("_official_user_openid") or "")
+            _nick = str(sender.get("nickname") or sender.get("card") or "")
+            if _mid_open and _nick:
+                with _openid_name_lock:
+                    _openid_name_map.setdefault(_mid_open, _nick)
+        except Exception:
+            pass
         # ===== 头像本地缓存：群友头像 author.avatar 下载到 static/avatars/，前端用本地路径渲染 =====
         _is_bot_flag = bool(onebot.get("_is_bot") or (onebot.get("self_id") and onebot.get("user_id") and str(onebot.get("self_id")) == str(onebot.get("user_id"))))
         _avatar_src = str(onebot.get("_avatar") or "")
@@ -1764,6 +1775,18 @@ var DEFAULT_AVATAR='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALA
 // 群默认头像：预编码 SVG data URI（不用 btoa，避免在脚本加载期因非 Latin1 字符抛错卡住登录页）
 var GROUP_AVATAR='data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI0NCIgaGVpZ2h0PSI0NCI+PHJlY3Qgd2lkdGg9IjQ0IiBoZWlnaHQ9IjQ0IiByeD0iMjIiIGZpbGw9IiMxYzIxMjkiLz48dGV4dCB4PSIyMiIgeT0iMzAiIGZvbnQtc2l6ZT0iMjIiIHRleHQtYW5jaG9yPSJtaWRkbGUiIGZpbGw9IiM1OGE2ZmYiPvCfkaU8L3RleHQ+PC9zdmc+';
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
+// 把 <@openid> 和 [CQ:at,qq=...] 渲染成 @昵称；昵称未知则显示 openid 后6位
+function renderAtText(t){
+  if(!t) return '';
+  return String(t)
+    .replace(/<@([A-Za-z0-9_-]+)>/g, function(m, oid){ return '@'+((openidNameMap[oid]&&openidNameMap[oid].trim())?openidNameMap[oid].trim():('...'+oid.slice(-6))); })
+    .replace(/\\[CQ:at,qq=([^\\]]+)\\]/g, function(m, oid){ return '@'+((openidNameMap[oid]&&openidNameMap[oid].trim())?openidNameMap[oid].trim():('...'+oid.slice(-6))); });
+}
+var openidNameMap={};   // member_openid -> 昵称（后端 _store_message 填充，前端查询）
+// 从 /api/messages 返回的条目中同步昵称映射
+function syncOpenidNames(msgs){
+  (msgs||[]).forEach(function(m){ if(m.member_openid && m.nickname) openidNameMap[m.member_openid]=m.nickname; });
+}
 function debouncedLoad(){ clearTimeout(timer); timer=setTimeout(load,300); }
 function debouncedLoadGroups(){ clearTimeout(gTimer); gTimer=setTimeout(loadGroups,300); }
 function api(url,opt={}){
@@ -1877,6 +1900,7 @@ async function load(){
   const r=await api('/api/messages?limit=200&group='+encodeURIComponent(currentGroup));
   if(!r.ok){ if(r.error==='未登录'){ location.reload(); return; } return; }
   const msgs=r.messages||[];
+  syncOpenidNames(msgs);  // 同步 member_openid -> 昵称，供 @ 渲染
   // 顶部当前群信息
   document.getElementById('curName').textContent=currentGroup;
   document.getElementById('curSub').textContent='群号 '+currentGroup+(currentGroupOpenid?(' · OpenID '+esc(currentGroupOpenid.slice(0,12))+'...'):'');
@@ -1989,7 +2013,7 @@ function renderMsg(m){
   // 先文本后媒体：文字+图片混合时两样都显示（QQ 习惯）；纯图片/无有效文字时不显示"（空消息）"占位
   const hasMedia=(m.images&&m.images.length)||(m.voices&&m.voices.length)||(m.videos&&m.videos.length)||(m.files&&m.files.length)||(m.type==='forward')||(m.forwards&&m.forwards.length);
   const _txt=(m.text||'').trim();
-  const txtHtml=(_txt && (!hasMedia || _txt!=='（空消息）'))?'<div class="t">'+esc(_txt)+'</div>':'';
+  const txtHtml=(_txt && (!hasMedia || _txt!=='（空消息）'))?'<div class="t">'+esc(renderAtText(_txt))+'</div>':'';
   if(m.type==='forward' || (m.forwards&&m.forwards.length)){
     body=renderForward(m.forwards);
   } else {
