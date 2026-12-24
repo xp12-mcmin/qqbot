@@ -543,9 +543,21 @@ def _store_message(onebot: dict):
             "forwards": [],
         }
         with _lock:
-            _msgs.append(entry)
-            if len(_msgs) > MAX_MESSAGES:
-                del _msgs[:len(_msgs) - MAX_MESSAGES]
+            # 去重窗口：同秒 + 同群 + 同 is_bot + 同文本 + 同官方msgid → 视为重复，丢弃避免缓存双记
+            _dup = False
+            if _msgs:
+                _last = _msgs[-1]
+                _same_time = (_last.get("time") == entry["time"])
+                _same_grp = (_last.get("group_id") == entry["group_id"])
+                _same_bot = (bool(_last.get("is_bot")) == entry["is_bot"])
+                _same_txt = (_last.get("text") == entry["text"])
+                _same_mid = (str(_last.get("msg_id")) == str(entry["msg_id"])) and entry["msg_id"]
+                if _same_time and _same_grp and _same_bot and _same_txt and (_same_mid or _same_bot):
+                    _dup = True
+            if not _dup:
+                _msgs.append(entry)
+                if len(_msgs) > MAX_MESSAGES:
+                    del _msgs[:len(_msgs) - MAX_MESSAGES]
     except Exception:
         pass
 
@@ -1319,6 +1331,7 @@ var lastGroupCounts={};       // group_id -> 上次消息数，用于非当前�
 var lastFilterGroup='';       // 消息区当前渲染所属群
 var renderedIds={};           // 当前群已渲染 msg_id 集合
 var atList=[];                // 已@成员 {oid, nick}
+var sending=false;           // 发送在途锁：防止 Enter 自动重复/双击 重复发送同一条消息
 var muteInfo={}, muteTicker=null;
 var DEFAULT_AVATAR='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 var GROUP_AVATAR='data:image/svg+xml;base64,'+btoa('<svg xmlns="http://www.w3.org/2000/svg" width="44" height="44"><rect width="44" height="44" rx="22" fill="#1c2129"/><text x="22" y="30" font-size="22" text-anchor="middle" fill="#58a6ff">👥</text></svg>');
@@ -1707,29 +1720,36 @@ function atMember(btn){
   input.focus();
 }
 async function doSend(){
-  const text=document.getElementById('sendText').value;
-  const msg=document.getElementById('sendMsg');
-  if(!currentGroup){ msg.textContent='请先在左侧选择群'; msg.style.color='var(--red)'; return; }
-  const atOids=atList.map(function(a){return a.oid;});
-  const labels=atList.map(function(a){return '@'+a.nick;});
-  let clean=text;
-  for(let i=0;i<labels.length;i++){ clean=clean.split(labels[i]).join(''); }
-  clean=clean.replace(/^\\s+|\\s+$/g,'');
-  if(!clean){ msg.textContent='请输入发送内容（可先@人再输入文字）'; msg.style.color='var(--red)'; return; }
-  const goid=currentGroupOpenid||currentGroup;
-  const r=await api('/api/send',{method:'POST',body:JSON.stringify({group_openid:goid,text:clean,at_openids:atOids})});
-  if(r.ok){
-    msg.textContent='已发送到当前群';
-    msg.style.color='var(--green)';
-    document.getElementById('sendText').value='';
-    atList=[];
-    load();  // 立即刷新当前群消息区，显示机器人新消息
-  }
-  else{
-    // 群未开启主动发言 40034105 → 明确提示
-    msg.textContent=r.error||'发送失败';
-    msg.style.color='var(--red)';
-    if(r.error && r.error.indexOf('40034105')>=0){ alert('该群未开启机器人主动发言权限，无法发送。'); }
+  // 在途锁：上一次 /api/send 尚未返回时，忽略重复触发（Enter 自动重复/双击/按钮连点）
+  if(sending){ return; }
+  sending=true;
+  try{
+    const text=document.getElementById('sendText').value;
+    const msg=document.getElementById('sendMsg');
+    if(!currentGroup){ msg.textContent='请先在左侧选择群'; msg.style.color='var(--red)'; return; }
+    const atOids=atList.map(function(a){return a.oid;});
+    const labels=atList.map(function(a){return '@'+a.nick;});
+    let clean=text;
+    for(let i=0;i<labels.length;i++){ clean=clean.split(labels[i]).join(''); }
+    clean=clean.replace(/^\\s+|\\s+$/g,'');
+    if(!clean){ msg.textContent='请输入发送内容（可先@人再输入文字）'; msg.style.color='var(--red)'; return; }
+    const goid=currentGroupOpenid||currentGroup;
+    const r=await api('/api/send',{method:'POST',body:JSON.stringify({group_openid:goid,text:clean,at_openids:atOids})});
+    if(r.ok){
+      msg.textContent='已发送到当前群';
+      msg.style.color='var(--green)';
+      document.getElementById('sendText').value='';
+      atList=[];
+      load();  // 立即刷新当前群消息区，显示机器人新消息
+    }
+    else{
+      // 群未开启主动发言 40034105 → 明确提示
+      msg.textContent=r.error||'发送失败';
+      msg.style.color='var(--red)';
+      if(r.error && r.error.indexOf('40034105')>=0){ alert('该群未开启机器人主动发言权限，无法发送。'); }
+    }
+  } finally {
+    sending=false;  // 响应后解除在途锁，允许下次发送
   }
 }
 (async function init(){ checkAuth(); })();

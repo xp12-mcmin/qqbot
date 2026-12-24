@@ -18577,6 +18577,29 @@ async def _封面失败提示(群openid: str, msg_id: str, 当前seq: int) -> No
     except Exception as _e:
         print(f"[点歌] ⚠️ 封面失败提示异常: {_异常详情(_e)}")
 
+def _提取官方消息id(resp_body: str) -> str:
+    """从官方群消息发送接口的 200 响应体提取真实 message_id。
+    规范：{"code":0,"data":{"id":"<新消息id>", "ext_info":"..."}}
+    兼容：部分主动接口把 id 藏在 data.ext_info（本身是 JSON 字符串）。
+    解析不出则返回空串（由调用方决定用合成 local_ id 兜底）。"""
+    import json as _json
+    try:
+        _respj = _json.loads(resp_body or "{}")
+        _data = _respj.get("data") or {}
+        _mid = str(_data.get("id") or "") or ""
+        if _mid:
+            return _mid
+        _ext = _data.get("ext_info") or ""
+        if isinstance(_ext, str) and _ext.strip() and _ext.strip()[:1] in ("{", "["):
+            _extj = _json.loads(_ext)
+            _mid = str(_extj.get("id") or _extj.get("msg_id") or "") or ""
+            if _mid:
+                return _mid
+        # 顶层 data.id 都没有时，尝试顶层 id
+        return str(_respj.get("id") or "") or ""
+    except Exception:
+        return ""
+
 async def _send_message_official_impl(message: str, user_openid=None, group_openid=None, official_msg_id=None,
                                 channel_id=None, markdown=None, bypass_check: bool = False,
                                 at_openids=None):
@@ -18709,12 +18732,8 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
                             print(f"[官方适配] ✅ 图片消息发送成功"
                                   + (f"（第{_try}次尝试）" if _try > 1 else ""))
                             # 提取官方返回的真实消息 id（供机器人自己图片消息撤回）
-                            _sent_img_msg_id = ""
-                            try:
-                                _ri = json.loads(resp_body or "{}")
-                                _sent_img_msg_id = str(((_ri.get("data") or {}).get("id")) or "") or ""
-                            except Exception:
-                                _sent_img_msg_id = ""
+                            # 兼容 data.id 与 data.ext_info 内含 JSON
+                            _sent_img_msg_id = _提取官方消息id(resp_body)
                             return (True, _sent_img_msg_id, _最终发送文本, _气囊拦截)
                         _last_err = f"HTTP {resp.status} {resp_body[:200]}"
                         # 去重/过期/无权限等确定性错误 → 不重试
@@ -18803,12 +18822,7 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
                     if resp.status == 200:
                         print("[官方适配] ✅ 语音消息发送成功")
                         # 提取官方返回的真实消息 id（供机器人自己语音消息撤回）
-                        _sent_vc_msg_id = ""
-                        try:
-                            _rv = json.loads(resp_body or "{}")
-                            _sent_vc_msg_id = str(((_rv.get("data") or {}).get("id")) or "") or ""
-                        except Exception:
-                            _sent_vc_msg_id = ""
+                        _sent_vc_msg_id = _提取官方消息id(resp_body)
                         return (True, _sent_vc_msg_id, _最终发送文本, _气囊拦截)
                     else:
                         print(f"[官方适配] ❌ 发送语音失败: HTTP {resp.status} - {resp_body[:300]}")
@@ -18947,13 +18961,9 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
                         else:
                             print("[官方适配] ✅ 文本消息发送成功")
                         # 提取官方返回的消息 id，供机器人自己消息的撤回
-                        _sent_msg_id = ""
-                        try:
-                            import json as _json
-                            _respj = _json.loads(resp_body or "{}")
-                            _sent_msg_id = str(((_respj.get("data") or {}).get("id")) or "") or ""
-                        except Exception:
-                            _sent_msg_id = ""
+                        _sent_msg_id = _提取官方消息id(resp_body)
+                        if not _sent_msg_id:
+                            print(f"[官方适配] ⚠️ 发送成功但回执无 data.id，body 前200字: {resp_body[:200]!r}")
                         return (True, _sent_msg_id, _最终发送文本, _气囊拦截)
                     else:
                         print(f"[官方适配] ❌ 发送文本失败: HTTP {resp.status} - {resp_body[:300]}")
