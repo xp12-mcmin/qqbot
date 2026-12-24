@@ -18681,7 +18681,7 @@ def _提取官方消息id(resp_body: str) -> str:
 
 async def _send_message_official_impl(message: str, user_openid=None, group_openid=None, official_msg_id=None,
                                 channel_id=None, markdown=None, bypass_check: bool = False,
-                                at_openids=None, official_msg_seq=None):
+                                at_openids=None, official_msg_seq=None, no_retry: bool = False):
     """发送官方消息 - 支持纯文本、图片、语音
     channel_id: 可选，频道（Guild）场景传入，用于路由到频道发送接口
     markdown: 可选，频道场景传入 Markdown 内容（msg_type:2），优先于纯文本
@@ -18799,7 +18799,8 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
         # 说明：图片消息体较大，官方接口偶发 10s 超时；单次失败不代表发不出去，必须重试。
         import asyncio as _asio_img
         _last_err = ""
-        for _try in range(1, 4):
+        _img_max_tries = 1 if no_retry else 3   # 网页人工图片不自动重试
+        for _try in range(1, _img_max_tries + 1):
             try:
                 # 首次 10s；重试时放宽到 20s，给大图留足上传时间
                 _to = 10 if _try == 1 else 20
@@ -18830,9 +18831,9 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
             except Exception as e:
                 _last_err = f"{type(e).__name__}: {e}"
                 print(f"[官方适配] ❌ 发送图片异常(第{_try}次): {_last_err}")
-            if _try < 3:
+            if _try < _img_max_tries and not no_retry:
                 await _asio_img.sleep(_try)  # 1s → 2s 退避
-        print(f"[官方适配] ❌ 发送图片最终失败（已重试3次）: {_last_err}")
+        print(f"[官方适配] ❌ 发送图片最终失败（{'不重试' if no_retry else '已重试3次'}）: {_last_err}")
         return False
     
     # ============================================================
@@ -19059,7 +19060,7 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
 
     # 发送请求（超时 total=30/connect=15 + 重试机制，每次异常后 session 自动关闭防连接池死锁）
     _send_timeout = aiohttp.ClientTimeout(total=30, connect=15)
-    _max_tries = 3
+    _max_tries = 1 if no_retry else 3   # 网页人工消息不自动重试，避免超时后重复发送
     _last_err = None
     for _try in range(1, _max_tries + 1):
         try:
@@ -19089,22 +19090,23 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
         except Exception as _e:
             _last_err = f"异常({type(_e).__name__}: {_e})"
             print(f"[官方适配] ❌ 发送文本异常: {type(_e).__name__}: {_e}（第{_try}/{_max_tries}次）")
-        # 未成功：等待 2 秒后重试（最后一次不等待）
-        if _try < _max_tries:
+        # 未成功：等待 2 秒后重试（最后一次不等待；no_retry 时直接结束不重试）
+        if _try < _max_tries and not no_retry:
             await asyncio.sleep(2)
-    print(f"[官方适配] ❌ 发送文本最终失败（{_max_tries}次均未成功），最后一次错误: {_last_err}")
+    print(f"[官方适配] ❌ 发送文本最终失败（{'不重试' if no_retry else f'{_max_tries}次均未成功'}），最后一次错误: {_last_err}")
     return False
 
 
 async def send_message_official(message: str, user_openid=None, group_openid=None, official_msg_id=None,
                                 channel_id=None, markdown=None, bypass_check: bool = False,
-                                at_openids=None, official_msg_seq=None):
+                                at_openids=None, official_msg_seq=None, no_retry: bool = False):
     """统一发送入口（兼容所有历史调用）：发送成功后把机器人自己发的群消息写入网页缓存。
     群消息发送成功 → web_panel.push_bot_message(...)；失败不记录。"""
     _ok = await _send_message_official_impl(
         message, user_openid=user_openid, group_openid=group_openid,
         official_msg_id=official_msg_id, channel_id=channel_id, markdown=markdown,
-        bypass_check=bypass_check, at_openids=at_openids, official_msg_seq=official_msg_seq)
+        bypass_check=bypass_check, at_openids=at_openids, official_msg_seq=official_msg_seq,
+        no_retry=no_retry)
     # 兼容 impl 返回 (bool) 或 (bool, msg_id) 或 (bool, msg_id, final_text, intercepted)
     _气囊拦截 = False
     if isinstance(_ok, tuple):
@@ -19967,7 +19969,7 @@ async def official_bot_main(handler):
             _wp_loop,
             recall_fn=_wp_recall_fn,
             send_fn=lambda text, group_openid=None, at_openids=None: send_message_official(
-                text, group_openid=group_openid, at_openids=at_openids, bypass_check=True),
+                text, group_openid=group_openid, at_openids=at_openids, bypass_check=True, no_retry=True),
             group_openid_resolver=_wp_group_openid,
             mute_fn=_wp_mute_fn,
         )
