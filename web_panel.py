@@ -960,20 +960,29 @@ def _resolve_member_openid(user_or_openid: str) -> str:
 
 def do_recall(group_id: str, msg_id: str, admin: str = ""):
     if not msg_id:
-        return False, "缺少消息 ID"
+        return False, "缺少消息 ID", {}
     goid = _resolve_group_openid(group_id)
     if not goid:
-        return False, "无法解析群 OpenID"
+        return False, "无法解析群 OpenID", {}
     if _recall_fn is None:
-        return False, "撤回回调未注册"
-    _ok, _err = _run_coro(_recall_fn(goid, msg_id, admin))
+        return False, "撤回回调未注册", {}
+    # _run_coro 返回 (ok, err, meta)；兼容旧 (ok, err) 或裸 bool
+    _r = _run_coro(_recall_fn(goid, msg_id, admin))
+    _meta = {}
+    if isinstance(_r, tuple):
+        _ok = bool(_r[0])
+        _err = _r[1] if len(_r) >= 2 else ""
+        if len(_r) >= 3 and isinstance(_r[2], dict):
+            _meta = _r[2]
+    else:
+        _ok, _err = bool(_r), ""
     # 撤回成功 → 同步把缓存里该条消息标记为“已撤回”，刷新后仍保持灰显
     if _ok and msg_id:
         with _lock:
             for _m in _msgs:
                 if _m.get("msg_id") == msg_id:
                     _m["recalled"] = True
-    return _ok, _err
+    return _ok, _err, _meta
 
 
 def _is_bot_openid(member_openid: str) -> bool:
@@ -1448,8 +1457,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/recall":
             _admin = str(body.get("admin", "") or "")
-            ok, err = do_recall(str(body.get("group_id", "")), str(body.get("msg_id", "")), _admin)
-            self._send_json({"ok": ok, "error": err})
+            _r = do_recall(str(body.get("group_id", "")), str(body.get("msg_id", "")), _admin)
+            if isinstance(_r, tuple):
+                _ok = bool(_r[0])
+                _err = _r[1] if len(_r) >= 2 else ""
+                _meta = _r[2] if len(_r) >= 3 and isinstance(_r[2], dict) else {}
+            else:
+                _ok, _err, _meta = bool(_r), "", {}
+            self._send_json({"ok": _ok, "error": _err, "timed_out": bool(_meta.get("timed_out")), "sent": bool(_meta.get("sent", _ok))})
         elif path == "/api/mute":
             _admin = str(body.get("admin", "") or "")
             _dur = str(body.get("duration", "") or body.get("duration_text", "") or "")
@@ -1743,6 +1758,7 @@ var lastFilterGroup='';       // 消息区当前渲染所属群
 var renderedIds={};           // 当前群已渲染 msg_id 集合
 var atList=[];                // 已@成员 {oid, nick}
 var sending=false;           // 发送在途锁：防止 Enter 自动重复/双击 重复发送同一条消息
+var recalling=false;         // 撤回在途锁：防止双击/刷新重建后重复撤回同一条消息
 var muteInfo={}, muteTicker=null;
 var DEFAULT_AVATAR='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 // 群默认头像：预编码 SVG data URI（不用 btoa，避免在脚本加载期因非 Latin1 字符抛错卡住登录页）
@@ -2116,18 +2132,25 @@ async function syncMuteStatus(){
   }catch(e){}
 }
 async function recall(btn){
+  // 在途锁：防止双击/0.3s刷新重建节点后重复撤回同一条消息
+  if(recalling){ return; }
+  recalling=true;
   const gid=btn.dataset.gid, mid=btn.dataset.mid;
-  if(!mid){alert('该消息无ID');return;}
-  if(!confirm('确认撤回？'))return;
-  btn.disabled=true;btn.textContent='撤回中...';
-  const r=await api('/api/recall',{method:'POST',body:JSON.stringify({group_id:gid,msg_id:mid,admin:adminLabel()})});
-  btn.disabled=false;btn.textContent='撤回';
-  if(r.ok){
-    const msgEl=btn.closest('.msg');
-    if(msgEl) msgEl.classList.add('recalled');
-    btn.parentElement.innerHTML='<span class="rec-tag">[已撤回]</span>';
+  try{
+    if(!mid){alert('该消息无ID');return;}
+    if(!confirm('确认撤回？'))return;
+    btn.disabled=true;btn.textContent='撤回中...';
+    const r=await api('/api/recall',{method:'POST',body:JSON.stringify({group_id:gid,msg_id:mid,admin:adminLabel()})});
+    btn.disabled=false;btn.textContent='撤回';
+    if(r.ok){
+      const msgEl=btn.closest('.msg');
+      if(msgEl) msgEl.classList.add('recalled');
+      btn.parentElement.innerHTML='<span class="rec-tag">[已撤回]</span>';
+    }
+    else alert('撤回失败：'+(r.error||'未知'));
+  } finally {
+    recalling=false;
   }
-  else alert('撤回失败：'+(r.error||'未知'));
 }
 function adminLabel(){
   return localStorage.getItem('wp_admin')||('web-admin#'+String(sid).slice(0,6));
