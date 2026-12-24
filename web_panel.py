@@ -467,7 +467,7 @@ def push_bot_message(text: str, group_id: str, group_openid: str = "", nickname:
             "group_id": str(group_id),
             "user_id": "",
             "message": _txt,
-            "raw_message": _txt,
+            "raw_message": _clean,   # 清纯文本（媒体走 _bot_media_*，避免 CQ 码被当文本渲染）
             "sender": {"nickname": nickname or "云朵"},
             "_official_group_openid": str(group_openid or ""),
             "_official_user_openid": "",
@@ -479,7 +479,7 @@ def push_bot_message(text: str, group_id: str, group_openid: str = "", nickname:
             "_bot_media_url": _media_url,
             "_bot_media_type": _media_type,
             "_bot_media_file": _media_file,
-            "_bot_text": _clean or _txt,
+            "_bot_text": _clean,   # 纯文本（去 CQ 码；媒体消息为 ""，避免 CQ 码被当文本渲染）
         }
         _queue.put(onebot)
         print(f"[中控台] 🤖 机器人发送已记录: group={group_id} type={_media_type or 'text'} text={_clean[:20]!r} media={_media_url[:40]!r} msgid={str(msg_id)[:24]!r}")
@@ -660,7 +660,15 @@ def _store_message(onebot: dict):
             elif _bmt in ("video", "file"):
                 videos.append({"url": _bmu or _bmf, "duration": 0, "size": 0, "file": _bmf})
                 msg_type = "video"
-        text = str(onebot.get("raw_message") or " ".join(text_parts) or "")
+        # 机器人发送的消息优先用 _bot_text（纯文本，去 CQ 码）；否则 raw_message；再否则拼接段文本
+        _bot_clean = str(onebot.get("_bot_text") or "")
+        _is_bot_flag_pre = bool(onebot.get("_is_bot") or (onebot.get("self_id") and onebot.get("user_id") and str(onebot.get("self_id")) == str(onebot.get("user_id"))))
+        if _is_bot_flag_pre and onebot.get("_bot_text") is not None:
+            text = _bot_clean
+        else:
+            text = str(onebot.get("raw_message") or "")
+            if not text:
+                text = " ".join(text_parts) or ""
         # 图片附件：_attachment_image_urls 是明确的图片 url；语音消息不把附件当图片渲染
         # 若已从 _attachments 精确分类则不再重复追加（避免图片双渲染）
         _att_only_img = [] if _atts_processed else (onebot.get("_attachment_image_urls") or [])
