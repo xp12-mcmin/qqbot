@@ -16857,7 +16857,15 @@ async def handle_single_event(websocket, handler, data, bot_self_id):
         # 确保有self_id
         if "self_id" not in data and bot_self_id:
             data["self_id"] = bot_self_id
-        
+
+        # ===== 网页中控台推送（OneBot 单事件也记录到网页）=====
+        try:
+            if data.get("message_type") == "group" and (data.get("post_type") == "message" or "message" in data):
+                import web_panel as _wp_single
+                _wp_single.push_message(data)
+        except Exception:
+            pass
+
         # 处理消息（获取回复）
         reply = await handler.handle_message(data)
         
@@ -17032,7 +17040,15 @@ async def handle_message_event(websocket, handler, data, bot_self_id):
                         msg_id=str(data.get("_official_msg_id") or ""))
         except Exception:
             pass
-    
+
+    # ===== 网页中控台推送（OneBot 模式也记录到网页，供群消息/红点/撤回按钮使用）=====
+    try:
+        if message_type == "group" and (data.get("post_type") == "message" or "message" in data):
+            import web_panel as _wp_onebot
+            _wp_onebot.push_message(data)
+    except Exception:
+        pass
+
     # 处理消息
     reply = await handler.handle_message(data)
     
