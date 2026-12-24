@@ -1970,8 +1970,10 @@ function renderMsg(m){
   const botTag=m.is_bot?'<span class="bot-tag">🤖 Bot</span>':'';
   const mid=esc(m.member_openid||m.user_id||'');
   let body='';
-  // 先文本后媒体：文字+图片混合时两样都显示（QQ 习惯），纯图片才不显示文本
-  const txtHtml=(m.text&&m.text.trim())?'<div class="t">'+esc(m.text)+'</div>':'';
+  // 先文本后媒体：文字+图片混合时两样都显示（QQ 习惯）；纯图片/无有效文字时不显示"（空消息）"占位
+  const hasMedia=(m.images&&m.images.length)||(m.voices&&m.voices.length)||(m.videos&&m.videos.length)||(m.files&&m.files.length)||(m.type==='forward')||(m.forwards&&m.forwards.length);
+  const _txt=(m.text||'').trim();
+  const txtHtml=(_txt && (!hasMedia || _txt!=='（空消息）'))?'<div class="t">'+esc(_txt)+'</div>':'';
   if(m.type==='forward' || (m.forwards&&m.forwards.length)){
     body=renderForward(m.forwards);
   } else {
