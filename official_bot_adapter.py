@@ -1824,6 +1824,7 @@ def convert_official_to_onebot(data, openid_map=None, save_map_callback=None):
                 "_official_group_openid": group_openid,
                 "_official_msg_id": msg_id,
                 "_official_msg_type": _msg_type,
+                "_avatar": str(author.get("avatar") or author.get("user_avatar") or author.get("member_avatar") or ""),
                 "_attachment_image_urls": _attachment_urls,
                 # 【透传原始附件】保留 content_type/filename，供防撤回与日志精确解析
                 "attachments": _raw_attachments
