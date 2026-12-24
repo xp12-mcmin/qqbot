@@ -1424,7 +1424,17 @@ class Handler(BaseHTTPRequestHandler):
                     elif _ty == "forward":
                         _pv = _pv or "[聊天记录]"
                     _e["last_preview"] = _pv or "[暂无]"
-            groups = sorted(_map.values(), key=lambda g: g["last_time"], reverse=True)
+            # 按最后消息时间倒序：有最新消息的群排最上（QQ 习惯）
+            # time 是 HH:MM:SS，转成秒数比较，避免字符串排序跨日错序
+            def _time_key(_g):
+                try:
+                    _p = str(_g.get("last_time") or "").split(":")
+                    if len(_p) == 3:
+                        return int(_p[0]) * 3600 + int(_p[1]) * 60 + int(_p[2])
+                except Exception:
+                    pass
+                return -1  # 无有效时间排最下
+            groups = sorted(_map.values(), key=_time_key, reverse=True)
             self._send_json({"ok": True, "groups": groups})
         elif path == "/api/group/details":
             # 单个群详情：当前群 openid、群名、成员数等（供右侧顶部显示当前群信息）
