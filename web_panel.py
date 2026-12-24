@@ -1767,6 +1767,7 @@ var lastGroupsHash='';        // 群列表哈希，避免每0.3s全量重绘
 var lastGroupCounts={};       // group_id -> 上次消息数，用于非当前群未读累计
 var lastFilterGroup='';       // 消息区当前渲染所属群
 var renderedIds={};           // 当前群已渲染 msg_id 集合
+var forceScrollNext=false;    // 发送后强制下一轮滚到底（图片上传有延迟，确保新消息显示在底部）
 var atList=[];                // 已@成员 {oid, nick}
 var sending=false;           // 发送在途锁：防止 Enter 自动重复/双击 重复发送同一条消息
 var recalling=false;         // 撤回在途锁：防止双击/刷新重建后重复撤回同一条消息
@@ -1922,11 +1923,12 @@ async function load(){
     for(let i=0;i<rev.length;i++){ if(!renderedIds[rev[i].msg_id]) newMsgs.push(rev[i]); }
     if(newMsgs.length){
       // 追加前记录用户是否已在底部；若在底部则追加后滚到底，否则不打断向上翻历史
-      var wasAtBottom=(box.scrollHeight-box.scrollTop-box.clientHeight < 60);
+      // forceScrollNext 时（刚发送图片/文字）无条件滚到底，确保新消息在底部显示
+      var wasAtBottom=forceScrollNext || (box.scrollHeight-box.scrollTop-box.clientHeight < 60);
       if(box.querySelector('.empty')) box.innerHTML='';
       box.insertAdjacentHTML('beforeend', newMsgs.map(renderMsg).join(''));
       for(let i=0;i<newMsgs.length;i++){ if(newMsgs[i].msg_id) renderedIds[newMsgs[i].msg_id]=true; }
-      if(wasAtBottom) box.scrollTop=box.scrollHeight;
+      if(wasAtBottom){ box.scrollTop=box.scrollHeight; forceScrollNext=false; }
     }
     // 局部更新撤回状态
     for(let i=0;i<rev.length;i++){
@@ -2263,7 +2265,7 @@ async function doSend(){
         if(ir && ir.error && ir.error.indexOf('40034105')>=0){ alert('该群未开启机器人主动发言权限，无法发送图片。'); }
       }
       clearImgPreview();  // 清掉已粘贴图片（发送或失败都清）
-      if(!clean){ /* 纯图片无文字 */ load(); if(btn){ btn.disabled=false; btn.textContent=origBtn; } sending=false; return; }
+      if(!clean){ /* 纯图片无文字 */ forceScrollNext=true; load(); if(btn){ btn.disabled=false; btn.textContent=origBtn; } sending=false; return; }
       // 有文字：继续发文字
     }
     const r=await api('/api/send',{method:'POST',body:JSON.stringify({group_openid:goid,text:clean,at_openids:atOids})});
@@ -2273,6 +2275,7 @@ async function doSend(){
       input.value='';   // 清空当前群输入框 + 该群草稿
       drafts[currentGroup]='';
       atList=[];
+      forceScrollNext=true;  // 强制下一轮滚到底（图片/文字发送后新消息显示在底部）
       load();  // 立即刷新当前群消息区，显示机器人新消息
     }
     else{
