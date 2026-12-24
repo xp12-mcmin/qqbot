@@ -18992,18 +18992,35 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
         if _real and _real not in _at_openids:
             _at_openids.append(_real)
     # 补充网页"@人"传入的额外 at_openids（文本里显示 @昵称，openid 单独传）
+    # 必须为完整 member_openid(32位)；若是假QQ号/数字，反查映射成真实 openid，绝不当普通文本清理掉
     if at_openids:
         for _ao in at_openids:
             _ao = str(_ao or "").strip()
+            if not _ao:
+                continue
+            # 非 32 位 openid（假QQ/数字）→ 用适配器映射反查真实 member_openid
+            if not (len(_ao) >= 30 and ("ROBOT" in _ao or any(c.isalpha() for c in _ao) and not _ao.isdigit())):
+                try:
+                    _mapped = _uid_map.get(_ao, "")
+                    if _mapped:
+                        _ao = str(_mapped)
+                except Exception:
+                    pass
             if _ao and _ao not in _at_openids:
                 _at_openids.append(_ao)
-    # ② 去掉 content 里的 [CQ:at] 老格式（避免截断成 @cp=xxx），保留其它文本
+    # ② 构造带 @ 的正文：每个 @ 目标拼成 <@member_openid>（官方富媒体@格式），不要当普通文本清理掉
     clean_message = _re.sub(r'\[CQ:at,qq=[^\]]+\]', '', message)
     clean_message = _re.sub(r'<@[^>]+>', '', clean_message)
     clean_message = _re.sub(r'\[CQ:[^\]]+\]', '', clean_message).strip()
     if not clean_message:
         print("[官方适配] ⚠️ 消息为空，跳过发送")
         return True
+    # 有 @ 目标时，把正文替换为 <@member_openid> + 原文，供官方以富媒体@格式发送
+    _has_at = bool(_at_openids)
+    _content_with_at = clean_message
+    if _has_at:
+        _at_prefix = "".join(f"<@{_oid}>" for _oid in dict.fromkeys(_at_openids))
+        _content_with_at = (_at_prefix + " " + clean_message).strip()
 
     # ===== 频道（Guild）发送路由：若传入 channel_id，走频道发送接口（优先 Markdown msg_type:2） =====
     if channel_id:
@@ -19028,20 +19045,26 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
     else:
         return False
 
-    payload = {
-        "msg_type": 0,
-        "content": clean_message
-    }
-    # ③ 构造官方 mentions 结构：{"openid": 真实openid, "is_your_bot": bool}
+    # ===== 带 @ 的富媒体文本：用 msg_type=2(markdown) + <@member_openid>，QQ 客户端渲染为真 @；不带 @ 用普通文本 =====
     if group_openid and _at_openids:
+        # 官方富媒体 @：<@member_openid> 嵌入正文，msg_type=2
+        payload = {
+            "msg_type": 2,
+            "markdown": {"content": _content_with_at},
+        }
         try:
             mentions = []
             for _oid in dict.fromkeys(_at_openids):
                 mentions.append({"openid": _oid, "is_your_bot": bool(_bot_openid and _oid == _bot_openid)})
             payload["mentions"] = mentions
-            print(f"[官方适配] 📌 群文本 @mentions: {mentions}")
+            print(f"[官方适配] 📌 群富媒体 @mentions: {mentions} | content={_content_with_at[:60]!r}")
         except Exception as _e:
-            print(f"[官方适配] ⚠️ 构造 mentions 失败: {_e}")
+            print(f"[官方适配] ⚠️ 构造富媒体@ mentions 失败: {_e}")
+    else:
+        payload = {
+            "msg_type": 0,
+            "content": clean_message,
+        }
     if official_msg_id:
         payload["msg_id"] = official_msg_id
 
@@ -19956,7 +19979,8 @@ async def official_bot_main(handler):
         web_panel.start(
             _wp_loop,
             recall_fn=_wp_recall_fn,
-            send_fn=lambda text, group_openid=None, at_openids=None: send_message_official(text, group_openid=group_openid, at_openids=at_openids),
+            send_fn=lambda text, group_openid=None, at_openids=None: send_message_official(
+                text, group_openid=group_openid, at_openids=at_openids, bypass_check=True),
             group_openid_resolver=_wp_group_openid,
             mute_fn=_wp_mute_fn,
         )

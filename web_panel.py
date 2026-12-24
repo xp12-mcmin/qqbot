@@ -1782,9 +1782,12 @@ function renderMsg(m){
   const recallBtn=canRecall
     ? '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+esc(m.msg_id)+'" onclick="recall(this)">撤回</button>'
     : '<button class="btn-red" disabled title="历史记录缺少 OpenID">撤回</button>';
-  const atBtn=(m.is_bot||!mid)
-    ? '<button class="btn" disabled title="'+(m.is_bot?'不能@机器人自己':'缺少 OpenID，无法@')+'">@</button>'
-    : '<button class="btn" data-nick="'+esc(m.nickname)+'" data-oid="'+esc(mid)+'" onclick="atMember(this)">@</button>';
+  // @人按钮：仅当有完整 member_openid(32位) 才可@；机器人自己/缺真实OpenID则禁用
+  // 不能传昵称或假QQ，否则后端 mentions 无法命中官方 openid 导致 @ 不生效
+  const canAt=!m.is_bot && !!m.member_openid && /^[A-Za-z0-9_-]{30,}$/.test(m.member_openid||'');
+  const atBtn=canAt
+    ? '<button class="btn" data-nick="'+esc(m.nickname)+'" data-oid="'+esc(m.member_openid)+'" onclick="atMember(this)">@</button>'
+    : '<button class="btn" disabled title="'+(m.is_bot?'不能@机器人自己':(!m.member_openid?'缺少完整 member_openid，无法@':'缺少真实 OpenID，无法@'))+'">@</button>';
   const mRec=mid?muteInfo[mid]:null;
   const initMuteBadge=(mRec && mRec.remaining>0)?'<span class="mute-badge">🔇 禁言中 '+mRec.remaining+'s</span>':'';
   const avt=m.avatar||DEFAULT_AVATAR;
