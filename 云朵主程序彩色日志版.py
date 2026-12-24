@@ -18585,6 +18585,9 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
     markdown: 可选，频道场景传入 Markdown 内容（msg_type:2），优先于纯文本
     bypass_check: True=系统级消息，绕过安全气囊审查（不跑本地词库与 AI 审核）"""
     # ===== 【安全气囊】发送前最终拦截：本地违禁词 + AI 审核 =====
+    # 记录是否拦截替换 + 实际最终发送文本（供统一发送出口在网页中控台里标注"已拦截/已替换"）
+    _气囊拦截 = False
+    _最终发送文本 = message
     try:
         if bypass_check or _是否系统消息(message):
             # 系统消息直接放行，不打印、不审查
@@ -18599,8 +18602,12 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
                     print(f"\033[91m\033[1m🚨 [安全气囊触发] AI 生成内容违规，已替换为标准拒绝话术。\033[0m")
                     print(f"\033[91m[安全气囊] 发送拦截AI判定违规 | 原文(前80字): {_原文本[:80]!r}\033[0m")
                     message = 安全气囊拒绝话术
+            # 原文被本地词库/AI 替换 → 记录为"已拦截/已替换"
+            if message != _原文本:
+                _气囊拦截 = True
     except Exception as _e_air2:
         print(f"[安全气囊] ⚠️ 发送前拦截异常（放行）: {_e_air2}")
+    _最终发送文本 = message
 
     token = ensure_token()
     if not token:
@@ -18701,7 +18708,14 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
                         if resp.status == 200:
                             print(f"[官方适配] ✅ 图片消息发送成功"
                                   + (f"（第{_try}次尝试）" if _try > 1 else ""))
-                            return True
+                            # 提取官方返回的真实消息 id（供机器人自己图片消息撤回）
+                            _sent_img_msg_id = ""
+                            try:
+                                _ri = json.loads(resp_body or "{}")
+                                _sent_img_msg_id = str(((_ri.get("data") or {}).get("id")) or "") or ""
+                            except Exception:
+                                _sent_img_msg_id = ""
+                            return (True, _sent_img_msg_id, _最终发送文本, _气囊拦截)
                         _last_err = f"HTTP {resp.status} {resp_body[:200]}"
                         # 去重/过期/无权限等确定性错误 → 不重试
                         if any(k in _last_err for k in ("40054005", "40034005", "40034024",
@@ -18788,7 +18802,14 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
                     resp_body = await resp.text()
                     if resp.status == 200:
                         print("[官方适配] ✅ 语音消息发送成功")
-                        return True
+                        # 提取官方返回的真实消息 id（供机器人自己语音消息撤回）
+                        _sent_vc_msg_id = ""
+                        try:
+                            _rv = json.loads(resp_body or "{}")
+                            _sent_vc_msg_id = str(((_rv.get("data") or {}).get("id")) or "") or ""
+                        except Exception:
+                            _sent_vc_msg_id = ""
+                        return (True, _sent_vc_msg_id, _最终发送文本, _气囊拦截)
                     else:
                         print(f"[官方适配] ❌ 发送语音失败: HTTP {resp.status} - {resp_body[:300]}")
                         return False
@@ -18933,10 +18954,10 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
                             _sent_msg_id = str(((_respj.get("data") or {}).get("id")) or "") or ""
                         except Exception:
                             _sent_msg_id = ""
-                        return (True, _sent_msg_id)
+                        return (True, _sent_msg_id, _最终发送文本, _气囊拦截)
                     else:
                         print(f"[官方适配] ❌ 发送文本失败: HTTP {resp.status} - {resp_body[:300]}")
-                        return (False, "")
+                        return (False, "", _最终发送文本, _气囊拦截)
         except asyncio.TimeoutError as _te:
             _last_err = f"超时({_te.__class__.__name__})"
             print(f"[官方适配] ⏱️ 发送文本超时（total=30s），url={url}（第{_try}/{_max_tries}次）")
@@ -18962,13 +18983,17 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
         message, user_openid=user_openid, group_openid=group_openid,
         official_msg_id=official_msg_id, channel_id=channel_id, markdown=markdown,
         bypass_check=bypass_check, at_openids=at_openids)
-    # 兼容 impl 返回 (bool) 或 (bool, msg_id)
+    # 兼容 impl 返回 (bool) 或 (bool, msg_id) 或 (bool, msg_id, final_text, intercepted)
+    _气囊拦截 = False
     if isinstance(_ok, tuple):
         _ok_flag = bool(_ok[0])
         _sent_msg_id = str(_ok[1] or "") if len(_ok) >= 2 else ""
+        _最终发送文本 = str(_ok[2]) if len(_ok) >= 3 and _ok[2] else (message or "")
+        _气囊拦截 = bool(_ok[3]) if len(_ok) >= 4 else False
     else:
         _ok_flag = bool(_ok)
         _sent_msg_id = ""
+        _最终发送文本 = message or ""
     if _ok_flag and group_openid:
         try:
             import web_panel
@@ -18985,13 +19010,13 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
                 pass
             if not _gid:
                 _gid = str(openid_to_int(group_openid))
-            # 识别媒体类型与路径/URL（从 message 的 CQ 码提取）
+            # 识别媒体类型与路径/URL（从【最终实际发送文本】的 CQ 码提取）
             _media_url = ""
             _media_type = ""
             _media_file = ""
-            _mbi = _re_bot.search(r'\[CQ:image,file=([^\]]+)\]', message or "")
-            _mbv = _re_bot.search(r'\[CQ:video,file=([^\]]+)\]', message or "")
-            _mbr = _re_bot.search(r'\[CQ:record,file=([^\]]+)\]', message or "")
+            _mbi = _re_bot.search(r'\[CQ:image,file=([^\]]+)\]', _最终发送文本)
+            _mbv = _re_bot.search(r'\[CQ:video,file=([^\]]+)\]', _最终发送文本)
+            _mbr = _re_bot.search(r'\[CQ:record,file=([^\]]+)\]', _最终发送文本)
             if _mbi:
                 _media_type = "image"
                 _media_file = _mbi.group(1).strip()
@@ -19007,9 +19032,18 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
                     _media_url = _f
                 else:
                     _media_url = _media_file
-            web_panel.push_bot_message(message or "", _gid, group_openid=group_openid, nickname="云朵",
+            # 中控台记录【最终实际发送的文本】（安全气囊拦截后是拒绝话术），并标注"已拦截/已替换"
+            web_panel.push_bot_message(_最终发送文本, _gid, group_openid=group_openid, nickname="云朵",
                                        media_url=_media_url, media_type=_media_type, media_file=_media_file,
-                                       msg_id=_sent_msg_id)
+                                       msg_id=_sent_msg_id, intercepted=_气囊拦截)
+            # 异步持久化机器人自己发送的消息（带 asyncio.Lock，不阻塞主线程）
+            try:
+                await web_panel.persist_bot_message(
+                    _最终发送文本, _gid, group_openid=group_openid, nickname="云朵",
+                    media_url=_media_url, media_type=_media_type, media_file=_media_file,
+                    msg_id=_sent_msg_id, intercepted=_气囊拦截)
+            except Exception:
+                pass
         except Exception:
             pass
     return _ok_flag

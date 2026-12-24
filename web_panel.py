@@ -60,6 +60,7 @@ _recall_fn = None           # 撤回回调
 _mute_fn = None             # 禁言回调
 _send_fn = None             # 发送回调
 _group_openid_resolver = None  # 数字群号 -> group_openid
+_group_names = {}           # group_id(str) -> 群名（若消息事件里能取到则记录，否则用群号兜底）
 
 
 # ==================== 密码哈希（HMAC-SHA256 加盐，不存明文）====================
@@ -263,6 +264,8 @@ def _parse_log_line(raw):
         member_openid = ""
         msg_id = ""
         sender = ""
+        is_bot = False
+        intercepted = False
         # 用 key= 前缀识别各字段（兼容旧日志缺字段）
         _content_parts = []
         for _p in parts[1:]:
@@ -276,6 +279,10 @@ def _parse_log_line(raw):
                 msg_id = _p[len("消息id="):].strip()
             elif _p.startswith("发送者="):
                 sender = _p[len("发送者="):].strip()
+            elif _p.startswith("发送者类型="):
+                is_bot = ("bot" in _p[len("发送者类型="):].strip().lower())
+            elif _p.startswith("拦截="):
+                intercepted = ("是" in _p[len("拦截="):].strip())
             else:
                 _content_parts.append(_p)
         content = "|".join(_content_parts)
@@ -347,6 +354,8 @@ def _parse_log_line(raw):
             "videos": videos[:3],
             "msg_id": msg_id,
             "recalled": False,
+            "intercepted": intercepted,
+            "is_bot": is_bot,
             "forwards": forwards,
         }
     except Exception:
@@ -368,11 +377,13 @@ def push_message(onebot: dict):
 
 
 def push_bot_message(text: str, group_id: str, group_openid: str = "", nickname: str = "云朵",
-                     media_url: str = "", media_type: str = "", media_file: str = "", msg_id: str = ""):
+                     media_url: str = "", media_type: str = "", media_file: str = "", msg_id: str = "",
+                     intercepted: bool = False):
     """机器人发送成功回调：把机器人自己发出的消息写入网页消息缓存。
     供主程序统一发送函数发送成功后调用，标记 sender 为机器人/云朵，前端显示 Bot 标签。
     media_url/media_type/media_file：若有媒体(图片/视频/语音)，传 URL 或本地文件路径及类型。
-    msg_id：官方返回的机器人消息真实 id（供自己消息撤回用），非空则覆盖合成 id。"""
+    msg_id：官方返回的机器人消息真实 id（供自己消息撤回用），非空则覆盖合成 id。
+    intercepted：发送前安全气囊是否拦截并替换了原文（True → 前端标注"已拦截/已替换"）。"""
     try:
         import re as _re
         _txt = str(text or "")
@@ -405,6 +416,7 @@ def push_bot_message(text: str, group_id: str, group_openid: str = "", nickname:
             "_official_msg_id": str(msg_id or ""),
             "_avatar": _get_bot_avatar(),
             "_is_bot": True,
+            "_bot_intercepted": bool(intercepted),
             # 显式传媒体信息：类型、URL/路径，供 _store_message 正确分派
             "_bot_media_url": _media_url,
             "_bot_media_type": _media_type,
@@ -527,6 +539,7 @@ def _store_message(onebot: dict):
             "videos": videos[:3],
             "msg_id": _seq_id,
             "recalled": False,
+            "intercepted": bool(onebot.get("_bot_intercepted") or False),
             "forwards": [],
         }
         with _lock:
@@ -545,6 +558,83 @@ def get_messages(limit=200, group_filter="", search=""):
     if search:
         data = [m for m in data if search.lower() in m["text"].lower()]
     return data[-limit:]
+
+
+# ==================== 机器人消息持久化（写入 group_messages.log，重启后可恢复）====================
+# 说明：机器人自己发的消息由统一发送出口在发送成功后异步写入持久化日志。
+# 写入用 asyncio.Lock 串行化，并放到 asyncio.to_thread 里执行，绝不阻塞主事件循环。
+_persist_lock = None   # asyncio.Lock；在主事件循环线程内首次使用时惰性创建
+
+
+def _get_persist_lock():
+    """惰性创建持久化写入锁。优先 asyncio.Lock（随事件循环串行），失败回退 threading.Lock。"""
+    global _persist_lock
+    if _persist_lock is None:
+        try:
+            _persist_lock = asyncio.Lock()
+        except Exception:
+            _persist_lock = threading.Lock()
+    return _persist_lock
+
+
+def _build_bot_log_line(text, group_id, group_openid, nickname, media_url, media_type, media_file,
+                        msg_id, is_bot, intercepted):
+    """构造一条机器人消息的日志行（与 logger.群消息日志 同构，供 _parse_log_line 恢复）。
+    格式：时间 | 群=xx | 群openid=xx | 发送者=xx | 成员openid= | 消息id=xx | 发送者类型=bot | 拦截=是/否 | 内容=...
+    """
+    import re as _re
+    # 去掉 CQ 码保留纯文本
+    _clean = _re.sub(r'\[CQ:[^\]]+\]', '', str(text or "")).strip()
+    # 构造内容：优先用媒体段，否则纯文本
+    _seg = []
+    if media_type == "image":
+        if media_url:
+            _seg.append(f"[图片] {media_url}")
+        elif media_file:
+            _seg.append(f"[图片] {media_file}")
+    elif media_type == "voice":
+        _seg.append(f"[语音] {media_url or media_file}")
+    elif media_type in ("video", "file"):
+        _seg.append(f"[视频] {media_file or media_url}")
+    if _clean:
+        _seg.insert(0, _clean)
+    _content = (" ".join(_seg) if _seg else "（空消息）")
+    _t = time.strftime("%Y-%m-%d %H:%M:%S")
+    _sender = nickname or "云朵"
+    return (f"{_t} | 群={str(group_id)} | 群openid={str(group_openid)} "
+            f"| 发送者={_sender} | 成员openid= | 消息id={str(msg_id)} "
+            f"| 发送者类型=bot | 拦截={'是' if intercepted else '否'} | 内容={_content}")
+
+
+def _write_bot_log_line(line: str):
+    """同步把一行机器人消息日志追加到 group_messages.log（在 to_thread 中执行）。"""
+    try:
+        _dir = os.path.dirname(LOG_FILE)
+        if not os.path.isdir(_dir):
+            os.makedirs(_dir, exist_ok=True)
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception as e:
+        print(f"[中控台] ⚠️ 机器人消息持久化写入失败: {e}")
+
+
+async def persist_bot_message(text: str, group_id: str, group_openid: str = "", nickname: str = "云朵",
+                              media_url: str = "", media_type: str = "", media_file: str = "",
+                              msg_id: str = "", intercepted: bool = False):
+    """异步把机器人发送的消息写入持久化日志（带 asyncio.Lock，不阻塞主线程）。
+    由主程序统一发送出口 send_message_official 在发送成功后调用。"""
+    try:
+        _line = _build_bot_log_line(text, group_id, group_openid, nickname, media_url, media_type,
+                                    media_file, msg_id, True, intercepted)
+        _lock = _get_persist_lock()
+        if isinstance(_lock, asyncio.Lock):
+            async with _lock:
+                await asyncio.to_thread(_write_bot_log_line, _line)
+        else:
+            with _lock:
+                await asyncio.to_thread(_write_bot_log_line, _line)
+    except Exception as _e:
+        print(f"[中控台] ⚠️ 机器人消息持久化异常: {_e}")
 
 
 def get_mute_status():
@@ -879,9 +969,53 @@ class Handler(BaseHTTPRequestHandler):
             search = query.get("q", [""])[0] if query.get("q") else ""
             self._send_json({"ok": True, "messages": get_messages(limit, group_filter, search)})
         elif path == "/api/groups":
+            # 会话列表：每个群返回 group_id / group_openid / 群名 / 最后消息时间与预览 / 未读数
+            # 未读数由前端按"当前查看群"计算后传回（读状态在前端维护），后端这里仅给分组统计
+            _map = {}
             with _lock:
-                groups = sorted({m["group_id"] for m in _msgs if m["group_id"]})
+                for _m in _msgs:
+                    if not _m.get("group_id"):
+                        continue
+                    _g = _m["group_id"]
+                    _e = _map.setdefault(_g, {
+                        "group_id": _g,
+                        "group_openid": _m.get("group_openid") or "",
+                        "name": _group_names.get(_g) or _g,
+                        "last_time": "",
+                        "last_preview": "",
+                        "msg_count": 0,
+                    })
+                    _e["msg_count"] += 1
+                    # 以缓存顺序为时序：后加入的较新，覆盖即为"最后"
+                    _e["last_time"] = _m.get("time") or _e["last_time"]
+                    _pv = (_m.get("text") or "")
+                    _pv = _pv.replace("\n", " ").strip()[:30]
+                    _ty = _m.get("type") or "text"
+                    if _ty == "image":
+                        _pv = _pv or "[图片]"
+                    elif _ty == "voice":
+                        _pv = _pv or "[语音]"
+                    elif _ty == "video":
+                        _pv = _pv or "[视频]"
+                    elif _ty == "forward":
+                        _pv = _pv or "[聊天记录]"
+                    _e["last_preview"] = _pv or "[暂无]"
+            groups = sorted(_map.values(), key=lambda g: g["last_time"], reverse=True)
             self._send_json({"ok": True, "groups": groups})
+        elif path == "/api/group/details":
+            # 单个群详情：当前群 openid、群名、成员数等（供右侧顶部显示当前群信息）
+            _g = query.get("group", [""])[0] if query.get("group") else ""
+            _g = str(_g or "")
+            _goid = _resolve_group_openid(_g)
+            _name = ""
+            if _g:
+                with _lock:
+                    _name = _group_names.get(_g) or ""
+            self._send_json({"ok": True, "group": {
+                "group_id": _g,
+                "group_openid": _goid,
+                "name": _name or _g or "",
+            }})
         elif path == "/api/groups/detail":
             # 列出已映射群（含真实 group_openid），供"指定群发消息"面板选择
             _list = []
@@ -1013,7 +1147,7 @@ INDEX_HTML = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>云朵 · 群消息中控台</title>
 <style>
-:root{--bg:#0d1117;--card:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--red:#f85149;--green:#3fb950}
+:root{--bg:#0d1117;--card:#161b22;--card2:#1c2129;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--red:#f85149;--green:#3fb950}
 *{margin:0;padding:0;box-sizing:border-box}
 body{background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,Segoe UI,Microsoft YaHei,sans-serif}
 #auth{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:var(--bg)}
@@ -1027,38 +1161,74 @@ body{background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,Segoe UI,M
 .auth-hint{font-size:12px;color:var(--muted);margin-bottom:12px;text-align:center}.auth-msg{font-size:13px;margin-top:10px;text-align:center;min-height:20px}
 .auth-msg.err{color:var(--red)}
 .auth-msg.ok{color:var(--green)}
-#app{display:none;height:100vh;padding:16px;flex-direction:column}
-h1{font-size:18px;margin-bottom:12px;color:var(--accent)}
-h1 small{font-size:12px;color:var(--muted);font-weight:normal}
-.toolbar{display:flex;gap:10px;align-items:center;margin-bottom:12px;flex-wrap:wrap}
-.sendbar{display:flex;gap:10px;align-items:center;margin-bottom:12px;flex-wrap:wrap;padding:10px;border:1px solid var(--border);border-radius:8px;background:var(--card)}
-.sendbar select{max-width:260px}
-.sendbar input[type=text]{flex:1;min-width:160px}
-input,select{background:var(--card);border:1px solid var(--border);color:var(--fg);padding:6px 10px;border-radius:6px;font-size:13px}
-input[type=text]{width:200px}
-button{background:var(--card);border:1px solid var(--border);color:var(--fg);padding:6px 12px;border-radius:6px;cursor:pointer;font-size:13px}
-button:hover{border-color:var(--accent);color:var(--accent)}
-.btn-red{color:var(--red);border-color:var(--red)}
-.btn-red:hover{background:var(--red);color:#fff}
-.btn-green{color:var(--green);border-color:var(--green)}
-.stats{font-size:12px;color:var(--muted);margin-bottom:8px}
-#msgs{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:8px;padding-right:4px}
+/* ================= 类QQ 左右分栏布局 ================= */
+#app{display:none;height:100vh;overflow:hidden}
+#sidebar{width:280px;min-width:240px;background:var(--card);border-right:1px solid var(--border);display:flex;flex-direction:column;height:100%}
+#main{flex:1;display:flex;flex-direction:column;height:100%;min-width:0}
+.side-header{display:flex;align-items:center;justify-content:space-between;padding:14px 14px 10px;border-bottom:1px solid var(--border)}
+.side-header h1{font-size:16px;color:var(--accent);margin:0;white-space:nowrap}
+.side-header h1 small{font-size:11px;color:var(--muted);font-weight:normal}
+.side-search{padding:10px 12px 6px}
+.side-search input{width:100%;background:var(--bg);border:1px solid var(--border);color:var(--fg);padding:8px 10px;border-radius:8px;font-size:13px}
+.side-search input:focus{outline:none;border-color:var(--accent)}
+.side-actions{display:flex;gap:8px;padding:0 12px 8px}
+.side-actions button{flex:1;background:var(--card2);border:1px solid var(--border);color:var(--muted);padding:7px;border-radius:8px;cursor:pointer;font-size:12px}
+.side-actions button:hover{color:var(--accent);border-color:var(--accent)}
+#grouplist{flex:1;overflow-y:auto}
+#grouplist::-webkit-scrollbar{width:6px}#grouplist::-webkit-scrollbar-thumb{background:var(--border);border-radius:4px}
+.group-item{display:flex;align-items:center;gap:10px;padding:11px 12px;cursor:pointer;border-bottom:1px solid var(--border);position:relative}
+.group-item:hover{background:var(--card2)}
+.group-item.active{background:var(--card2);border-left:3px solid var(--accent);padding-left:9px}
+.g-avatar{width:44px;height:44px;border-radius:50%;flex-shrink:0;object-fit:cover;background:var(--card2);border:1px solid var(--border);display:flex;align-items:center;justify-content:center;font-size:20px;color:var(--accent)}
+.g-body{flex:1;min-width:0}
+.g-name{font-size:14px;font-weight:600;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.g-preview{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.g-right{display:flex;flex-direction:column;align-items:flex-end;gap:3px;flex-shrink:0}
+.g-time{font-size:11px;color:var(--muted)}
+.g-unread{min-width:18px;height:18px;border-radius:9px;background:var(--red);color:#fff;font-size:11px;line-height:18px;text-align:center;padding:0 5px;display:none}
+.g-unread.show{display:inline-block}
+/* 右侧消息区 */
+#curBar{display:flex;align-items:center;gap:12px;padding:12px 16px;border-bottom:1px solid var(--border);background:var(--card)}
+#curBar .c-avatar{width:40px;height:40px;border-radius:50%;background:var(--card2);border:1px solid var(--border);display:flex;align-items:center;justify-content:center;font-size:18px;color:var(--accent)}
+#curBar .c-name{font-size:15px;font-weight:600}
+#curBar .c-sub{font-size:12px;color:var(--muted)}
+#curBar .c-right{margin-left:auto;font-size:12px;color:var(--muted)}
+#msgs{flex:1;overflow-y:auto;padding:14px 16px;display:flex;flex-direction:column}
 #msgs::-webkit-scrollbar{width:8px}#msgs::-webkit-scrollbar-thumb{background:var(--border);border-radius:4px}
-.msg{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:10px 12px}
-.msg .head{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);margin-bottom:4px}
-.msg .nick{color:var(--accent);font-weight:600;margin-right:8px}
-.msg .t{white-space:pre-wrap;word-break:break-word}
-.msg .imgs{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}
-.msg .imgs img{max-width:120px;max-height:120px;border-radius:6px;border:1px solid var(--border)}
-.msg .meta{margin-top:6px;font-size:11px;color:var(--muted);display:flex;gap:10px;align-items:center}
-.dur-select{width:74px;padding:2px 4px;font-size:11px;background:var(--bg);border:1px solid var(--border);color:var(--fg);border-radius:4px}
-.dur-custom{width:54px;padding:2px 6px;font-size:11px;background:var(--bg);border:1px solid var(--border);color:var(--fg);border-radius:4px}
+.msg{display:flex;gap:10px;margin-bottom:14px;max-width:100%}
+.msg.member{justify-content:flex-start}
+.msg.bot{justify-content:flex-end}
+.msg .m-avatar{width:36px;height:36px;border-radius:50%;flex-shrink:0;object-fit:cover;background:var(--card2);border:1px solid var(--border)}
+.msg.bot .m-avatar{order:2}
+.msg .m-bubble{max-width:72%;min-width:60px;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:8px 12px;position:relative}
+.msg.bot .m-bubble{background:#1d2733;border-color:#2f4a5f}
+.msg .m-head{display:flex;align-items:baseline;gap:8px;font-size:12px;color:var(--muted);margin-bottom:3px}
+.msg.member .m-head{justify-content:flex-start}
+.msg.bot .m-head{justify-content:flex-end}
+.msg .m-nick{color:var(--accent);font-weight:600}
+.msg.bot .m-nick{color:var(--green)}
+.msg .m-type{font-size:11px;color:var(--muted);border:1px solid var(--border);border-radius:6px;padding:0 5px}
+.msg .m-time{font-size:11px;color:var(--muted)}
+.msg .m-body{font-size:14px;word-break:break-word}
+.msg .m-body .t{white-space:pre-wrap;word-break:break-word}
+.msg .m-meta{margin-top:6px;font-size:11px;color:var(--muted);display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.msg.bot .m-meta{justify-content:flex-end}
+.msg .m-id{opacity:.6}
+.msg.recalled{opacity:.5}
+.bot-tag{display:inline-block;color:var(--green);font-size:11px;padding:0 6px;border:1px solid var(--green);border-radius:6px;margin-right:4px}
+.rec-tag{color:var(--muted);font-size:11px}
+.ic-tag{display:inline-block;color:#d29922;font-size:11px;padding:0 6px;border:1px solid #d29922;border-radius:6px;margin-right:4px}
 .mute-badge{display:inline-block;color:var(--green);font-size:11px;padding:1px 6px;background:var(--card);border:1px solid var(--green);border-radius:6px;margin-right:4px}
-.bot-tag{display:inline-block;color:var(--green);font-size:11px;padding:0 6px;border:1px solid var(--green);border-radius:6px;margin-right:6px}
-.avatar-wrap{display:inline-flex;align-items:center;margin-right:8px;vertical-align:middle}
-.avatar{width:28px;height:28px;border-radius:50%;object-fit:cover;border:1px solid var(--border);background:var(--card)}
+.msg .imgs{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}
+.msg .imgs img{max-width:140px;max-height:140px;border-radius:8px;border:1px solid var(--border)}
+.voice{display:inline-block;color:var(--accent);font-size:12px;padding:4px 10px;background:var(--card);border:1px solid var(--border);border-radius:8px}
+.vid-link{color:var(--accent)}
+.dur-select{width:64px;padding:2px 4px;font-size:11px;background:var(--bg);border:1px solid var(--border);color:var(--fg);border-radius:4px}
+.dur-custom{width:54px;padding:2px 6px;font-size:11px;background:var(--bg);border:1px solid var(--border);color:var(--fg);border-radius:4px}
 .forward-block{border-left:3px solid var(--accent);background:var(--bg);border-radius:8px;padding:8px 10px;margin-top:4px}
-.forward-title{font-size:12px;color:var(--accent);margin-bottom:6px;font-weight:600}
+.forward-title{font-size:12px;color:var(--accent);margin-bottom:6px;font-weight:600;cursor:pointer}
+.fwd-msgs{display:block}
+.fwd-msgs.collapsed{display:none}
 .fwd-msg{padding:6px 8px;border-top:1px solid var(--border)}
 .fwd-msg:first-of-type{border-top:none}
 .fwd-head{display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-bottom:2px}
@@ -1068,10 +1238,19 @@ button:hover{border-color:var(--accent);color:var(--accent)}
 .fwd-atts{margin-top:4px;display:flex;flex-direction:column;gap:4px;font-size:11px}
 .fwd-att{color:var(--muted)}
 .fwd-img{max-width:180px;max-height:180px;border-radius:6px;border:1px solid var(--border);display:block;margin-top:4px}
-.vid-link{color:var(--accent)}
-.voice{display:inline-block;color:var(--accent);font-size:12px;padding:4px 10px;background:var(--card);border:1px solid var(--border);border-radius:8px}
-.msg.recalled{opacity:.5}
-.empty{color:var(--muted);text-align:center;padding:40px 0}
+/* 底部发送区 */
+.sendbar{display:flex;gap:10px;align-items:center;padding:12px 16px;border-top:1px solid var(--border);background:var(--card)}
+.sendbar input[type=text]{flex:1;min-width:160px;background:var(--bg);border:1px solid var(--border);color:var(--fg);padding:10px 12px;border-radius:8px;font-size:14px}
+.sendbar input[type=text]:focus{outline:none;border-color:var(--accent)}
+button{background:var(--card2);border:1px solid var(--border);color:var(--fg);padding:7px 12px;border-radius:8px;cursor:pointer;font-size:13px}
+button:hover{border-color:var(--accent);color:var(--accent)}
+.btn-red{color:var(--red);border-color:var(--red)}
+.btn-red:hover{background:var(--red);color:#fff}
+.btn-green{color:var(--green);border-color:var(--green);background:var(--green);color:#fff}
+.btn-green:hover{opacity:.9;color:#fff}
+#sendMsg{font-size:12px;color:var(--muted);flex-shrink:0}
+.empty{color:var(--muted);text-align:center;padding:40px 0;margin:auto}
+input,select{font-family:inherit}
 </style>
 </head>
 <body>
@@ -1099,26 +1278,53 @@ button:hover{border-color:var(--accent);color:var(--accent)}
   </div>
 </div>
 <div id="app">
-  <h1>云朵 · 群消息中控台 <small>密码登录 · 本地回环</small> <button class="btn-red" style="float:right" onclick="logout()">退出</button></h1>
-  <div class="toolbar">
-    <input type="text" id="q" placeholder="搜索关键词..." oninput="debouncedLoad()">
-    <select id="gid" onchange="load()"><option value="">全部群</option></select>
-    <button onclick="load()">刷新</button>
-    <span style="flex:1"></span>
-    <button class="btn-green" onclick="autoScroll=!autoScroll;this.textContent=autoScroll?'自动滚动：开':'自动滚动：关'">自动滚动：开</button>
-  </div>
-  <div class="sendbar" id="sendbar">
-    <select id="sendGid"><option value="">指定群发消息 → 选择群</option></select>
-    <input type="text" id="sendText" placeholder="输入要发送的内容..." onkeydown="if(event.key==='Enter')doSend()">
-    <button class="btn-green" onclick="doSend()">发送</button>
-    <span id="sendMsg" class="stats"></span>
-  </div>
-  <div class="stats" id="stats"></div>
-  <div id="msgs"><div class="empty">暂无消息</div></div>
+  <aside id="sidebar">
+    <div class="side-header">
+      <h1>☁️ 云朵中控台 <small>· 群列表</small></h1>
+      <button class="btn-red" onclick="logout()" title="退出登录">退出</button>
+    </div>
+    <div class="side-search">
+      <input type="text" id="gsearch" placeholder="搜索群号 / 群名..." oninput="debouncedLoadGroups()">
+    </div>
+    <div class="side-actions">
+      <button onclick="loadGroups(true)" title="刷新群列表">🔄 刷新</button>
+      <button onclick="collapseAllFwd()" title="收起所有转发">📑 收转发</button>
+    </div>
+    <div id="grouplist"></div>
+  </aside>
+  <section id="main">
+    <header id="curBar">
+      <div class="c-avatar" id="curAvatar">👥</div>
+      <div>
+        <div class="c-name" id="curName">未选择群</div>
+        <div class="c-sub" id="curSub">点击左侧会话查看消息</div>
+      </div>
+      <div class="c-right" id="curStats"></div>
+    </header>
+    <div id="msgs"><div class="empty">请选择左侧群会话</div></div>
+    <div class="sendbar">
+      <input type="text" id="sendText" placeholder="发送到当前群..." onkeydown="if(event.key==='Enter')doSend()">
+      <button class="btn-green" onclick="doSend()">发送</button>
+      <span id="sendMsg"></span>
+    </div>
+  </section>
 </div>
 <script>
-let autoScroll=true, sid=localStorage.getItem('wp_sid')||'', timer=null;
+let sid=localStorage.getItem('wp_sid')||'', timer=null, gTimer=null;
+var currentGroup='';          // 当前查看的群 group_id（数字假群号）
+var currentGroupOpenid='';    // 当前群的真实 group_openid
+var unreadCounts={};          // group_id -> 未读数
+var lastGroupsHash='';        // 群列表哈希，避免每0.3s全量重绘
+var lastGroupCounts={};       // group_id -> 上次消息数，用于非当前群未读累计
+var lastFilterGroup='';       // 消息区当前渲染所属群
+var renderedIds={};           // 当前群已渲染 msg_id 集合
+var atList=[];                // 已@成员 {oid, nick}
+var muteInfo={}, muteTicker=null;
+var DEFAULT_AVATAR='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+var GROUP_AVATAR='data:image/svg+xml;base64,'+btoa('<svg xmlns="http://www.w3.org/2000/svg" width="44" height="44"><rect width="44" height="44" rx="22" fill="#1c2129"/><text x="22" y="30" font-size="22" text-anchor="middle" fill="#58a6ff">👥</text></svg>');
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
 function debouncedLoad(){ clearTimeout(timer); timer=setTimeout(load,300); }
+function debouncedLoadGroups(){ clearTimeout(gTimer); gTimer=setTimeout(loadGroups,300); }
 function api(url,opt={}){
   const sep=url.includes('?')?'&':'?';
   opt.headers=Object.assign({'Content-Type':'application/json'},opt.headers||{});
@@ -1127,12 +1333,11 @@ function api(url,opt={}){
 function showLogin(){ document.getElementById('authLoading').style.display='none'; document.getElementById('loginPanel').style.display='block'; document.getElementById('regPanel').style.display='none'; }
 function showRegister(){ document.getElementById('authLoading').style.display='none'; document.getElementById('loginPanel').style.display='none'; document.getElementById('regPanel').style.display='block'; }
 async function checkAuth(){
-  // 有 sid 先尝试直接进入
   if(sid){ const chk=await api('/api/groups'); if(chk.ok){ showApp(); return; } }
   const r=await api('/api/auth/status');
   if(r.ok && r.registered){ showLogin(); }
-  else if(r.ok){ showRegister(); }   // 未注册 → 显示首次设置界面
-  else{ showLogin(); }                // status 失败 → 保守显示登录
+  else if(r.ok){ showRegister(); }
+  else{ showLogin(); }
 }
 async function doLogin(){
   const pwd=document.getElementById('pwdLogin').value, msg=document.getElementById('loginMsg');
@@ -1152,108 +1357,91 @@ function logout(){ sid=''; localStorage.removeItem('wp_sid'); location.reload();
 async function showApp(){
   document.getElementById('auth').style.display='none';
   const app=document.getElementById('app'); app.style.display='flex';
-  document.getElementById('stats').textContent='加载中...';
-  await load(); setInterval(load,300);  // 0.3 秒局部增量刷新，不整页重绘
-  loadSendGroups();
-  startMuteTicker();  // 禁言倒计时：每秒递减并自动移除到期徽标
+  await loadGroups(true);
+  // 默认自动选择第一个有消息的群
+  const first=document.querySelector('#grouplist .group-item');
+  if(first && first.dataset.gid && first.dataset.gid!==currentGroup){ selectGroup(first.dataset.gid, first.dataset.goid); }
+  startMuteTicker();
+  // 0.3 秒局部刷新：消息区增量刷新 + 群列表未读/预览同步，整页不重绘、输入框焦点不丢
+  setInterval(function(){ load(); loadGroups(false); syncMuteStatus(); },300);
 }
-var lastFilter='', lastSearch=null, renderedIds={};  // 已渲染的 msg_id 集合
-// 默认占位头像（1x1 透明 GIF，本地不裂图）
-var DEFAULT_AVATAR='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
-var muteInfo={};   // 禁言状态：member_openid -> {remaining(秒), until(时间戳ms)}
-var muteTicker=null;
-// 每 1 秒递减剩余秒数，到 0 自动移除"禁言中"标签
-function startMuteTicker(){
-  if(muteTicker) return;
-  muteTicker=setInterval(function(){
-    var now=Date.now();
-    for(var mid in muteInfo){
-      var rec=muteInfo[mid];
-      if(!rec){ delete muteInfo[mid]; continue; }
-      rec.remaining=Math.max(0, Math.round((rec.until-now)/1000));
-      if(rec.remaining<=0){ delete muteInfo[mid]; }
-    }
-    updateMuteBadges();
-  },1000);
+function collapseAllFwd(){ document.querySelectorAll('.fwd-msgs').forEach(function(e){e.classList.add('collapsed');}); }
+function fwdToggle(el){ const box=el.nextElementSibling; if(box){ box.classList.toggle('collapsed'); } }
+function selectGroup(gid, goid){
+  currentGroup=gid||''; currentGroupOpenid=goid||'';
+  unreadCounts[gid]=0;              // 打开该群 → 未读清零
+  lastFilterGroup='';               // 强制全量重绘该群消息
+  // 高亮侧栏
+  document.querySelectorAll('.group-item').forEach(function(e){ e.classList.toggle('active', e.dataset.gid===gid); });
+  load();  // 加载该群消息
 }
-// 解析时长文本(1m/2h/1d 等)为秒数
-function parseDurSec(s){
-  if(!s) return 0;
-  s=String(s).trim().toLowerCase();
-  var m=/^([0-9]+)\\s*(s|m|h|d|sec|min)?$/.exec(s);
-  if(!m) return 0;
-  var n=parseInt(m[1]);
-  var u=(m[2]||'s');
-  if(u==='m'||u==='min') return n*60;
-  if(u==='h') return n*3600;
-  if(u==='d') return n*86400;
-  return n;
-}
-// 根据 muteInfo 更新所有消息节点上的"禁言中"徽标
-function updateMuteBadges(){
-  var box=document.getElementById('msgs');
-  if(!box) return;
-  var nodes=box.querySelectorAll('.msg[data-member]');
-  for(var i=0;i<nodes.length;i++){
-    var el=nodes[i];
-    var mid=el.dataset.member||'';
-    var rec=mid?muteInfo[mid]:null;
-    var badge=el.querySelector('.mute-badge');
-    if(rec && rec.remaining>0){
-      if(!badge){
-        badge=document.createElement('span');
-        badge.className='mute-badge';
-        var meta=el.querySelector('.meta');
-        if(meta) meta.insertBefore(badge, meta.firstChild);
+// 群名/头像/最后消息/未读 → 左侧会话列表
+async function loadGroups(force){
+  const q=(document.getElementById('gsearch').value||'').trim().toLowerCase();
+  const r=await api('/api/groups');
+  if(!r.ok){ if(r.error==='未登录'){ location.reload(); return; } return; }
+  var list=r.groups||[];
+  if(q) list=list.filter(function(g){ return String(g.group_id||'').indexOf(q)>=0 || String(g.name||'').toLowerCase().indexOf(q)>=0; });
+  // 未读：非当前群若消息数比上次增加，则累计未读
+  var lastCounts=lastGroupCounts||{};
+  for(var i=0;i<list.length;i++){
+    var gid2=list[i].group_id||'';
+    var c=list[i].msg_count||0;
+    if(gid2!==currentGroup){
+      if(lastCounts[gid2]!=null && c>lastCounts[gid2]){
+        unreadCounts[gid2]=(unreadCounts[gid2]||0)+(c-lastCounts[gid2]);
       }
-      badge.textContent='🔇 禁言中 '+rec.remaining+'s';
-    } else if(badge){
-      badge.remove();
+      lastCounts[gid2]=c;
     }
   }
-}
-// 从后端同步禁言状态（权威），更新 muteInfo 并重绘徽标
-async function syncMuteStatus(){
-  try{
-    var r=await api('/api/mute/status');
-    if(!r.ok || !r.mutes) return;
-    var next={};
-    var now=Date.now();
-    for(var i=0;i<r.mutes.length;i++){
-      var m=r.mutes[i];
-      if(m.remaining_seconds>0 && m.member_openid){
-        next[m.member_openid]={remaining:m.remaining_seconds, until:now+m.remaining_seconds*1000};
-      }
-    }
-    muteInfo=next;
-    updateMuteBadges();
-  }catch(e){}
+  lastGroupCounts=lastCounts;
+  var hash=JSON.stringify(list.map(function(g){return [g.group_id,g.name,g.last_preview,g.last_time,(unreadCounts[g.group_id]||0)];}));
+  if(!force && hash===lastGroupsHash) return;
+  lastGroupsHash=hash;
+  var box=document.getElementById('grouplist');
+  if(!list.length){ box.innerHTML='<div class="empty">暂无群会话</div>'; return; }
+  box.innerHTML=list.map(function(g){
+    var gid=g.group_id||'';
+    var un=unreadCounts[gid]||0;
+    var avt=g.avatar||GROUP_AVATAR;
+    return '<div class="group-item'+(gid===currentGroup?' active':'')+'" data-gid="'+esc(gid)+'" data-goid="'+esc(g.group_openid||'')+'" onclick="selectGroup(this.dataset.gid,this.dataset.goid)">'+
+      '<div class="g-avatar">👥</div>'+
+      '<div class="g-body"><div class="g-name">'+esc(g.name||gid)+'</div>'+
+      '<div class="g-preview">'+esc(g.last_preview||'')+'</div></div>'+
+      '<div class="g-right"><span class="g-time">'+esc(g.last_time||'')+'</span>'+
+      '<span class="g-unread'+(un>0?' show':'')+'">'+(un>99?'99+':un)+'</span></div></div>';
+  }).join('');
 }
 async function load(){
-  const q=document.getElementById('q').value.trim(), gid=document.getElementById('gid').value;
-  const r=await api('/api/messages?limit=200&group='+encodeURIComponent(gid)+'&q='+encodeURIComponent(q));
-  if(!r.ok){ if(r.error==='未登录'){ location.reload(); return; } document.getElementById('msgs').innerHTML='<div class="empty">加载失败</div>'; return; }
-  const msgs=r.messages||[], box=document.getElementById('msgs');
-  // 倒序：最新消息在最上面
-  const rev=msgs.slice().reverse();
+  if(!currentGroup){ document.getElementById('curName').textContent='未选择群'; return; }
+  const box=document.getElementById('msgs');
+  const r=await api('/api/messages?limit=200&group='+encodeURIComponent(currentGroup));
+  if(!r.ok){ if(r.error==='未登录'){ location.reload(); return; } return; }
+  const msgs=r.messages||[];
+  // 顶部当前群信息
+  document.getElementById('curName').textContent=currentGroup;
+  document.getElementById('curSub').textContent='群号 '+currentGroup+(currentGroupOpenid?(' · OpenID '+esc(currentGroupOpenid.slice(0,12))+'...'):'');
+  document.getElementById('curStats').textContent='共 '+msgs.length+' 条消息';
+  // 倒序：最新在下，聊天室顺序
+  const rev=msgs.slice();
   let newMsgs=[];
-  // 过滤/搜索变化 或 首次加载 → 全量渲染；否则只做局部增量
-  const needFull=(q!==lastSearch || gid!==lastFilter || Object.keys(renderedIds).length===0);
+  const needFull=(currentGroup!==lastFilterGroup || Object.keys(renderedIds).length===0);
   if(needFull){
     renderedIds={};
-    if(!rev.length) box.innerHTML='<div class="empty">暂无消息</div>';
+    if(!rev.length){ box.innerHTML='<div class="empty">该群暂无消息</div>'; }
     else box.innerHTML=rev.map(renderMsg).join('');
     for(let i=0;i<rev.length;i++){ if(rev[i].msg_id) renderedIds[rev[i].msg_id]=true; }
-    lastSearch=q; lastFilter=gid;
+    lastFilterGroup=currentGroup;
   } else {
     // 只追加最新未渲染的消息，不重绘已有节点（输入框焦点/内容不丢）
     for(let i=0;i<rev.length;i++){ if(!renderedIds[rev[i].msg_id]) newMsgs.push(rev[i]); }
     if(newMsgs.length){
       if(box.querySelector('.empty')) box.innerHTML='';
-      box.insertAdjacentHTML('afterbegin', newMsgs.map(renderMsg).join(''));
+      box.insertAdjacentHTML('beforeend', newMsgs.map(renderMsg).join(''));
       for(let i=0;i<newMsgs.length;i++){ if(newMsgs[i].msg_id) renderedIds[newMsgs[i].msg_id]=true; }
+      box.scrollTop=box.scrollHeight;
     }
-    // 局部更新撤回状态：只改对应消息节点，不整页重绘
+    // 局部更新撤回状态
     for(let i=0;i<rev.length;i++){
       const m=rev[i];
       if(!renderedIds[m.msg_id]) continue;
@@ -1261,93 +1449,24 @@ async function load(){
       if(!el) continue;
       if(m.recalled && !el.classList.contains('recalled')){
         el.classList.add('recalled');
-        const mt=el.querySelector('.meta');
-        if(mt && !el.querySelector('.rec-tag')) mt.insertAdjacentHTML('afterbegin','<span class="rec-tag">已撤回</span>');
+        const mt=el.querySelector('.m-meta');
+        if(mt && !el.querySelector('.rec-tag')) mt.insertAdjacentHTML('afterbegin','<span class="rec-tag">[已撤回]</span>');
       }
     }
   }
-  document.getElementById('stats').textContent='显示 '+msgs.length+' 条（最新在上）';
-  if(autoScroll && newMsgs.length) box.scrollTop=0;
-  if(gid==='') loadGroups();
-  loadSendGroups();  // 刷新一次已映射群，供"指定群发消息"面板使用
-  syncMuteStatus(); // 0.3 秒局部刷新时同步禁言状态，到期自动移除"禁言中"徽标
 }
-function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
 function imgSrc(u,localPath){
-  // 本地化图片优先走 /api/image（url 带时效签名会裂图）；否则用远端 url
   if(localPath) return '/api/image?sid='+encodeURIComponent(sid)+'&p='+encodeURIComponent(localPath);
   return u;
 }
-// 图片加载失败回退远端 url（防无限重试）；data-fb 存回退地址，onerror 无内联引号，规避 JS 转义问题
 function imgFail(el){
   if(el.dataset.f) return;
-  el.dataset.f='1';
-  el.onerror=null;
-  el.src=el.dataset.fb;
+  el.dataset.f='1'; el.onerror=null; el.src=el.dataset.fb;
 }
-// 头像加载失败 → 回退默认占位头像（data-fb 存默认图），防重复
 function avatarFail(el){
   if(el.dataset.f) return;
-  el.dataset.f='1';
-  el.onerror=null;
-  el.src=el.dataset.fb||DEFAULT_AVATAR;
+  el.dataset.f='1'; el.onerror=null; el.src=el.dataset.fb||DEFAULT_AVATAR;
 }
-function renderMsg(m){
-  const local=(m.local_paths||[]);
-  const imgs=(m.images||[]).map((u,i)=>'<img src="'+esc(imgSrc(u,local[i]))+'" data-fb="'+esc(u)+'" loading="lazy" onerror="imgFail(this)">').join('');
-  const recTag=m.recalled?'<span class="rec-tag">[已撤回]</span>':'';
-  const botTag=m.is_bot?'<span class="bot-tag">🤖 Bot</span>':'';
-  const mid=esc(m.member_openid||m.user_id||'');
-  // 按消息类型渲染内容：转发→内部消息列表，语音→[语音]，视频→[视频]，图片→图片，文本→文本
-  let body='';
-  if(m.type==='forward' || (m.forwards&&m.forwards.length)){
-    body=renderForward(m.forwards);
-  } else if(m.type==='voice' || (m.voices&&m.voices.length)){
-    const vs=(m.voices||[]).map(function(v){
-      var sec=v.duration;
-      if(sec>=1000) sec=Math.round(sec/1000); // 兼容毫秒/秒两种单位
-      return '<span class="voice">🔊 [语音]'+(sec?(' '+sec+'秒'):'')+'</span>';
-    }).join('');
-    body=vs||'<span class="voice">🔊 [语音]</span>';
-  } else if(m.type==='video' || (m.videos&&m.videos.length)){
-    body=videoPlaceholder(m.videos);
-  } else if(imgs){
-    body='<div class="imgs">'+imgs+'</div>';
-  } else {
-    body='<div class="t">'+esc(m.text||'')+'</div>';
-  }
-  // 历史缺字段：缺 group_openid/message_id → 撤回/禁言不可用，提示"历史记录缺少 OpenID"
-  const noOpenid=!m.group_openid;
-  const noRecMsgId=!m.msg_id;
-  // 禁止禁言机器人自己：机器人消息不显示禁言按钮；缺 member_openid 或群 OpenID 也禁用
-  const canMute=!m.is_bot && mid && !noOpenid;
-  const muteBtn=canMute
-    ? '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+mid+'" data-msgid="'+esc(m.msg_id)+'" onclick="mute(this)">禁言</button>'
-    : '<button class="btn-red" disabled title="'+(m.is_bot?'不能禁言机器人自己':'历史记录缺少 OpenID')+'">禁言</button>';
-  // 撤回：需真实官方 msg_id（ROBOT1.0...）；机器人自己的消息若带官方 id 也可撤回，否则禁用
-  const canRecall=!noOpenid && !noRecMsgId && !/^(local_|hist_)/.test(m.msg_id||'');
-  const recallBtn=canRecall
-    ? '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+esc(m.msg_id)+'" onclick="recall(this)">撤回</button>'
-    : '<button class="btn-red" disabled title="历史记录缺少 OpenID">撤回</button>';
-  // @人按钮：把该发送者插入到"指定群发消息"输入框
-  const atBtn=(m.is_bot||!mid)
-    ? '<button class="btn" disabled title="'+(m.is_bot?'不能@机器人自己':'缺少 OpenID，无法@')+'">@</button>'
-    : '<button class="btn" data-nick="'+esc(m.nickname)+'" data-oid="'+esc(mid)+'" onclick="atMember(this)">@</button>';
-  // 初始禁言徽标（若该发送者当前在禁言中）
-  const mRec=mid?muteInfo[mid]:null;
-  const initMuteBadge=(mRec && mRec.remaining>0)?'<span class="mute-badge">🔇 禁言中 '+mRec.remaining+'s</span>':'';
-  // 头像：有 URL 用 URL，无则默认占位；加载失败 onerror 回退默认占位
-  const avt=m.avatar||'';
-  const avatarHtml='<span class="avatar-wrap"><img class="avatar" src="'+(avt?esc(avt):DEFAULT_AVATAR)+'" data-fb="'+DEFAULT_AVATAR+'" loading="lazy" onerror="avatarFail(this)"></span>';
-  return '<div class="msg'+(m.recalled?' recalled':'')+'" data-msgid="'+esc(m.msg_id)+'" data-member="'+esc(mid)+'"><div class="head">'+avatarHtml+'<span><span class="nick">'+botTag+esc(m.nickname)+'</span>('+esc(m.user_id)+')</span><span>群 '+esc(m.group_id)+' · '+esc(m.time)+'</span></div>'+
-    body+
-    '<div class="meta">'+recTag+initMuteBadge+'<span>ID: '+esc(m.msg_id)+'</span>'+
-    atBtn+
-    recallBtn+
-    muteDurControl(m)+
-    muteBtn+'</div></div>';
-}
-// 视频/文件占位块：显示时长/大小，有URL则提供点击预览或下载，绝不当图片裂图
 function fmtSize(n){
   if(!n) return '';
   n=parseInt(n);
@@ -1366,7 +1485,6 @@ function videoPlaceholder(vs){
   }).join('');
   return items||'<span class="voice">🎬 [视频]</span>';
 }
-// 合并转发/群聊记录：渲染内部消息列表（文本 + 附件按类型渲染，图片缩略图/链接）
 function renderForward(fwds){
   var items=(fwds||[]).map(function(f,i){
     var txt=f&&f.text?f.text:'';
@@ -1388,13 +1506,68 @@ function renderForward(fwds){
       (atts?'<div class="fwd-atts">'+atts+'</div>':'')+
       '</div>';
   }).join('');
-  return '<div class="forward-block"><div class="forward-title">📑 群聊的聊天记录 ('+fwds.length+' 条)</div>'+items+'</div>';
+  return '<div class="forward-block"><div class="forward-title" onclick="fwdToggle(this)">📑 群聊的聊天记录 ('+fwds.length+' 条) ▸ 点击展开/收起</div><div class="fwd-msgs">'+items+'</div></div>';
 }
-// 禁言时长下拉 + 自定义输入（常用档位 1m/5m/10m/30m/1h/12h/1d/7d/30d）
-// 每个下拉框按各自消息 msg_id 独立维护选中值（存 sessionStorage 的独立 key），不共用全局状态
+// 渲染单条消息（气泡：群友在左，机器人在右）
+function renderMsg(m){
+  const local=(m.local_paths||[]);
+  const imgs=(m.images||[]).map(function(u,i){return '<img src="'+esc(imgSrc(u,local[i]))+'" data-fb="'+esc(u)+'" loading="lazy" onerror="imgFail(this)">';}).join('');
+  const recTag=m.recalled?'<span class="rec-tag">[已撤回]</span>':'';
+  const icTag=m.intercepted?'<span class="ic-tag">🛡️ 已拦截/已替换</span>':'';
+  const botTag=m.is_bot?'<span class="bot-tag">🤖 Bot</span>':'';
+  const mid=esc(m.member_openid||m.user_id||'');
+  let body='';
+  if(m.type==='forward' || (m.forwards&&m.forwards.length)){
+    body=renderForward(m.forwards);
+  } else if(m.type==='voice' || (m.voices&&m.voices.length)){
+    const vs=(m.voices||[]).map(function(v){
+      var sec=v.duration;
+      if(sec>=1000) sec=Math.round(sec/1000);
+      return '<span class="voice">🔊 [语音]'+(sec?(' '+sec+'秒'):'')+'</span>';
+    }).join('');
+    body=vs||'<span class="voice">🔊 [语音]</span>';
+  } else if(m.type==='video' || (m.videos&&m.videos.length)){
+    body=videoPlaceholder(m.videos);
+  } else if(imgs){
+    body='<div class="imgs">'+imgs+'</div>';
+  } else {
+    body='<div class="t">'+esc(m.text||'')+'</div>';
+  }
+  const noOpenid=!m.group_openid;
+  const noRecMsgId=!m.msg_id;
+  // 机器人自己消息不显示/禁用禁言按钮
+  const canMute=!m.is_bot && mid && !noOpenid;
+  const muteBtn=canMute
+    ? '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+mid+'" data-msgid="'+esc(m.msg_id)+'" onclick="mute(this)">禁言</button>'
+    : '<button class="btn-red" disabled title="'+(m.is_bot?'不能禁言机器人自己':'历史记录缺少 OpenID')+'">禁言</button>';
+  // 撤回：需真实官方 msg_id；机器人消息带官方 id 也可撤回
+  const canRecall=!noOpenid && !noRecMsgId && !/^(local_|hist_)/.test(m.msg_id||'');
+  const recallBtn=canRecall
+    ? '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+esc(m.msg_id)+'" onclick="recall(this)">撤回</button>'
+    : '<button class="btn-red" disabled title="历史记录缺少 OpenID">撤回</button>';
+  const atBtn=(m.is_bot||!mid)
+    ? '<button class="btn" disabled title="'+(m.is_bot?'不能@机器人自己':'缺少 OpenID，无法@')+'">@</button>'
+    : '<button class="btn" data-nick="'+esc(m.nickname)+'" data-oid="'+esc(mid)+'" onclick="atMember(this)">@</button>';
+  const mRec=mid?muteInfo[mid]:null;
+  const initMuteBadge=(mRec && mRec.remaining>0)?'<span class="mute-badge">🔇 禁言中 '+mRec.remaining+'s</span>':'';
+  const avt=m.avatar||DEFAULT_AVATAR;
+  const isBot=m.is_bot;
+  return '<div class="msg '+(isBot?'bot':'member')+(m.recalled?' recalled':'')+'" data-msgid="'+esc(m.msg_id)+'" data-member="'+esc(mid)+'">'+
+    '<img class="m-avatar" src="'+esc(avt)+'" data-fb="'+DEFAULT_AVATAR+'" loading="lazy" onerror="avatarFail(this)">'+
+    '<div class="m-bubble">'+
+      '<div class="m-head">'+botTag+'<span class="m-nick">'+esc(m.nickname)+'</span>'+
+        (m.user_id?'<span class="m-id">('+esc(m.user_id)+')</span>':'')+
+        '<span class="m-type">'+esc(m.type||'text')+'</span>'+
+        '<span class="m-time">'+esc(m.time)+'</span></div>'+
+      body+
+      '<div class="m-meta">'+recTag+icTag+initMuteBadge+'<span class="m-id">ID: '+esc(m.msg_id)+'</span>'+
+        atBtn+recallBtn+muteDurControl(m)+muteBtn+'</div>'+
+    '</div></div>';
+}
+// 禁言时长下拉 + 自定义输入
 var MUTE_PRESETS=['1m','5m','10m','30m','1h','12h','1d','7d','30d'];
 function muteDurControl(m){
-  var cur=sessionStorage.getItem('wp_mute_dur_'+m.msg_id)||'';  // 只读本条消息自己的时长
+  var cur=sessionStorage.getItem('wp_mute_dur_'+m.msg_id)||'';
   var isCustom=cur && MUTE_PRESETS.indexOf(cur)<0;
   var opts=MUTE_PRESETS.map(function(p){return '<option value="'+p+'"'+(cur===p?' selected':'')+'>'+p+'</option>';}).join('');
   var sel='<select class="dur-select" data-msgid="'+esc(m.msg_id)+'" onchange="durChange(this)">'+
@@ -1405,15 +1578,65 @@ function muteDurControl(m){
   return sel+cust;
 }
 function durChange(sel){
-  // 只更新/显示【本条消息】自己的下拉框，绝不写全局
   var msgid=sel.dataset.msgid;
   var cust=document.querySelector('.dur-custom[data-msgid="'+msgid+'"]');
   if(sel.value==='custom'){ if(cust) cust.style.display='inline-block'; }
   else {
     if(cust){ cust.style.display='none'; cust.value=''; }
-    if(sel.value) sessionStorage.setItem('wp_mute_dur_'+msgid, sel.value);  // 存本条消息独立 key
+    if(sel.value) sessionStorage.setItem('wp_mute_dur_'+msgid, sel.value);
     else sessionStorage.removeItem('wp_mute_dur_'+msgid);
   }
+}
+function startMuteTicker(){
+  if(muteTicker) return;
+  muteTicker=setInterval(function(){
+    var now=Date.now();
+    for(var mid in muteInfo){
+      var rec=muteInfo[mid];
+      if(!rec){ delete muteInfo[mid]; continue; }
+      rec.remaining=Math.max(0, Math.round((rec.until-now)/1000));
+      if(rec.remaining<=0){ delete muteInfo[mid]; }
+    }
+    updateMuteBadges();
+  },1000);
+}
+function updateMuteBadges(){
+  var box=document.getElementById('msgs');
+  if(!box) return;
+  var nodes=box.querySelectorAll('.msg[data-member]');
+  for(var i=0;i<nodes.length;i++){
+    var el=nodes[i];
+    var mid=el.dataset.member||'';
+    var rec=mid?muteInfo[mid]:null;
+    var badge=el.querySelector('.mute-badge');
+    if(rec && rec.remaining>0){
+      if(!badge){
+        badge=document.createElement('span');
+        badge.className='mute-badge';
+        var meta=el.querySelector('.m-meta');
+        if(meta) meta.insertBefore(badge, meta.firstChild);
+      }
+      badge.textContent='🔇 禁言中 '+rec.remaining+'s';
+    } else if(badge){
+      badge.remove();
+    }
+  }
+}
+async function syncMuteStatus(){
+  try{
+    var r=await api('/api/mute/status');
+    if(!r.ok || !r.mutes) return;
+    var next={};
+    var now=Date.now();
+    for(var i=0;i<r.mutes.length;i++){
+      var m=r.mutes[i];
+      if(m.remaining_seconds>0 && m.member_openid){
+        next[m.member_openid]={remaining:m.remaining_seconds, until:now+m.remaining_seconds*1000};
+      }
+    }
+    muteInfo=next;
+    updateMuteBadges();
+  }catch(e){}
 }
 async function recall(btn){
   const gid=btn.dataset.gid, mid=btn.dataset.mid;
@@ -1423,21 +1646,18 @@ async function recall(btn){
   const r=await api('/api/recall',{method:'POST',body:JSON.stringify({group_id:gid,msg_id:mid,admin:adminLabel()})});
   btn.disabled=false;btn.textContent='撤回';
   if(r.ok){
-    // 立刻给本条消息打“已撤回”灰显标记（后端缓存也会同步，刷新后仍保持）
     const msgEl=btn.closest('.msg');
     if(msgEl) msgEl.classList.add('recalled');
-    btn.parentElement.innerHTML='<span class="rec-tag">已撤回</span>';
+    btn.parentElement.innerHTML='<span class="rec-tag">[已撤回]</span>';
   }
   else alert('撤回失败：'+(r.error||'未知'));
 }
 function adminLabel(){
-  // 透传管理员身份：当前登录会话即管理员，可取会话标识
   return localStorage.getItem('wp_admin')||('web-admin#'+String(sid).slice(0,6));
 }
 async function mute(btn){
   const gid=btn.dataset.gid, mid=btn.dataset.mid, msgId=btn.dataset.msgid;
   if(!mid){alert('无法确定成员 OpenID（可能是私聊或历史消息），禁言失败');return;}
-  // 从下拉/自定义输入读取时长（不靠手动填 openid，member_openid 已绑定在 data-mid）
   const sel=document.querySelector('.dur-select[data-msgid="'+msgId+'"]');
   const cust=document.querySelector('.dur-custom[data-msgid="'+msgId+'"]');
   let dur='';
@@ -1449,11 +1669,9 @@ async function mute(btn){
   const r=await api('/api/mute',{method:'POST',body:JSON.stringify({group_id:gid,member_id:mid,duration:dur,admin:adminLabel()})});
   btn.disabled=false;btn.textContent='禁言';
   if(r.ok){
-    // 禁言成功：只清空【本条消息】的时长与输入状态，不影响其他消息
     sessionStorage.removeItem('wp_mute_dur_'+msgId);
     if(sel){ sel.value=''; }
     if(cust){ cust.style.display='none'; cust.value=''; }
-    // 记录禁言状态并启动倒计时（到 0 自动移除"禁言中"徽标）
     var secs=parseDurSec(dur);
     if(secs>0){
       muteInfo[mid]={remaining:secs, until:Date.now()+secs*1000};
@@ -1462,69 +1680,63 @@ async function mute(btn){
     }
     alert('已禁言 '+dur);
   } else {
-    // 40103004（目标为管理员/群主）直接提示不能禁言，不重试
     alert(r.error||'禁言失败');
   }
 }
-async function loadGroups(){
-  const r=await api('/api/groups');
-  if(r.ok&&r.groups){const sel=document.getElementById('gid'),cur=sel.value;sel.innerHTML='<option value="">全部群</option>'+r.groups.map(g=>'<option value="'+esc(g)+'">'+esc(g)+'</option>').join('');sel.value=cur;}
+function parseDurSec(s){
+  if(!s) return 0;
+  s=String(s).trim().toLowerCase();
+  var m=/^([0-9]+)\\s*(s|m|h|d|sec|min)?$/.exec(s);
+  if(!m) return 0;
+  var n=parseInt(m[1]);
+  var u=(m[2]||'s');
+  if(u==='m'||u==='min') return n*60;
+  if(u==='h') return n*3600;
+  if(u==='d') return n*86400;
+  return n;
 }
-// ===== 指定群发消息面板：加载已映射群（含真实 group_openid）=====
-var atList=[];  // 已@的成员 {oid, nick}，发送时随文本一起送后端
 function atMember(btn){
   const oid=btn.dataset.oid||'', nick=btn.dataset.nick||'';
   if(!oid){ alert('缺少 OpenID，无法@'); return; }
-  // 避免重复@同一人
   const exists=atList.some(function(a){return a.oid===oid;});
   if(!exists){ atList.push({oid:oid, nick:nick}); }
   const input=document.getElementById('sendText');
-  // 输入框显示 @昵称，openid 单独存 atList 随发送送后端
   const label=atList.map(function(a){return '@'+a.nick;}).join(' ');
   const raw=input.value;
-  // 去掉已有@昵称前缀再重新拼，避免重复堆叠
   input.value=label+(raw?(' '+raw.replace(/(^|\\s)@[^\\s@]+/g,'').trim()):'');
   input.focus();
 }
-async function loadSendGroups(){
-  try{
-    const r=await api('/api/groups/detail');
-    const sel=document.getElementById('sendGid');
-    if(r.ok&&r.groups){
-      const cur=sel.value;
-      sel.innerHTML='<option value="">指定群发消息 → 选择群</option>'+
-        r.groups.map(function(g){return '<option value="'+esc(g.group_openid||g.group_id)+'">'+(g.group_openid?'[真实]':'[映射] ')+esc(g.group_id)+(g.group_openid?' ('+esc(g.group_openid.slice(0,10))+'...)':'')+'</option>';}).join('');
-      sel.value=cur;
-    }
-  }catch(e){}
-}
 async function doSend(){
-  const goid=document.getElementById('sendGid').value;
-  let text=document.getElementById('sendText').value;
+  const text=document.getElementById('sendText').value;
   const msg=document.getElementById('sendMsg');
-  if(!goid){ msg.textContent='请选择目标群'; msg.style.color='var(--red)'; return; }
-  // 把 @昵称 从文本里剥掉（@ 由 at_openids 送后端构建 mentions），保留真实输入
+  if(!currentGroup){ msg.textContent='请先在左侧选择群'; msg.style.color='var(--red)'; return; }
   const atOids=atList.map(function(a){return a.oid;});
   const labels=atList.map(function(a){return '@'+a.nick;});
   let clean=text;
   for(let i=0;i<labels.length;i++){ clean=clean.split(labels[i]).join(''); }
   clean=clean.replace(/^\\s+|\\s+$/g,'');
   if(!clean){ msg.textContent='请输入发送内容（可先@人再输入文字）'; msg.style.color='var(--red)'; return; }
+  const goid=currentGroupOpenid||currentGroup;
   const r=await api('/api/send',{method:'POST',body:JSON.stringify({group_openid:goid,text:clean,at_openids:atOids})});
   if(r.ok){
-    msg.textContent='已发送到群 '+(goid.slice(0,12))+(atOids.length?'（@'+atOids.length+'人）':'');
+    msg.textContent='已发送到当前群';
     msg.style.color='var(--green)';
     document.getElementById('sendText').value='';
     atList=[];
+    load();  // 立即刷新当前群消息区，显示机器人新消息
   }
-  else{ msg.textContent=r.error||'发送失败'; msg.style.color='var(--red)'; }
+  else{
+    // 群未开启主动发言 40034105 → 明确提示
+    msg.textContent=r.error||'发送失败';
+    msg.style.color='var(--red)';
+    if(r.error && r.error.indexOf('40034105')>=0){ alert('该群未开启机器人主动发言权限，无法发送。'); }
+  }
 }
 (async function init(){ checkAuth(); })();
 </script>
 </body>
 </html>
 """
-
 
 if __name__ == "__main__":
     print(f"[中控台] 独立调试模式（未连接主程序，撤回/发送需主程序注册回调）")
