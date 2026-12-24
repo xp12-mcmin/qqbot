@@ -19422,6 +19422,7 @@ def convert_official_to_onebot(data, openid_map=None, save_map_callback=None):
                 "_official_user_openid": user_openid,
                 "_official_group_openid": group_openid,
                 "_official_msg_id": msg_id,
+                "_avatar": str(author.get("avatar") or author.get("user_avatar") or author.get("member_avatar") or ""),
                 "_attachment_image_urls": _att_urls,
                 "_official_msg_type": "group"
             }
@@ -19566,6 +19567,7 @@ def convert_official_to_onebot(data, openid_map=None, save_map_callback=None):
                 "_official_group_openid": group_openid,
                 "_official_msg_id": msg_id,
                 "_official_msg_type": _msg_type,
+                "_avatar": str(author.get("avatar") or author.get("user_avatar") or author.get("member_avatar") or ""),
                 "_attachment_image_urls": attachment_urls
             }
             if _local_image_paths:

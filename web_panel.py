@@ -36,6 +36,18 @@ SALT_BYTES = 16
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "logs", "group_messages.log")
 
+
+def _get_bot_avatar():
+    """读取 config.json 里的 BOT_AVATAR（机器人头像 URL），没有则空（前端用默认占位）。"""
+    try:
+        if os.path.exists(CONFIG_PATH):
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            return str(cfg.get("BOT_AVATAR") or cfg.get("bot_avatar") or "") or ""
+    except Exception:
+        pass
+    return ""
+
 # ==================== 全局状态 ====================
 _sessions = set()           # 已登录的 session token
 _msgs = []                  # 环形消息缓存
@@ -391,6 +403,7 @@ def push_bot_message(text: str, group_id: str, group_openid: str = "", nickname:
             "_official_group_openid": str(group_openid or ""),
             "_official_user_openid": "",
             "_official_msg_id": str(msg_id or ""),
+            "_avatar": _get_bot_avatar(),
             "_is_bot": True,
             # 显式传媒体信息：类型、URL/路径，供 _store_message 正确分派
             "_bot_media_url": _media_url,
@@ -502,6 +515,7 @@ def _store_message(onebot: dict):
             "group_openid": onebot.get("_official_group_openid", ""),
             "user_id": str(onebot.get("user_id", "")),
             "member_openid": str(onebot.get("_official_user_openid") or ""),
+            "avatar": str(onebot.get("_avatar") or ""),
             "nickname": str(sender.get("nickname") or sender.get("card") or onebot.get("user_id", "")),
             # 是否机器人自己发的消息（self_id 命中 或 显式 _is_bot 标记）
             "is_bot": bool(onebot.get("_is_bot") or (onebot.get("self_id") and onebot.get("user_id") and str(onebot.get("self_id")) == str(onebot.get("user_id")))),
@@ -1041,6 +1055,8 @@ button:hover{border-color:var(--accent);color:var(--accent)}
 .dur-custom{width:54px;padding:2px 6px;font-size:11px;background:var(--bg);border:1px solid var(--border);color:var(--fg);border-radius:4px}
 .mute-badge{display:inline-block;color:var(--green);font-size:11px;padding:1px 6px;background:var(--card);border:1px solid var(--green);border-radius:6px;margin-right:4px}
 .bot-tag{display:inline-block;color:var(--green);font-size:11px;padding:0 6px;border:1px solid var(--green);border-radius:6px;margin-right:6px}
+.avatar-wrap{display:inline-flex;align-items:center;margin-right:8px;vertical-align:middle}
+.avatar{width:28px;height:28px;border-radius:50%;object-fit:cover;border:1px solid var(--border);background:var(--card)}
 .forward-block{border-left:3px solid var(--accent);background:var(--bg);border-radius:8px;padding:8px 10px;margin-top:4px}
 .forward-title{font-size:12px;color:var(--accent);margin-bottom:6px;font-weight:600}
 .fwd-msg{padding:6px 8px;border-top:1px solid var(--border)}
@@ -1142,6 +1158,8 @@ async function showApp(){
   startMuteTicker();  // 禁言倒计时：每秒递减并自动移除到期徽标
 }
 var lastFilter='', lastSearch=null, renderedIds={};  // 已渲染的 msg_id 集合
+// 默认占位头像（1x1 透明 GIF，本地不裂图）
+var DEFAULT_AVATAR='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 var muteInfo={};   // 禁言状态：member_openid -> {remaining(秒), until(时间戳ms)}
 var muteTicker=null;
 // 每 1 秒递减剩余秒数，到 0 自动移除"禁言中"标签
@@ -1267,6 +1285,13 @@ function imgFail(el){
   el.onerror=null;
   el.src=el.dataset.fb;
 }
+// 头像加载失败 → 回退默认占位头像（data-fb 存默认图），防重复
+function avatarFail(el){
+  if(el.dataset.f) return;
+  el.dataset.f='1';
+  el.onerror=null;
+  el.src=el.dataset.fb||DEFAULT_AVATAR;
+}
 function renderMsg(m){
   const local=(m.local_paths||[]);
   const imgs=(m.images||[]).map((u,i)=>'<img src="'+esc(imgSrc(u,local[i]))+'" data-fb="'+esc(u)+'" loading="lazy" onerror="imgFail(this)">').join('');
@@ -1311,7 +1336,10 @@ function renderMsg(m){
   // 初始禁言徽标（若该发送者当前在禁言中）
   const mRec=mid?muteInfo[mid]:null;
   const initMuteBadge=(mRec && mRec.remaining>0)?'<span class="mute-badge">🔇 禁言中 '+mRec.remaining+'s</span>':'';
-  return '<div class="msg'+(m.recalled?' recalled':'')+'" data-msgid="'+esc(m.msg_id)+'" data-member="'+esc(mid)+'"><div class="head"><span><span class="nick">'+botTag+esc(m.nickname)+'</span>('+esc(m.user_id)+')</span><span>群 '+esc(m.group_id)+' · '+esc(m.time)+'</span></div>'+
+  // 头像：有 URL 用 URL，无则默认占位；加载失败 onerror 回退默认占位
+  const avt=m.avatar||'';
+  const avatarHtml='<span class="avatar-wrap"><img class="avatar" src="'+(avt?esc(avt):DEFAULT_AVATAR)+'" data-fb="'+DEFAULT_AVATAR+'" loading="lazy" onerror="avatarFail(this)"></span>';
+  return '<div class="msg'+(m.recalled?' recalled':'')+'" data-msgid="'+esc(m.msg_id)+'" data-member="'+esc(mid)+'"><div class="head">'+avatarHtml+'<span><span class="nick">'+botTag+esc(m.nickname)+'</span>('+esc(m.user_id)+')</span><span>群 '+esc(m.group_id)+' · '+esc(m.time)+'</span></div>'+
     body+
     '<div class="meta">'+recTag+initMuteBadge+'<span>ID: '+esc(m.msg_id)+'</span>'+
     atBtn+
