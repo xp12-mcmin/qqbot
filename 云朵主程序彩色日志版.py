@@ -18439,13 +18439,16 @@ async def 发送点歌结果(群openid: str, 触发事件id: str, 歌曲信息: 
 
             if _audio_fi:
                 _seq += 1
-                _ok3, _err3 = await _oba.发送群消息_显式seq(
-                    _gid, _mid, _seq, msg_type=7, file_info=_audio_fi)
+                # 统一发送出口：带语音 CQ 码走 _send_message_official_impl 语音分支，
+                # 成功后在网页中控台记录消息（类型=voice，附语音文件名/临时路径，group_openid，真实 msgid）
+                _ok3 = await send_message_official(
+                    f"[CQ:record,file=file:///{_audio}]",
+                    group_openid=_gid, official_msg_id=_mid, official_msg_seq=_seq)
                 if _ok3:
                     _语音成功 = True
                     print(f"[点歌] ✅ ④ 语音条已发送 seq={_seq}")
                 else:
-                    _voice_err = str(_err3 or "")
+                    _voice_err = "统一发送出口返回 False"
                     print(f"[点歌] ❌ ④ 语音条发送失败 seq={_seq}: {_voice_err}")
             else:
                 _voice_err = "语音上传返回空 file_info"
@@ -18602,7 +18605,7 @@ def _提取官方消息id(resp_body: str) -> str:
 
 async def _send_message_official_impl(message: str, user_openid=None, group_openid=None, official_msg_id=None,
                                 channel_id=None, markdown=None, bypass_check: bool = False,
-                                at_openids=None):
+                                at_openids=None, official_msg_seq=None):
     """发送官方消息 - 支持纯文本、图片、语音
     channel_id: 可选，频道（Guild）场景传入，用于路由到频道发送接口
     markdown: 可选，频道场景传入 Markdown 内容（msg_type:2），优先于纯文本
@@ -18793,6 +18796,8 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
             }
             if official_msg_id:
                 payload["msg_id"] = official_msg_id
+                if official_msg_seq is not None:
+                    payload["msg_seq"] = int(official_msg_seq)
             
             print(f"[官方适配] 📤 发送语音到群: {group_openid}, payload: {json.dumps(payload, ensure_ascii=False)[:200]}")
             
@@ -18986,13 +18991,13 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
 
 async def send_message_official(message: str, user_openid=None, group_openid=None, official_msg_id=None,
                                 channel_id=None, markdown=None, bypass_check: bool = False,
-                                at_openids=None):
+                                at_openids=None, official_msg_seq=None):
     """统一发送入口（兼容所有历史调用）：发送成功后把机器人自己发的群消息写入网页缓存。
     群消息发送成功 → web_panel.push_bot_message(...)；失败不记录。"""
     _ok = await _send_message_official_impl(
         message, user_openid=user_openid, group_openid=group_openid,
         official_msg_id=official_msg_id, channel_id=channel_id, markdown=markdown,
-        bypass_check=bypass_check, at_openids=at_openids)
+        bypass_check=bypass_check, at_openids=at_openids, official_msg_seq=official_msg_seq)
     # 兼容 impl 返回 (bool) 或 (bool, msg_id) 或 (bool, msg_id, final_text, intercepted)
     _气囊拦截 = False
     if isinstance(_ok, tuple):
