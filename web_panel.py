@@ -356,10 +356,11 @@ def push_message(onebot: dict):
 
 
 def push_bot_message(text: str, group_id: str, group_openid: str = "", nickname: str = "云朵",
-                     media_url: str = "", media_type: str = "", media_file: str = ""):
+                     media_url: str = "", media_type: str = "", media_file: str = "", msg_id: str = ""):
     """机器人发送成功回调：把机器人自己发出的消息写入网页消息缓存。
     供主程序统一发送函数发送成功后调用，标记 sender 为机器人/云朵，前端显示 Bot 标签。
-    media_url/media_type/media_file：若有媒体(图片/视频/语音)，传 URL 或本地文件路径及类型。"""
+    media_url/media_type/media_file：若有媒体(图片/视频/语音)，传 URL 或本地文件路径及类型。
+    msg_id：官方返回的机器人消息真实 id（供自己消息撤回用），非空则覆盖合成 id。"""
     try:
         import re as _re
         _txt = str(text or "")
@@ -389,7 +390,7 @@ def push_bot_message(text: str, group_id: str, group_openid: str = "", nickname:
             "sender": {"nickname": nickname or "云朵"},
             "_official_group_openid": str(group_openid or ""),
             "_official_user_openid": "",
-            "_official_msg_id": "",
+            "_official_msg_id": str(msg_id or ""),
             "_is_bot": True,
             # 显式传媒体信息：类型、URL/路径，供 _store_message 正确分派
             "_bot_media_url": _media_url,
@@ -398,7 +399,7 @@ def push_bot_message(text: str, group_id: str, group_openid: str = "", nickname:
             "_bot_text": _clean or _txt,
         }
         _queue.put(onebot)
-        print(f"[中控台] 🤖 机器人发送已记录: group={group_id} type={_media_type or 'text'} text={_clean[:20]!r} media={_media_url[:40]!r}")
+        print(f"[中控台] 🤖 机器人发送已记录: group={group_id} type={_media_type or 'text'} text={_clean[:20]!r} media={_media_url[:40]!r} msgid={str(msg_id)[:24]!r}")
     except Exception:
         pass
 
@@ -1298,10 +1299,11 @@ function renderMsg(m){
   const muteBtn=canMute
     ? '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+mid+'" data-msgid="'+esc(m.msg_id)+'" onclick="mute(this)">禁言</button>'
     : '<button class="btn-red" disabled title="'+(m.is_bot?'不能禁言机器人自己':'历史记录缺少 OpenID')+'">禁言</button>';
-  const canRecall=!noOpenid && !noRecMsgId && !m.is_bot && !/^(local_|hist_)/.test(m.msg_id||'');
+  // 撤回：需真实官方 msg_id（ROBOT1.0...）；机器人自己的消息若带官方 id 也可撤回，否则禁用
+  const canRecall=!noOpenid && !noRecMsgId && !/^(local_|hist_)/.test(m.msg_id||'');
   const recallBtn=canRecall
     ? '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+esc(m.msg_id)+'" onclick="recall(this)">撤回</button>'
-    : '<button class="btn-red" disabled title="'+(m.is_bot?'不能撤回机器人自己':'历史记录缺少 OpenID')+'">撤回</button>';
+    : '<button class="btn-red" disabled title="历史记录缺少 OpenID">撤回</button>';
   // @人按钮：把该发送者插入到"指定群发消息"输入框
   const atBtn=(m.is_bot||!mid)
     ? '<button class="btn" disabled title="'+(m.is_bot?'不能@机器人自己':'缺少 OpenID，无法@')+'">@</button>'

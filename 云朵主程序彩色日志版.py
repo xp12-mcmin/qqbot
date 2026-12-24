@@ -18925,10 +18925,18 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
                             print(f"[官方适配] ✅ 文本发送成功（第{_try}次重试）")
                         else:
                             print("[官方适配] ✅ 文本消息发送成功")
-                        return True
+                        # 提取官方返回的消息 id，供机器人自己消息的撤回
+                        _sent_msg_id = ""
+                        try:
+                            import json as _json
+                            _respj = _json.loads(resp_body or "{}")
+                            _sent_msg_id = str(((_respj.get("data") or {}).get("id")) or "") or ""
+                        except Exception:
+                            _sent_msg_id = ""
+                        return (True, _sent_msg_id)
                     else:
                         print(f"[官方适配] ❌ 发送文本失败: HTTP {resp.status} - {resp_body[:300]}")
-                        return False
+                        return (False, "")
         except asyncio.TimeoutError as _te:
             _last_err = f"超时({_te.__class__.__name__})"
             print(f"[官方适配] ⏱️ 发送文本超时（total=30s），url={url}（第{_try}/{_max_tries}次）")
@@ -18954,7 +18962,14 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
         message, user_openid=user_openid, group_openid=group_openid,
         official_msg_id=official_msg_id, channel_id=channel_id, markdown=markdown,
         bypass_check=bypass_check, at_openids=at_openids)
-    if _ok and group_openid:
+    # 兼容 impl 返回 (bool) 或 (bool, msg_id)
+    if isinstance(_ok, tuple):
+        _ok_flag = bool(_ok[0])
+        _sent_msg_id = str(_ok[1] or "") if len(_ok) >= 2 else ""
+    else:
+        _ok_flag = bool(_ok)
+        _sent_msg_id = ""
+    if _ok_flag and group_openid:
         try:
             import web_panel
             import re as _re_bot
@@ -18993,10 +19008,11 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
                 else:
                     _media_url = _media_file
             web_panel.push_bot_message(message or "", _gid, group_openid=group_openid, nickname="云朵",
-                                       media_url=_media_url, media_type=_media_type, media_file=_media_file)
+                                       media_url=_media_url, media_type=_media_type, media_file=_media_file,
+                                       msg_id=_sent_msg_id)
         except Exception:
             pass
-    return _ok
+    return _ok_flag
 
 
     
