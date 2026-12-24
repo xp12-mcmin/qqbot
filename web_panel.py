@@ -36,12 +36,47 @@ SALT_BYTES = 16
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "logs", "group_messages.log")
 AVATAR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "avatars")  # 头像本地缓存目录
+IMAGE_URL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "image_urls.json")  # 图像URL→本地路径映射持久化文件
 
 # 头像缓存：url-hash -> 本地文件路径（避免重复下载；下载失败/过期回退默认头像）
 _avatar_cache = {}
 _avatar_cache_lock = threading.Lock()
+# 图像URL→本地路径映射（用户图像/机器人图像/头像，重启后从文件恢复，供网页加载）
+_image_url_map = {}
+_image_url_map_lock = threading.Lock()
 _openid_name_map = {}   # member_openid -> nickname（供前端把 @openid 渲染成 @昵称）
 _openid_name_lock = threading.Lock()
+
+
+def _load_image_url_file():
+    """启动时从 static/image_urls.json 读取图像URL→本地路径映射（重启后网页仍能加载历史图片/头像）。"""
+    global _image_url_map
+    try:
+        if os.path.exists(IMAGE_URL_FILE):
+            with open(IMAGE_URL_FILE, "r", encoding="utf-8") as _f:
+                _data = json.load(_f)
+            if isinstance(_data, dict):
+                with _image_url_map_lock:
+                    _image_url_map = {str(k): str(v) for k, v in _data.items()}
+            print(f"[中控台] 📂 已从 image_urls.json 恢复 {len(_image_url_map)} 条图像URL→本地路径映射")
+    except Exception as _e:
+        print(f"[中控台] ⚠️ 读取 image_urls.json 失败: {_e}")
+    return _image_url_map
+
+
+def _save_image_url_mapping(url: str, local_path: str):
+    """写入/更新 图像URL→本地路径 到 image_urls.json（worker 线程内执行，不阻塞主线程）。
+    供网页加载：用户头像、用户发的图片、机器人发的图片都记录下载链接与本地路径。
+    即使本地路径为空也记录URL，前端会回退到远程URL或默认图。"""
+    if not url:
+        return
+    with _image_url_map_lock:
+        _image_url_map[str(url)] = str(local_path or "")
+        try:
+            with open(IMAGE_URL_FILE, "w", encoding="utf-8") as _f:
+                json.dump(_image_url_map, _f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
 
 
 def _cache_avatar(avatar_url: str) -> str:
@@ -721,6 +756,13 @@ def _store_message(onebot: dict):
             _avatar_local = _avatar_src if _avatar_src.startswith(("http://", "https://", "/api/", "data:")) else (_get_bot_avatar() or "")
         else:
             _avatar_local = _cache_avatar(_avatar_src) or _avatar_src  # 群友头像本地缓存
+        # 写入头像URL→本地路径到 image_urls.json（供网页加载；远程URL无效则记原始URL让前端回退默认）
+        if _avatar_src and (_avatar_local or True):
+            _save_image_url_mapping(_avatar_src, _avatar_local)
+        # 写入用户/机器人图片URL→本地路径到 image_urls.json（images 与 local_paths 按序配对）
+        for _ui, _u in enumerate(images[:6]):
+            _l = local_paths[_ui] if _ui < len(local_paths) else ""
+            _save_image_url_mapping(_u, _l)
         entry = {
             "time": time.strftime("%H:%M:%S"),
             "group_id": str(onebot.get("group_id", "")),
@@ -1419,6 +1461,11 @@ class Handler(BaseHTTPRequestHandler):
             # 本地化图片展示：把 .qq-images/本机图片路径安全地返回给前端（防目录穿越）
             _p = query.get("p", [""])[0] if query.get("p") else ""
             self._serve_local_image(_p)
+        elif path == "/api/image_urls":
+            # 返回 图像URL→本地路径 映射（启动时从 image_urls.json 恢复，供前端加载历史图片/头像）
+            with _image_url_map_lock:
+                _m = dict(_image_url_map)
+            self._send_json({"ok": True, "urls": _m})
         elif path == "/api/download":
             # 视频/文件下载代理：响应头带 Content-Disposition attachment 直接下载，保留原名/扩展名
             _url = query.get("url", [""])[0] if query.get("url") else ""
@@ -1539,6 +1586,11 @@ def start(loop=None, recall_fn=None, send_fn=None, group_openid_resolver=None, m
         except Exception as e:
             print(f"[中控台] ❌ 启动失败（不影响主程序）: {e}")
 
+    # 启动时从 image_urls.json 恢复图像URL→本地路径映射（重启后网页仍能加载历史图片/头像）
+    try:
+        _load_image_url_file()
+    except Exception:
+        pass
     # 启动时从 group_messages.log 恢复历史消息到内存缓存（重启后网页历史不丢）
     try:
         if not _msgs:
@@ -1792,6 +1844,7 @@ function renderAtText(t){
     .replace(/\\[CQ:at,qq=([^\\]]+)\\]/g, function(m, oid){ return '@'+((openidNameMap[oid]&&openidNameMap[oid].trim())?openidNameMap[oid].trim():('...'+oid.slice(-6))); });
 }
 var openidNameMap={};   // member_openid -> 昵称（后端 _store_message 填充，前端查询）
+var imageUrlMap={};     // 图像URL -> 本地路径（后端 image_urls.json 恢复，供加载历史图片/头像）
 // 从 /api/messages 返回的条目中同步昵称映射
 function syncOpenidNames(msgs){
   (msgs||[]).forEach(function(m){ if(m.member_openid && m.nickname) openidNameMap[m.member_openid]=m.nickname; });
@@ -1830,6 +1883,8 @@ function logout(){ sid=''; localStorage.removeItem('wp_sid'); location.reload();
 async function showApp(){
   document.getElementById('auth').style.display='none';
   const app=document.getElementById('app'); app.style.display='flex';
+  // 加载 图像URL→本地路径 映射（历史图片/头像本地化后仍可加载）
+  try{ const ur=await api('/api/image_urls'); if(ur.ok&&ur.urls){ imageUrlMap=ur.urls||{}; } }catch(e){}
   restoreDrafts();  // 恢复各群草稿（刷新页面也保留）
   await loadGroups(true);
   // 默认自动选择第一个有消息的群
@@ -1953,7 +2008,9 @@ async function load(){
   }
 }
 function imgSrc(u,localPath){
+  // 本地化图片优先走 /api/image；本地路径缺失但 image_urls.json 有映射时用映射路径（重启后历史图片仍可加载）
   if(localPath) return '/api/image?sid='+encodeURIComponent(sid)+'&p='+encodeURIComponent(localPath);
+  if(u && imageUrlMap[u]) return '/api/image?sid='+encodeURIComponent(sid)+'&p='+encodeURIComponent(imageUrlMap[u]);
   return u;
 }
 function imgFail(el){
