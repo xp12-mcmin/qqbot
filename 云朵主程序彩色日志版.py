@@ -18291,6 +18291,63 @@ async def 转码为mp3(输入路径: str, 输出目录: str = None) -> str:
         return ""
 
 
+async def 转码为ogg(输入路径: str, 输出目录: str = None) -> str:
+    """用 FFmpeg 把音频转成 Ogg 容器封装的 Opus（低码率 64kbps）语音。
+
+    场景：m4a 语音条因体积/时长超限（40093013）失败时，优先转成体积更小的
+          Ogg/Opus 再发语音；若 QQ 语音接口不认（格式错误 850019），再降级 MP3。
+
+    命令：ffmpeg -y -i input.m4a -c:a libopus -b:a 64k -ac 1 -f ogg output.ogg
+    返回 ogg 路径；失败返回 ""（绝不抛出）。
+    """
+    import asyncio as _as
+    import os as _os
+    try:
+        _src = str(输入路径 or "")
+        if not _src or not _os.path.exists(_src):
+            print(f"[点歌转码] ❌ 源文件不存在: {_src}")
+            return ""
+
+        # 已是 ogg 且非空 → 直接复用
+        if _src.lower().endswith(".ogg") and _os.path.getsize(_src) > 0:
+            print(f"[点歌转码] ℹ️ 源即 ogg，直接复用: {_src}")
+            return _src
+
+        _ff = await _找ffmpeg()
+        if not _ff:
+            print("[点歌转码] ❌ 未找到可用 ffmpeg，无法生成 ogg 兜底")
+            return ""
+
+        _dir = 输出目录 or _os.path.dirname(_src) or "data/temp_music"
+        _os.makedirs(_dir, exist_ok=True)
+        _dst = _os.path.join(_dir, _os.path.splitext(_os.path.basename(_src))[0] + ".ogg")
+
+        print(f"[点歌转码] 🔄 FFmpeg 转 Ogg/Opus(64k): {_os.path.basename(_src)} → {_os.path.basename(_dst)}")
+        _proc = await _as.create_subprocess_exec(
+            _ff, "-y", "-i", _src, "-c:a", "libopus", "-b:a", "64k",
+            "-ac", "1", "-f", "ogg", _dst,
+            stdout=_as.subprocess.PIPE, stderr=_as.subprocess.STDOUT,
+        )
+        try:
+            _out, _ = await _as.wait_for(_proc.communicate(), timeout=120)
+        except _as.TimeoutError:
+            print("[点歌转码] ⏱️ FFmpeg 转 ogg 超时，终止进程")
+            try:
+                _proc.kill()
+            except Exception:
+                pass
+            return ""
+
+        if _proc.returncode == 0 and _os.path.exists(_dst) and _os.path.getsize(_dst) > 0:
+            print(f"[点歌转码] ✅ ogg 兜底已生成: {_dst} ({_os.path.getsize(_dst)} bytes)")
+            return _dst
+        print(f"[点歌转码] ❌ 转码失败 rc={_proc.returncode}: {(_out or b'')[-300:]}")
+        return ""
+    except Exception as _e:
+        print(f"[点歌转码] ❌ 转码异常: {_异常详情(_e)}")
+        return ""
+
+
 async def 发送点歌结果(群openid: str, 触发事件id: str, 歌曲信息: dict) -> bool:
     """【点歌结果三段式发送】文本 → 封面图 → 语音条（失败降级 MP3 文件）。
 
@@ -18461,70 +18518,110 @@ async def 发送点歌结果(群openid: str, 触发事件id: str, 歌曲信息: 
             print(f"[点歌] ❌ ④ 语音处理异常: {_voice_err}")
 
         # ============================================================
-        # ⑤ 降级：语音失败 → MP3 群文件（file_type=4）
+        # ⑤ 降级链：语音(m4a)失败 → 优先转 Ogg/Opus(64k) 再发语音 → 仍失败才降级 MP3 群文件
         # ============================================================
         if not _语音成功:
             if "40093013" in _voice_err:
-                print(f"[点歌] ⚠️ 语音时长超限(40093013)，走文件降级")
-            print("\033[93m⚠️ 语音发送失败，自动降级为 MP3 文件发送\033[0m")
+                print(f"[点歌] ⚠️ 语音时长/体积超限(40093013)，优先转 Ogg/Opus(64k) 再发语音")
+            print("\033[93m⚠️ 语音发送失败，尝试 Ogg/Opus 低码率语音，仍失败则降级 MP3 文件\033[0m")
 
-            # ===== 语音失败，此时才等后台转码结果（正常路径不会等到这里）=====
+            # ---- 优先：转 Ogg/Opus(64k) 发语音 ----
+            _ogg_成功 = False
             try:
-                if _mp3_task is not None and not _mp3_task.done():
-                    print("[点歌] ⏳ 等待后台 MP3 转码完成...")
-                _mp3_path = await _as.wait_for(_mp3_task, timeout=130) if _mp3_task else ""
-                print(f"[点歌] 🎧 MP3 兜底{'就绪: ' + _mp3_path if _mp3_path else '生成失败'}")
-            except _as.TimeoutError:
-                print("[点歌] ⏱️ 等待 MP3 转码超时(130s)")
-                _mp3_path = ""
-            except Exception as _e_w:
-                print(f"[点歌] ⚠️ 取 MP3 兜底异常: {_异常详情(_e_w)}")
-                _mp3_path = ""
-
-            if not _mp3_path or not _os.path.exists(_mp3_path):
-                print("[点歌] ❌ 无可用 MP3 兜底，改为发送文本提示")
-                try:
-                    _seq += 1
-                    await _oba.发送群消息_显式seq(
-                        _gid, _mid, _seq, msg_type=0,
-                        content=f"❌ 《{_title}》语音发送失败，且无法生成 MP3 兜底，请稍后再试~")
-                except Exception:
-                    pass
-            else:
-                try:
-                    with open(_mp3_path, "rb") as _mf:
-                        _mp3_data = _mf.read()
-                    _mp3_name = _os.path.basename(_mp3_path) or "song.mp3"
-                    print(f"[点歌] 📦 MP3 {len(_mp3_data)} bytes，上传群文件(file_type=4)")
-
-                    _mp3_fi = await _as.wait_for(
-                        _oba.upload_file_official_group(_gid, _mp3_data, _mp3_name),
-                        timeout=180)
-
-                    if _mp3_fi:
+                _ogg_path = await 转码为ogg(_audio)
+                if _ogg_path and _os.path.exists(_ogg_path):
+                    with open(_ogg_path, "rb") as _of:
+                        _ogg_data = _of.read()
+                    _ogg_name = _os.path.basename(_ogg_path) or "song.ogg"
+                    print(f"[点歌] 🎵 Ogg/Opus {len(_ogg_data)} bytes，上传语音(file_type=3)")
+                    _ogg_fi = await _as.wait_for(
+                        _oba.upload_voice_official_group(_gid, _ogg_data, _ogg_name),
+                        timeout=120)
+                    if _ogg_fi:
                         _seq += 1
-                        _ok4, _err4 = await _oba.发送群消息_显式seq(
-                            _gid, _mid, _seq, msg_type=7, file_info=_mp3_fi)
-                        if _ok4:
-                            _文件成功 = True
-                            print(f"[点歌] ✅ ⑤ MP3 文件已发送 seq={_seq}")
+                        _ok_ogg = await send_message_official(
+                            f"[CQ:record,file=file:///{_ogg_path}]",
+                            group_openid=_gid, official_msg_id=_mid, official_msg_seq=_seq)
+                        if _ok_ogg:
+                            _ogg_成功 = True
+                            _语音成功 = True
+                            print(f"[点歌] ✅ ⑤ Ogg/Opus 语音已发送 seq={_seq}")
                         else:
-                            print(f"[点歌] ❌ ⑤ MP3 文件发送失败 seq={_seq}: {_err4}")
+                            _ogg_err = "统一发送出口返回 False"
+                            print(f"[点歌] ⚠️ ⑤ Ogg 语音发送失败 seq={_seq}: {_ogg_err}")
                     else:
-                        print("[点歌] ❌ ⑤ MP3 群文件上传失败")
-                except _as.TimeoutError:
-                    print("[点歌] ⏱️ ⑤ MP3 上传超时(180s)")
-                except Exception as _e4:
-                    print(f"[点歌] ❌ ⑤ MP3 降级异常: {_异常详情(_e4)}")
+                        _ogg_err = "Ogg 上传返回空 file_info"
+                        print(f"[点歌] ⚠️ ⑤ Ogg 语音上传失败: {_ogg_err}")
+                else:
+                    _ogg_err = "Ogg 转码失败"
+                    print(f"[点歌] ⚠️ ⑤ Ogg 转码失败（{_ogg_err}）")
+            except _as.TimeoutError:
+                _ogg_err = "Ogg 上传/发送超时"
+                print(f"[点歌] ⚠️ ⑤ Ogg 语音超时: {_ogg_err}")
+            except Exception as _e_ogg:
+                _ogg_err = _异常详情(_e_ogg)
+                print(f"[点歌] ⚠️ ⑤ Ogg 语音处理异常: {_ogg_err}")
 
-                if not _文件成功:
+            # ---- 仍未成功（含 QQ 报格式错误 850019 / 其它）→ 降级 MP3 群文件 ----
+            if not _ogg_成功:
+                print(f"[点歌] 🎯 Ogg 语音不可用（{_ogg_err or '未知'}），降级为 MP3 文件发送")
+                # ===== 语音失败，此时才等后台转码结果（正常路径不会等到这里）=====
+                try:
+                    if _mp3_task is not None and not _mp3_task.done():
+                        print("[点歌] ⏳ 等待后台 MP3 转码完成...")
+                    _mp3_path = await _as.wait_for(_mp3_task, timeout=130) if _mp3_task else ""
+                    print(f"[点歌] 🎧 MP3 兜底{'就绪: ' + _mp3_path if _mp3_path else '生成失败'}")
+                except _as.TimeoutError:
+                    print("[点歌] ⏱️ 等待 MP3 转码超时(130s)")
+                    _mp3_path = ""
+                except Exception as _e_w:
+                    print(f"[点歌] ⚠️ 取 MP3 兜底异常: {_异常详情(_e_w)}")
+                    _mp3_path = ""
+
+                if not _mp3_path or not _os.path.exists(_mp3_path):
+                    print("[点歌] ❌ 无可用 MP3 兜底，改为发送文本提示")
                     try:
                         _seq += 1
                         await _oba.发送群消息_显式seq(
                             _gid, _mid, _seq, msg_type=0,
-                            content=f"❌ 《{_title}》语音与文件均发送失败，请稍后再试~")
+                            content=f"❌ 《{_title}》语音发送失败，且无法生成 MP3 兜底，请稍后再试~")
                     except Exception:
                         pass
+                else:
+                    try:
+                        with open(_mp3_path, "rb") as _mf:
+                            _mp3_data = _mf.read()
+                        _mp3_name = _os.path.basename(_mp3_path) or "song.mp3"
+                        print(f"[点歌] 📦 MP3 {len(_mp3_data)} bytes，上传群文件(file_type=4)")
+
+                        _mp3_fi = await _as.wait_for(
+                            _oba.upload_file_official_group(_gid, _mp3_data, _mp3_name),
+                            timeout=180)
+
+                        if _mp3_fi:
+                            _seq += 1
+                            _ok4, _err4 = await _oba.发送群消息_显式seq(
+                                _gid, _mid, _seq, msg_type=7, file_info=_mp3_fi)
+                            if _ok4:
+                                _文件成功 = True
+                                print(f"[点歌] ✅ ⑤ MP3 文件已发送 seq={_seq}")
+                            else:
+                                print(f"[点歌] ❌ ⑤ MP3 文件发送失败 seq={_seq}: {_err4}")
+                        else:
+                            print("[点歌] ❌ ⑤ MP3 群文件上传失败")
+                    except _as.TimeoutError:
+                        print("[点歌] ⏱️ ⑤ MP3 上传超时(180s)")
+                    except Exception as _e4:
+                        print(f"[点歌] ❌ ⑤ MP3 降级异常: {_异常详情(_e4)}")
+
+                    if not _文件成功:
+                        try:
+                            _seq += 1
+                            await _oba.发送群消息_显式seq(
+                                _gid, _mid, _seq, msg_type=0,
+                                content=f"❌ 《{_title}》语音与文件均发送失败，请稍后再试~")
+                        except Exception:
+                            pass
     except Exception as _e_top:
         print(f"[点歌] ❌ 发送流程异常: {_异常详情(_e_top)}")
     finally:

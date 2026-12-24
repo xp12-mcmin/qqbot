@@ -830,12 +830,21 @@ def register_handlers(loop, recall_fn, send_fn, group_openid_resolver=None):
 
 def _run_coro(coro, timeout=15):
     if _loop is None or _loop.is_closed():
-        return False, "主事件循环不可用"
+        return False, "主事件循环不可用", {}
     try:
         fut = asyncio.run_coroutine_threadsafe(coro, _loop)
-        return fut.result(timeout=timeout)
+        return fut.result(timeout=timeout), "", {}
+    except asyncio.TimeoutError:
+        # 协程可能仍在后台运行并最终发送成功 → 标记 timed_out，由调用方确认是否已发出
+        return False, "发送超时", {"timed_out": True}
+    except (ConnectionAbortedError, ConnectionResetError) as _ce:
+        # 客户端断连：不刷 Traceback，静默返回
+        return False, f"客户端断连({type(_ce).__name__})", {}
     except Exception as e:
-        return False, f"调度异常: {type(e).__name__}: {e}"
+        # WinError 10053（客户端重置连接）在 Windows 上是 ConnectionAbortedError 子类；这里兜底
+        if "10053" in str(e) or "10054" in str(e):
+            return False, f"客户端断连({type(e).__name__})", {}
+        return False, f"调度异常: {type(e).__name__}: {e}", {}
 
 
 def _resolve_group_openid(group_id: str):
@@ -960,21 +969,61 @@ def do_mute(group_id: str, member_id: str, duration_text: str = "", admin: str =
     return _ok, (_err or ("禁言成功" if _ok else "禁言失败"))
 
 
+def _msg_actually_sent(group_openid: str, text: str, within_sec: float = 30.0) -> bool:
+    """超时后确认该机器人消息是否已实际发送并记入中控台缓存。
+    匹配：同 group_openid + 同 is_bot + 同文本（去 CQ 码纯文本）+ 时间在窗口内。"""
+    import time as _t
+    _txt = (text or "").strip()
+    _clean = ""
+    try:
+        import re as _re
+        _clean = _re.sub(r'\[CQ:[^\]]+\]', '', _txt).strip()
+    except Exception:
+        _clean = _txt
+    # 本地秒内偏移（条目 time 是本地 HH:MM:SS）
+    try:
+        _lt = _t.localtime()
+        _now_sod = _lt.tm_hour * 3600 + _lt.tm_min * 60 + _lt.tm_sec
+    except Exception:
+        _now_sod = int(_t.time() % 86400)
+    with _lock:
+        for _m in reversed(_msgs):
+            if not _m.get("is_bot"):
+                continue
+            if _m.get("group_openid") != group_openid:
+                continue
+            if _clean and _clean != _m.get("text", "").strip():
+                continue
+            # 时间窗口校验
+            _tstr = _m.get("time", "")
+            try:
+                _parts = _tstr.split(":")
+                if len(_parts) == 3:
+                    _sec_of_day = int(_parts[0]) * 3600 + int(_parts[1]) * 60 + int(_parts[2])
+                    _delta = abs(_sec_of_day - _now_sod)
+                    if _delta > within_sec and (86400 - _delta) > within_sec:
+                        continue
+            except Exception:
+                pass
+            return True
+    return False
+
+
 def do_send(group_id_or_openid: str, text: str, at_openids=None):
     if not text or not text.strip():
-        return False, "发送内容为空"
+        return False, "发送内容为空", {}
     # group_id_or_openid 可为数字假群号 或 真实 group_openid
     _g = str(group_id_or_openid or "")
     if not _g:
-        return False, "缺少群 ID/OpenID"
+        return False, "缺少群 ID/OpenID", {}
     if _g.isdigit():
         goid = _resolve_group_openid(_g)
     else:
         goid = _g  # 已是 group_openid
     if not goid:
-        return False, "无法解析群 OpenID"
+        return False, "无法解析群 OpenID", {}
     if _send_fn is None:
-        return False, "发送回调未注册"
+        return False, "发送回调未注册", {}
     # at_openids：额外 @ 的成员 openid 列表（配合文本中的 @昵称）
     _ats = []
     if isinstance(at_openids, (list, tuple)):
@@ -987,15 +1036,23 @@ def do_send(group_id_or_openid: str, text: str, at_openids=None):
     except TypeError:
         # 旧回调签名不支持 at_openids → 降级只发文本
         _r = _run_coro(_send_fn(text, group_openid=goid))
-    # 规整 (ok, err)
+    # 规整 (ok, err) 或 (ok, err, meta)
+    _meta = {}
     if isinstance(_r, tuple):
         _ok, _err = (bool(_r[0]), _r[1]) if len(_r) >= 2 else (bool(_r[0]), "")
+        if len(_r) >= 3 and isinstance(_r[2], dict):
+            _meta = _r[2]
     else:
         _ok, _err = bool(_r), ""
+    # 超时：不能直接判失败，先确认消息是否已实际发送/已记入中控台
+    if not _ok and _meta.get("timed_out"):
+        if _msg_actually_sent(goid, text):
+            return True, "已发送（响应超时）", {"timed_out": True, "sent": True}
+        return False, "发送超时，可能未发送（请检查后重试）", {"timed_out": True, "sent": False}
     # 40034105 = 群未开启机器人主动发言权限
     if not _ok and _err and "40034105" in str(_err):
-        return False, "该群未开启机器人主动发言权限"
-    return _ok, (_err or ("发送成功" if _ok else "发送失败"))
+        return False, "该群未开启机器人主动发言权限", {}
+    return _ok, (_err or ("发送成功" if _ok else "发送失败")), {}
 
 
 # ==================== HTTP Handler ====================
@@ -1234,8 +1291,14 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/send":
             _gt = str(body.get("group_openid", "") or body.get("group_id", "") or "")
             _at = body.get("at_openids") or body.get("mentions") or []
-            ok, err = do_send(_gt, str(body.get("text", "")), at_openids=_at)
-            self._send_json({"ok": ok, "error": err})
+            _r = do_send(_gt, str(body.get("text", "")), at_openids=_at)
+            if isinstance(_r, tuple):
+                _ok = bool(_r[0])
+                _err = _r[1] if len(_r) >= 2 else ""
+                _meta = _r[2] if len(_r) >= 3 and isinstance(_r[2], dict) else {}
+            else:
+                _ok, _err, _meta = bool(_r), "", {}
+            self._send_json({"ok": _ok, "error": _err, "timed_out": bool(_meta.get("timed_out")), "sent": bool(_meta.get("sent", _ok))})
         else:
             self._send_json({"ok": False, "error": "not found"}, 404)
 
@@ -1439,7 +1502,7 @@ input,select{font-family:inherit}
     </header>
     <div id="msgs"><div class="empty">请选择左侧群会话</div></div>
     <div class="sendbar">
-      <input type="text" id="sendText" placeholder="发送到当前群..." onkeydown="if(event.key==='Enter')doSend()">
+      <input type="text" id="sendText" placeholder="发送到当前群..." oninput="saveDraft()" onkeydown="if(event.key==='Enter')doSend()">
       <button class="btn-green" onclick="doSend()">发送</button>
       <span id="sendMsg"></span>
     </div>
@@ -1450,6 +1513,8 @@ let sid=localStorage.getItem('wp_sid')||'', timer=null, gTimer=null;
 var currentGroup='';          // 当前查看的群 group_id（数字假群号）
 var currentGroupOpenid='';    // 当前群的真实 group_openid
 var unreadCounts={};          // group_id -> 未读数
+var drafts={};                // group_id(数字群号) -> 输入框草稿（按群独立）
+var draftsKey='wp_send_drafts';
 var lastGroupsHash='';        // 群列表哈希，避免每0.3s全量重绘
 var lastGroupCounts={};       // group_id -> 上次消息数，用于非当前群未读累计
 var lastFilterGroup='';       // 消息区当前渲染所属群
@@ -1495,6 +1560,7 @@ function logout(){ sid=''; localStorage.removeItem('wp_sid'); location.reload();
 async function showApp(){
   document.getElementById('auth').style.display='none';
   const app=document.getElementById('app'); app.style.display='flex';
+  restoreDrafts();  // 恢复各群草稿（刷新页面也保留）
   await loadGroups(true);
   // 默认自动选择第一个有消息的群
   const first=document.querySelector('#grouplist .group-item');
@@ -1505,12 +1571,29 @@ async function showApp(){
 }
 function collapseAllFwd(){ document.querySelectorAll('.fwd-msgs').forEach(function(e){e.classList.add('collapsed');}); }
 function fwdToggle(el){ const box=el.nextElementSibling; if(box){ box.classList.toggle('collapsed'); } }
+// ===== 草稿按群独立（存 sessionStorage，刷新页面也保留）=====
+function saveDraft(){
+  if(!currentGroup) return;
+  drafts[currentGroup]=document.getElementById('sendText').value;
+  try{ sessionStorage.setItem(draftsKey, JSON.stringify(drafts)); }catch(e){}
+}
+function loadDraft(gid){
+  var d='';
+  if(gid && drafts[gid]!=null) d=drafts[gid];
+  document.getElementById('sendText').value=d;
+  document.getElementById('sendMsg').textContent='';
+}
+function restoreDrafts(){
+  try{ var s=sessionStorage.getItem(draftsKey); if(s) drafts=JSON.parse(s)||{}; }catch(e){ drafts={}; }
+}
 function selectGroup(gid, goid){
+  saveDraft();  // 先把当前群草稿存起来
   currentGroup=gid||''; currentGroupOpenid=goid||'';
   unreadCounts[gid]=0;              // 打开该群 → 未读清零
   lastFilterGroup='';               // 强制全量重绘该群消息
   // 高亮侧栏
   document.querySelectorAll('.group-item').forEach(function(e){ e.classList.toggle('active', e.dataset.gid===gid); });
+  loadDraft(gid);  // 显示该群自己的草稿（无则清空输入框，不把上个群带过去）
   load();  // 加载该群消息
 }
 // 群名/头像/最后消息/未读 → 左侧会话列表
@@ -1570,14 +1653,18 @@ async function load(){
     else box.innerHTML=rev.map(renderMsg).join('');
     for(let i=0;i<rev.length;i++){ if(rev[i].msg_id) renderedIds[rev[i].msg_id]=true; }
     lastFilterGroup=currentGroup;
+    // 切换群/首载 → 直接滚到底部
+    if(rev.length) box.scrollTop=box.scrollHeight;
   } else {
     // 只追加最新未渲染的消息，不重绘已有节点（输入框焦点/内容不丢）
     for(let i=0;i<rev.length;i++){ if(!renderedIds[rev[i].msg_id]) newMsgs.push(rev[i]); }
     if(newMsgs.length){
+      // 追加前记录用户是否已在底部；若在底部则追加后滚到底，否则不打断向上翻历史
+      var wasAtBottom=(box.scrollHeight-box.scrollTop-box.clientHeight < 60);
       if(box.querySelector('.empty')) box.innerHTML='';
       box.insertAdjacentHTML('beforeend', newMsgs.map(renderMsg).join(''));
       for(let i=0;i<newMsgs.length;i++){ if(newMsgs[i].msg_id) renderedIds[newMsgs[i].msg_id]=true; }
-      box.scrollTop=box.scrollHeight;
+      if(wasAtBottom) box.scrollTop=box.scrollHeight;
     }
     // 局部更新撤回状态
     for(let i=0;i<rev.length;i++){
@@ -1854,15 +1941,20 @@ function atMember(btn){
   const label=atList.map(function(a){return '@'+a.nick;}).join(' ');
   const raw=input.value;
   input.value=label+(raw?(' '+raw.replace(/(^|\\s)@[^\\s@]+/g,'').trim()):'');
+  saveDraft();  // @ 后同步保存当前群草稿
   input.focus();
 }
 async function doSend(){
   // 在途锁：上一次 /api/send 尚未返回时，忽略重复触发（Enter 自动重复/双击/按钮连点）
   if(sending){ return; }
   sending=true;
+  const btn=document.querySelector('.sendbar .btn-green');
+  const input=document.getElementById('sendText');
+  const msg=document.getElementById('sendMsg');
+  const origBtn=btn?btn.textContent:'';
+  if(btn){ btn.disabled=true; btn.textContent='发送中...'; }  // 进入 loading：禁用按钮防重复点
   try{
-    const text=document.getElementById('sendText').value;
-    const msg=document.getElementById('sendMsg');
+    const text=input.value;
     if(!currentGroup){ msg.textContent='请先在左侧选择群'; msg.style.color='var(--red)'; return; }
     const atOids=atList.map(function(a){return a.oid;});
     const labels=atList.map(function(a){return '@'+a.nick;});
@@ -1873,9 +1965,10 @@ async function doSend(){
     const goid=currentGroupOpenid||currentGroup;
     const r=await api('/api/send',{method:'POST',body:JSON.stringify({group_openid:goid,text:clean,at_openids:atOids})});
     if(r.ok){
-      msg.textContent='已发送到当前群';
+      msg.textContent=(r.sent?'':'')+'已发送'+(r.timed_out?'（响应超时）':'到当前群');
       msg.style.color='var(--green)';
-      document.getElementById('sendText').value='';
+      input.value='';   // 清空当前群输入框 + 该群草稿
+      drafts[currentGroup]='';
       atList=[];
       load();  // 立即刷新当前群消息区，显示机器人新消息
     }
@@ -1884,9 +1977,14 @@ async function doSend(){
       msg.textContent=r.error||'发送失败';
       msg.style.color='var(--red)';
       if(r.error && r.error.indexOf('40034105')>=0){ alert('该群未开启机器人主动发言权限，无法发送。'); }
+      else if(r.timed_out){
+        // 超时但未确认发送：保留草稿，仅提示，不重发
+        alert(r.error||'发送超时');
+      }
     }
   } finally {
-    sending=false;  // 响应后解除在途锁，允许下次发送
+    sending=false;
+    if(btn){ btn.disabled=false; btn.textContent=origBtn; }  // 解除 loading
   }
 }
 (async function init(){ checkAuth(); })();
