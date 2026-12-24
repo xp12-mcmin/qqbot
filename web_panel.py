@@ -1114,6 +1114,67 @@ def do_send(group_id_or_openid: str, text: str, at_openids=None):
     return _ok, (_err or ("发送成功" if _ok else "发送失败")), {}
 
 
+def do_send_image(group_id_or_openid: str, image_dataurl: str, filename: str = "image.png",
+                  at_openids=None):
+    """发送粘贴/选择的图片：把 base64 图存为临时文件，走统一出口发送，成功后在网页中控台记录 type=image。
+    返回 (ok, err, meta)。"""
+    if not image_dataurl:
+        return False, "缺少图片数据", {}
+    _g = str(group_id_or_openid or "")
+    if not _g:
+        return False, "缺少群 ID/OpenID", {}
+    if _g.isdigit():
+        goid = _resolve_group_openid(_g)
+    else:
+        goid = _g
+    if not goid:
+        return False, "无法解析群 OpenID", {}
+    if _send_fn is None:
+        return False, "发送回调未注册", {}
+    import base64 as _b64
+    import os as _os
+    _fname = str(filename or "image.png").strip() or "image.png"
+    try:
+        _data = _b64.b64decode(image_dataurl.split(",", 1)[1] if "," in image_dataurl else image_dataurl)
+    except Exception:
+        return False, "图片数据解码失败", {}
+    if not _data:
+        return False, "图片数据为空", {}
+    _dir = "data/temp_images"
+    _os.makedirs(_dir, exist_ok=True)
+    _tmp = _os.path.join(_dir, f"webpaste_{int(time.time())}_{len(_data)}_{_fname.replace(' ', '_')}")
+    try:
+        with open(_tmp, "wb") as _f:
+            _f.write(_data)
+    except Exception:
+        return False, "图片临时文件写入失败", {}
+    # 统一出口发送（bypass_check=True 人工消息不走 AI 安全气囊）
+    _ats = []
+    if isinstance(at_openids, (list, tuple)):
+        for _a in at_openids:
+            _ao = str(_a or "").strip()
+            if _ao:
+                _ats.append(_ao)
+    try:
+        _r = _run_coro(_send_fn(f"[CQ:image,file=file:///{_tmp}]", group_openid=goid, at_openids=_ats))
+    except TypeError:
+        _r = _run_coro(_send_fn(f"[CQ:image,file=file:///{_tmp}]", group_openid=goid))
+    _meta = {}
+    if isinstance(_r, tuple):
+        _ok, _err = (bool(_r[0]), _r[1]) if len(_r) >= 2 else (bool(_r[0]), "")
+        if len(_r) >= 3 and isinstance(_r[2], dict):
+            _meta = _r[2]
+    else:
+        _ok, _err = bool(_r), ""
+    if not _ok and _meta.get("timed_out"):
+        if _msg_actually_sent(goid, f"[CQ:image,file=file:///{_tmp}]"):
+            return True, "已发送（响应超时）", {"timed_out": True, "sent": True}
+        return False, "发送超时，可能未发送", {"timed_out": True, "sent": False}
+    if not _ok and _err and "40034105" in str(_err):
+        return False, "该群未开启机器人主动发言权限", {}
+    return _ok, (_err or ("发送成功" if _ok else "发送失败")), {}
+
+
 # ==================== HTTP Handler ====================
 def _extract_sid(query) -> str:
     if "sid" in query:
@@ -1405,6 +1466,18 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 _ok, _err, _meta = bool(_r), "", {}
             self._send_json({"ok": _ok, "error": _err, "timed_out": bool(_meta.get("timed_out")), "sent": bool(_meta.get("sent", _ok))})
+        elif path == "/api/send_image":
+            # 粘贴/选择图片发送：base64 图 → 临时文件 → 统一出口发送 → 中控台记录 type=image
+            _gt = str(body.get("group_openid", "") or body.get("group_id", "") or "")
+            _at = body.get("at_openids") or body.get("mentions") or []
+            _r = do_send_image(_gt, str(body.get("image", "")), str(body.get("filename", "image.png")), at_openids=_at)
+            if isinstance(_r, tuple):
+                _ok = bool(_r[0])
+                _err = _r[1] if len(_r) >= 2 else ""
+                _meta = _r[2] if len(_r) >= 3 and isinstance(_r[2], dict) else {}
+            else:
+                _ok, _err, _meta = bool(_r), "", {}
+            self._send_json({"ok": _ok, "error": _err, "timed_out": bool(_meta.get("timed_out")), "sent": bool(_meta.get("sent", _ok))})
         else:
             self._send_json({"ok": False, "error": "not found"}, 404)
 
@@ -1608,6 +1681,9 @@ input,select{font-family:inherit}
     </header>
     <div id="msgs"><div class="empty">请选择左侧群会话</div></div>
     <div class="sendbar">
+      <button class="btn" id="btnPasteImg" title="粘贴图片发送（Ctrl+V）" onclick="pickImage()">🖼️ 粘贴</button>
+      <input type="file" id="fileImg" accept="image/*" style="display:none" onchange="fileToSendImage(this)">
+      <span id="imgPreview" style="display:none;cursor:pointer" title="点击移除已粘贴图片" onclick="clearImgPreview()"><img style="height:34px;border-radius:6px;border:1px solid var(--border)"></span>
       <input type="text" id="sendText" placeholder="发送到当前群..." oninput="saveDraft()" onkeydown="if(event.key==='Enter')doSend()">
       <button class="btn-green" onclick="doSend()">发送</button>
       <span id="sendMsg"></span>
@@ -1616,6 +1692,44 @@ input,select{font-family:inherit}
 </div>
 <script>
 let sid=localStorage.getItem('wp_sid')||'', timer=null, gTimer=null;
+var pendingImage=null;       // 待发送图片：{dataUrl, filename} 粘贴/选择暂存，发送时随文本一起发
+// 全局粘贴事件：Ctrl+V 带图片时捕获为待发送图
+document.addEventListener('paste', function(ev){
+  var items=ev.clipboardData && ev.clipboardData.items;
+  if(!items) return;
+  for(var i=0;i<items.length;i++){
+    var it=items[i];
+    if(it.type && it.type.indexOf('image')===0){
+      var blob=it.getAsFile();
+      if(!blob) continue;
+      ev.preventDefault();
+      var reader=new FileReader();
+      reader.onload=function(){ setPendingImage(reader.result, (blob.name||'clipboard.png')); };
+      reader.readAsDataURL(blob);
+      break;
+    }
+  }
+});
+function setPendingImage(dataUrl, fname){
+  pendingImage={dataUrl:dataUrl, filename:fname||'image.png'};
+  var p=document.getElementById('imgPreview');
+  p.style.display='inline-flex'; p.title='点击移除已粘贴图片';
+  p.querySelector('img').src=dataUrl;
+}
+function clearImgPreview(){
+  pendingImage=null;
+  var p=document.getElementById('imgPreview');
+  p.style.display='none'; p.querySelector('img').src='';
+}
+function pickImage(){ document.getElementById('fileImg').click(); }
+function fileToSendImage(input){
+  var f=input.files && input.files[0];
+  if(!f) return;
+  var reader=new FileReader();
+  reader.onload=function(){ setPendingImage(reader.result, f.name||'image.png'); };
+  reader.readAsDataURL(f);
+  input.value='';
+}
 var currentGroup='';          // 当前查看的群 group_id（数字假群号）
 var currentGroupOpenid='';    // 当前群的真实 group_openid
 var unreadCounts={};          // group_id -> 未读数
@@ -2085,8 +2199,24 @@ async function doSend(){
     let clean=text;
     for(let i=0;i<labels.length;i++){ clean=clean.split(labels[i]).join(''); }
     clean=clean.replace(/^\\s+|\\s+$/g,'');
-    if(!clean){ msg.textContent='请输入发送内容（可先@人再输入文字）'; msg.style.color='var(--red)'; return; }
+    if(!clean && !pendingImage){ msg.textContent='请输入发送内容或粘贴图片（可先@人再输入文字）'; msg.style.color='var(--red)'; return; }
     const goid=currentGroupOpenid||currentGroup;
+    // ===== 有粘贴/选择图片：先发图片，再发文字（如有）=====
+    if(pendingImage){
+      // 图片经 /api/send_image 保存到临时文件并走统一出口发送
+      const ir=await api('/api/send_image',{method:'POST',body:JSON.stringify({group_openid:goid, image: pendingImage.dataUrl, filename: pendingImage.filename, at_openids:atOids})});
+      if(ir && ir.ok){
+        msg.textContent='已发送图片'+(ir.timed_out?'（响应超时）':'到当前群');
+        msg.style.color='var(--green)';
+      } else {
+        msg.textContent=(ir&&ir.error)||'图片发送失败';
+        msg.style.color='var(--red)';
+        if(ir && ir.error && ir.error.indexOf('40034105')>=0){ alert('该群未开启机器人主动发言权限，无法发送图片。'); }
+      }
+      clearImgPreview();  // 清掉已粘贴图片（发送或失败都清）
+      if(!clean){ /* 纯图片无文字 */ load(); if(btn){ btn.disabled=false; btn.textContent=origBtn; } sending=false; return; }
+      // 有文字：继续发文字
+    }
     const r=await api('/api/send',{method:'POST',body:JSON.stringify({group_openid:goid,text:clean,at_openids:atOids})});
     if(r.ok){
       msg.textContent=(r.sent?'':'')+'已发送'+(r.timed_out?'（响应超时）':'到当前群');
