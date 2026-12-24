@@ -15330,7 +15330,7 @@ class MessageHandler:
                 
                 # ===== 官方适配器：通过 WebSocket 返回 reply =====
                 if hasattr(self, '_official_mode') and self._official_mode:
-                    # 若有 msg_id，改为被动回复（上传图片 + 显式seq），避免主动消息被 40034105 拒
+                    # 若有 msg_id，改为被动回复（走统一发送出口，成功后在网页中控台记录图片），避免主动消息被 40034105 拒
                     if msg_id:
                         try:
                             import official_bot_adapter as _oba_hi
@@ -15338,16 +15338,16 @@ class MessageHandler:
                             if not _g_hi:
                                 _g_hi = _oba_hi.group_id_map.get(str(group_id))
                             if _g_hi:
-                                with open(abs_path, "rb") as _f_hi:
-                                    _img_hi = _f_hi.read()
-                                _fi_hi = await _oba_hi.upload_image_official_group(_g_hi, _img_hi, os.path.basename(abs_path))
-                                if _fi_hi:
-                                    _sq_hi, _ = await _oba_hi.分配msg_seq(msg_id)
-                                    _ok_hi, _err_hi = await _oba_hi.发送群消息_显式seq(
-                                        _g_hi, msg_id, _sq_hi, msg_type=7, file_info=_fi_hi)
-                                    if _ok_hi:
-                                        print(f"[帮助图片] ✅ 官方图片被动回复成功 seq={_sq_hi}")
-                                        return {"_handled": True}
+                                # 统一发送出口：带图片 CQ 码，成功后在网页中控台记录 type=image + 本地路径 + 真实 msgid
+                                _sq_hi, _ = await _oba_hi.分配msg_seq(msg_id)
+                                _ok_hi = await send_message_official(
+                                    f"[CQ:image,file=file:///{abs_path}]",
+                                    group_openid=_g_hi, official_msg_id=msg_id, official_msg_seq=_sq_hi,
+                                    bypass_check=True)
+                                if _ok_hi:
+                                    print(f"[帮助图片] ✅ 官方图片经统一出口发送成功 seq={_sq_hi}")
+                                    return {"_handled": True}
+                                print(f"[帮助图片] ⚠️ 官方图片统一出口返回失败")
                         except Exception as _e_hi:
                             print(f"[帮助图片] ⚠️ 官方图片被动回复异常: {_异常详情(_e_hi)}")
                     print(f"[帮助图片] 📤 官方适配器模式，返回 reply")

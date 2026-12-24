@@ -35,6 +35,56 @@ LOG_HISTORY_LINES = 500     # 启动时从 group_messages.log 恢复的历史条
 SALT_BYTES = 16
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "logs", "group_messages.log")
+AVATAR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "avatars")  # 头像本地缓存目录
+
+# 头像缓存：url-hash -> 本地文件路径（避免重复下载；下载失败/过期回退默认头像）
+_avatar_cache = {}
+_avatar_cache_lock = threading.Lock()
+
+
+def _cache_avatar(avatar_url: str) -> str:
+    """把群友头像 author.avatar 异步下载到本地 static/avatars/ 缓存，返回本地路径。
+    下载失败/链接过期 → 返回 ""（前端回退默认头像，绝不裸用临时 URI）。
+    用哈希命名，相同头像不重复下载；本地已存在直接复用。"""
+    if not avatar_url or not str(avatar_url).startswith(("http://", "https://")):
+        return ""
+    import hashlib
+    try:
+        _key = hashlib.md5(avatar_url.encode("utf-8")).hexdigest()
+        with _avatar_cache_lock:
+            _cached = _avatar_cache.get(_key)
+        if _cached and os.path.exists(_cached):
+            return _cached
+        _ext = os.path.splitext(avatar_url.split("?")[0])[1].lower()
+        if _ext not in (".jpg", ".jpeg", ".png", ".gif", ".webp"):
+            _ext = ".png"
+        os.makedirs(AVATAR_DIR, exist_ok=True)
+        _dst = os.path.join(AVATAR_DIR, _key + _ext)
+        if os.path.exists(_dst):
+            with _avatar_cache_lock:
+                _avatar_cache[_key] = _dst
+            return _dst
+        # 异步下载（worker 线程内，不阻塞主事件循环）；失败回退默认，不抛
+        _buf = None
+        try:
+            import urllib.request
+            _req = urllib.request.Request(avatar_url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(_req, timeout=6) as _resp:
+                _buf = _resp.read()
+        except Exception:
+            return ""
+        if not _buf or len(_buf) < 128:  # 空/太小视为无效
+            return ""
+        try:
+            with open(_dst, "wb") as _f:
+                _f.write(_buf)
+        except Exception:
+            return ""
+        with _avatar_cache_lock:
+            _avatar_cache[_key] = _dst
+        return _dst
+    except Exception:
+        return ""
 
 
 def _get_bot_avatar():
@@ -643,16 +693,25 @@ def _store_message(onebot: dict):
         if not _seq_id:
             _msg_seq[0] += 1
             _seq_id = f"local_{_msg_seq[0]}"
+        # ===== 头像本地缓存：群友头像 author.avatar 下载到 static/avatars/，前端用本地路径渲染 =====
+        _is_bot_flag = bool(onebot.get("_is_bot") or (onebot.get("self_id") and onebot.get("user_id") and str(onebot.get("self_id")) == str(onebot.get("user_id"))))
+        _avatar_src = str(onebot.get("_avatar") or "")
+        _avatar_local = ""
+        if _is_bot_flag:
+            # 机器人头像：config BOT_AVATAR 或默认本地图
+            _avatar_local = _avatar_src if _avatar_src.startswith(("http://", "https://", "/api/", "data:")) else (_get_bot_avatar() or "")
+        else:
+            _avatar_local = _cache_avatar(_avatar_src) or _avatar_src  # 群友头像本地缓存
         entry = {
             "time": time.strftime("%H:%M:%S"),
             "group_id": str(onebot.get("group_id", "")),
             "group_openid": onebot.get("_official_group_openid", ""),
             "user_id": str(onebot.get("user_id", "")),
             "member_openid": str(onebot.get("_official_user_openid") or ""),
-            "avatar": str(onebot.get("_avatar") or ""),
+            "avatar": _avatar_local,
             "nickname": str(sender.get("nickname") or sender.get("card") or onebot.get("user_id", "")),
             # 是否机器人自己发的消息（self_id 命中 或 显式 _is_bot 标记）
-            "is_bot": bool(onebot.get("_is_bot") or (onebot.get("self_id") and onebot.get("user_id") and str(onebot.get("self_id")) == str(onebot.get("user_id")))),
+            "is_bot": _is_bot_flag,
             "type": msg_type,
             "text": text[:2000],
             "images": images[:6],
@@ -1130,6 +1189,48 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+    def _serve_download(self, url: str, name: str):
+        """视频/文件下载代理：转发远端资源，响应头带 Content-Disposition attachment 直接保存。
+        - 保留原文件名/扩展名（前端传 name；未传时从 URL 推断）
+        - Content-Type 按扩展名设置（video/mp4 或 octet-stream）
+        - 失败返回 JSON 错误，不刷 Traceback"""
+        try:
+            if not url or not url.startswith(("http://", "https://")):
+                self._send_json({"ok": False, "error": "bad url"}, 400)
+                return
+            import urllib.request
+            import urllib.parse
+            _fname = (name or "").strip()
+            if not _fname:
+                _base = url.split("?")[0].split("/")[-1]
+                _fname = _base or "download.bin"
+            # 安全文件名：去路径分隔/控制字符
+            _safe = "".join(c for c in _fname if c not in '\\/:*?"<>|' and ord(c) >= 32).strip() or "download.bin"
+            _ext = os.path.splitext(_safe)[1].lower()
+            _ct = {
+                ".mp4": "video/mp4", ".mov": "video/quicktime",
+                ".webm": "video/webm", ".avi": "video/x-msvideo",
+                ".mkv": "video/x-matroska",
+                ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".wav": "audio/wav", ".ogg": "audio/ogg",
+                ".pdf": "application/pdf", ".zip": "application/zip",
+            }.get(_ext, "application/octet-stream")
+            # 代理下载远端内容
+            _req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(_req, timeout=30) as _resp:
+                _data = _resp.read()
+            _enc = urllib.parse.quote(_safe)
+            self.send_response(200)
+            self.send_header("Content-Type", _ct)
+            self.send_header("Content-Length", str(len(_data)))
+            self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{_enc}")
+            self.end_headers()
+            self.wfile.write(_data)
+        except Exception:
+            try:
+                self._send_json({"ok": False, "error": "download failed"}, 502)
+            except Exception:
+                pass
+
     # ---------- GET ----------
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -1229,6 +1330,11 @@ class Handler(BaseHTTPRequestHandler):
             # 本地化图片展示：把 .qq-images/本机图片路径安全地返回给前端（防目录穿越）
             _p = query.get("p", [""])[0] if query.get("p") else ""
             self._serve_local_image(_p)
+        elif path == "/api/download":
+            # 视频/文件下载代理：响应头带 Content-Disposition attachment 直接下载，保留原名/扩展名
+            _url = query.get("url", [""])[0] if query.get("url") else ""
+            _name = query.get("name", [""])[0] if query.get("name") else ""
+            self._serve_download(_url, _name)
         elif path == "/api/mute/status":
             # 禁言状态：当前禁言中的成员及剩余时间（供消息列表/禁言管理面板同步）
             self._send_json({"ok": True, "mutes": get_mute_status()})
@@ -1515,6 +1621,8 @@ var currentGroupOpenid='';    // 当前群的真实 group_openid
 var unreadCounts={};          // group_id -> 未读数
 var drafts={};                // group_id(数字群号) -> 输入框草稿（按群独立）
 var draftsKey='wp_send_drafts';
+var refreshTimer=null;        // 0.3 秒局部刷新定时器
+var authFailed=false;         // 未登录标志：停止轮询并跳登录框
 var lastGroupsHash='';        // 群列表哈希，避免每0.3s全量重绘
 var lastGroupCounts={};       // group_id -> 上次消息数，用于非当前群未读累计
 var lastFilterGroup='';       // 消息区当前渲染所属群
@@ -1692,6 +1800,11 @@ function avatarFail(el){
   if(el.dataset.f) return;
   el.dataset.f='1'; el.onerror=null; el.src=el.dataset.fb||DEFAULT_AVATAR;
 }
+// 下载链接：经 /api/download 代理，响应头带 Content-Disposition attachment 直接下载，保留原名/扩展名
+function downloadSrc(url, name){
+  if(!url) return '#';
+  return '/api/download?sid='+encodeURIComponent(sid)+'&url='+encodeURIComponent(url)+'&name='+encodeURIComponent(name||'');
+}
 function fmtSize(n){
   if(!n) return '';
   n=parseInt(n);
@@ -1705,7 +1818,8 @@ function videoPlaceholder(vs){
     if(v && v.duration){ var d=v.duration; if(d>=1000) d=Math.round(d/1000); label+=' '+d+'秒'; }
     var sz=fmtSize(v&&v.size);
     if(sz) label+=' '+sz;
-    if(v && v.url) return '<span class="voice">'+label+' <a class="vid-link" href="'+esc(v.url)+'" target="_blank" rel="noopener">点击预览/下载</a></span>';
+    // 下载经 /api/download 代理：响应头带 Content-Disposition attachment 直接保存，避免 qqdownload 临时名
+    if(v && v.url) return '<span class="voice">'+label+' <a class="vid-link" href="'+esc(downloadSrc(v.url, v.file||'video.mp4'))+'" download="'+(v.file||'video.mp4')+'" rel="noopener">点击预览/下载</a></span>';
     return '<span class="voice">'+label+'</span>';
   }).join('');
   return items||'<span class="voice">🎬 [视频]</span>';
@@ -1742,33 +1856,36 @@ function renderMsg(m){
   const botTag=m.is_bot?'<span class="bot-tag">🤖 Bot</span>':'';
   const mid=esc(m.member_openid||m.user_id||'');
   let body='';
+  // 先文本后媒体：文字+图片混合时两样都显示（QQ 习惯），纯图片才不显示文本
+  const txtHtml=(m.text&&m.text.trim())?'<div class="t">'+esc(m.text)+'</div>':'';
   if(m.type==='forward' || (m.forwards&&m.forwards.length)){
     body=renderForward(m.forwards);
-  } else if(m.type==='voice' || (m.voices&&m.voices.length)){
-    const vs=(m.voices||[]).map(function(v){
-      var sec=v.duration;
-      if(sec>=1000) sec=Math.round(sec/1000);
-      var label='🔊 [语音]'+(sec?(' '+sec+'秒'):'');
-      var asr=v.asr;
-      // 有语音转写文案 → 追加显示，绝不当图片
-      if(asr){ label+=' 「'+asr+'」'; }
-      if(v && v.url){ label='<a class="vid-link" href="'+esc(v.url)+'" target="_blank" rel="noopener" title="点击播放/下载语音">'+label+' ▶</a>'; }
-      return '<span class="voice">'+label+'</span>';
-    }).join('');
-    body=vs||'<span class="voice">🔊 [语音]</span>';
-  } else if(m.type==='video' || (m.videos&&m.videos.length)){
-    body=videoPlaceholder(m.videos);
-  } else if(m.type==='file' || (m.files&&m.files.length)){
-    const fs=(m.files||[]).map(function(f){
-      var label='📎 '+(f.name||'附件')+(f.size?(' ('+fmtSize(f.size)+')'):'');
-      if(f && f.url){ label='<a class="vid-link" href="'+esc(f.url)+'" target="_blank" rel="noopener">'+label+' ⬇ 下载</a>'; }
-      return '<div class="file-item">'+label+'</div>';
-    }).join('');
-    body='<div class="fwd-atts">'+fs+'</div>';
-  } else if(imgs){
-    body='<div class="imgs">'+imgs+'</div>';
   } else {
-    body='<div class="t">'+esc(m.text||'')+'</div>';
+    if(m.type==='voice' || (m.voices&&m.voices.length)){
+      const vs=(m.voices||[]).map(function(v){
+        var sec=v.duration;
+        if(sec>=1000) sec=Math.round(sec/1000);
+        var label='🔊 [语音]'+(sec?(' '+sec+'秒'):'');
+        var asr=v.asr;
+        if(asr){ label+=' 「'+asr+'」'; }
+        if(v && v.url){ label='<a class="vid-link" href="'+esc(v.url)+'" target="_blank" rel="noopener" title="点击播放/下载语音">'+label+' ▶</a>'; }
+        return '<span class="voice">'+label+'</span>';
+      }).join('');
+      body=(txtHtml?txtHtml:'')+(vs||'<span class="voice">🔊 [语音]</span>');
+    } else if(m.type==='video' || (m.videos&&m.videos.length)){
+      body=(txtHtml?txtHtml:'')+videoPlaceholder(m.videos);
+    } else if(m.type==='file' || (m.files&&m.files.length)){
+      const fs=(m.files||[]).map(function(f){
+        var label='📎 '+(f.name||'附件')+(f.size?(' ('+fmtSize(f.size)+')'):'');
+        if(f && f.url){ label='<a class="vid-link" href="'+esc(f.url)+'" target="_blank" rel="noopener">'+label+' ⬇ 下载</a>'; }
+        return '<div class="file-item">'+label+'</div>';
+      }).join('');
+      body=(txtHtml?txtHtml:'')+'<div class="fwd-atts">'+fs+'</div>';
+    } else if(imgs){
+      body=(txtHtml?txtHtml:'')+'<div class="imgs">'+imgs+'</div>';
+    } else {
+      body=(txtHtml?txtHtml:'')+'';
+    }
   }
   const noOpenid=!m.group_openid;
   const noRecMsgId=!m.msg_id;
@@ -1791,9 +1908,13 @@ function renderMsg(m){
   const mRec=mid?muteInfo[mid]:null;
   const initMuteBadge=(mRec && mRec.remaining>0)?'<span class="mute-badge">🔇 禁言中 '+mRec.remaining+'s</span>':'';
   const avt=m.avatar||DEFAULT_AVATAR;
+  // 本地缓存头像路径经 /api/image 渲染；远程/占位/机器人图直接 src；data: 直接用
+  const avtSrc=(avt&&!avt.startsWith('http')&&!avt.startsWith('data:')&&avt!==DEFAULT_AVATAR&&avt!==GROUP_AVATAR)
+    ? ('/api/image?sid='+encodeURIComponent(sid)+'&p='+encodeURIComponent(avt))
+    : avt;
   const isBot=m.is_bot;
   return '<div class="msg '+(isBot?'bot':'member')+(m.recalled?' recalled':'')+'" data-msgid="'+esc(m.msg_id)+'" data-member="'+esc(mid)+'">'+
-    '<img class="m-avatar" src="'+esc(avt)+'" data-fb="'+DEFAULT_AVATAR+'" loading="lazy" onerror="avatarFail(this)">'+
+    '<img class="m-avatar" src="'+esc(avtSrc)+'" data-fb="'+DEFAULT_AVATAR+'" loading="lazy" onerror="avatarFail(this)">'+
     '<div class="m-bubble">'+
       '<div class="m-head">'+botTag+'<span class="m-nick">'+esc(m.nickname)+'</span>'+
         (m.user_id?'<span class="m-id">('+esc(m.user_id)+')</span>':'')+
