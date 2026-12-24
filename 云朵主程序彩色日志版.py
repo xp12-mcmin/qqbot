@@ -19612,7 +19612,13 @@ def convert_official_to_onebot(data, openid_map=None, save_map_callback=None):
                 "_official_msg_id": msg_id,
                 "_official_msg_type": _msg_type,
                 "_avatar": str(author.get("avatar") or author.get("user_avatar") or author.get("member_avatar") or ""),
-                "_attachment_image_urls": attachment_urls
+                "_attachment_image_urls": attachment_urls,
+                # 透传原始 attachments（含 content_type/voice_wav_url/asr_refer_text/duration/filename/file_size），
+                # 供网页中控台按类型精确渲染：图片缩略图/语音占位/视频播放/文件下载
+                "_attachments": d.get("attachments") or [],
+                # 透传合并转发信息：message_type=103 时用 msg_elements 展开内部消息
+                "_message_type": d.get("message_type") or 0,
+                "_msg_elements": d.get("msg_elements") or [],
             }
             if _local_image_paths:
                 _ret["_local_image_paths"] = _local_image_paths

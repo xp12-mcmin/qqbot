@@ -296,6 +296,7 @@ def _parse_log_line(raw):
             sender = sender[:m_uid.start()].rstrip()
         # 提取媒体： [图片] url / [视频] fname url / [语音] url
         images, videos, voices, local_paths = [], [], [], []
+        files = []
         def _url_token(seg):
             seg = seg.strip()
             if not seg:
@@ -317,6 +318,8 @@ def _parse_log_line(raw):
                 videos.append({"url": u, "duration": 0, "size": 0, "file": ""})
             elif kind == "语音":
                 voices.append({"url": u, "duration": 0})
+            elif kind == "文件":
+                files.append({"name": seg.split()[0] if seg else "文件", "size": 0, "url": u})
         for mm in _re.finditer(r"\[(图片|视频|语音|文件)\]\s*([^\[]+)", content):
             _push(mm.group(1), mm.group(2))
         text = _re.sub(r"\[(图片|视频|语音|文件)\]\s*[^\[]+", "", content).strip()
@@ -325,6 +328,8 @@ def _parse_log_line(raw):
             mtype = "voice"
         elif videos:
             mtype = "video"
+        elif files:
+            mtype = "file"
         elif images or local_paths:
             mtype = "image"
         # 旧日志缺 group_openid → 从适配器群映射反查
@@ -352,6 +357,7 @@ def _parse_log_line(raw):
             "local_paths": local_paths[:6],
             "voices": voices[:3],
             "videos": videos[:3],
+            "files": files[:6],
             "msg_id": msg_id,
             "recalled": False,
             "intercepted": intercepted,
@@ -440,6 +446,69 @@ def _consume_queue():
             continue
 
 
+def _parse_msg_elements(msg_elements):
+    """展开 QQ 官方合并转发(msg_elements/103)的内部消息列表。
+    结构：msg_elements[].group_msg_elements[] = 内部子消息元素；
+    每个子元素 {element_type:'text'/'image'/..., element_content:{...}}。
+    返回 [ {sender, text, type, attachments, url} ]，非合并转发返回 []。
+    """
+    import re as _re
+    result = []
+    try:
+        if not isinstance(msg_elements, list) or not msg_elements:
+            return []
+        for _elm in msg_elements:
+            if not isinstance(_elm, dict):
+                continue
+            _subs = _elm.get("group_msg_elements")
+            if not isinstance(_subs, list) or not _subs:
+                continue
+            # 一个元素=一个发送者的一条消息：合并内部子消息为一条 forward 记录
+            _txt_parts = []
+            _atts = []
+            _sender = _elm.get("sender") or ""
+            for _s in _subs:
+                if not isinstance(_s, dict):
+                    continue
+                _et = str(_s.get("element_type") or "").lower()
+                _ec = _s.get("element_content") or _s.get("content") or {}
+                if isinstance(_ec, str):
+                    _ec = {}
+                _att = {"type": "", "file": "", "size": "", "url": ""}
+                if _et == "text":
+                    _txt_parts.append(str(_ec.get("text") or _ec.get("content") or ""))
+                elif _et == "at":
+                    _txt_parts.append("@" + str(_ec.get("member_openid") or _ec.get("openid") or _ec.get("id") or ""))
+                elif _et == "image":
+                    _att["type"] = "图片"
+                    _att["url"] = str(_ec.get("url") or "")
+                    if _att["url"]:
+                        _atts.append(dict(_att))
+                elif _et in ("voice", "audio"):
+                    _att["type"] = "语音"
+                    _att["url"] = str(_ec.get("voice_wav_url") or _ec.get("url") or "")
+                    if _att["url"]:
+                        _atts.append(dict(_att))
+                elif _et == "video":
+                    _att["type"] = "视频"
+                    _att["url"] = str(_ec.get("url") or "")
+                    if _att["url"]:
+                        _atts.append(dict(_att))
+                elif _et == "file":
+                    _att["type"] = "文件"
+                    _att["file"] = str(_ec.get("name") or _ec.get("filename") or "")
+                    _att["size"] = str(_ec.get("file_size") or "")
+                    _att["url"] = str(_ec.get("url") or "")
+                    if _att["url"]:
+                        _atts.append(dict(_att))
+            _txt = " ".join(t for t in _txt_parts if t).strip()
+            if _txt or _atts:
+                result.append({"sender": _sender, "text": _txt, "type": "forward", "attachments": _atts})
+        return result
+    except Exception:
+        return []
+
+
 def _store_message(onebot: dict):
     try:
         sender = onebot.get("sender") or {}
@@ -449,6 +518,7 @@ def _store_message(onebot: dict):
         except Exception:
             pass
         images, voices, videos, text_parts, local_paths = [], [], [], [], []
+        files = []
         msg_type = "text"
         if isinstance(msg, list):
             for seg in msg:
@@ -479,6 +549,48 @@ def _store_message(onebot: dict):
                         msg_type = "video"
         elif isinstance(msg, str):
             text_parts.append(msg)
+        # ===== 官方 attachments 精确分类（content_type: image/voice/video/file）=====
+        # 语音用 voice_wav_url 播放 + asr_refer_text 文案，绝不当作图片；文件显示文件名/大小/下载链接
+        _atts_full = onebot.get("_attachments") or []
+        _atts_processed = False
+        if isinstance(_atts_full, list) and _atts_full:
+            _atts_processed = True
+            for _att in _atts_full:
+                if not isinstance(_att, dict):
+                    continue
+                _ct = str(_att.get("content_type") or "").lower()
+                _url = str(_att.get("url") or "")
+                if "image" in _ct:
+                    if _url:
+                        images.append(_url)
+                    msg_type = "image"
+                elif "voice" in _ct or "audio" in _ct:
+                    _vsub = _att.get("voice") if isinstance(_att.get("voice"), dict) else {}
+                    _vu = str(_att.get("voice_wav_url") or _vsub.get("url") or _att.get("url") or "")
+                    _dur = 0
+                    try:
+                        _dur = int(_att.get("duration") or _vsub.get("duration_ms") or 0)
+                    except Exception:
+                        _dur = 0
+                    _asr = ""
+                    try:
+                        _asr = str(_att.get("asr_refer_text") or _vsub.get("asr_refer_text") or "")
+                    except Exception:
+                        _asr = ""
+                    voices.append({"url": _vu, "duration": int(_dur or 0), "asr": _asr})
+                    msg_type = "voice"
+                elif "video" in _ct:
+                    _vurl = str(_att.get("video", {}).get("url") if isinstance(_att.get("video"), dict) else _att.get("video") or _url or "")
+                    if not _vurl:
+                        _vurl = _url
+                    _vfile = str(_att.get("filename") or _att.get("file_name") or "")
+                    videos.append({"url": _vurl, "duration": 0, "size": int(_att.get("file_size") or 0), "file": _vfile})
+                    msg_type = "video"
+                else:
+                    # 其它统一按文件处理（file/未知）
+                    _fname = str(_att.get("filename") or _att.get("file_name") or "附件")
+                    files.append({"name": _fname, "size": int(_att.get("file_size") or 0), "url": _url})
+                    msg_type = "file"
         # 机器人发送的媒体：统一发送出口显式传 _bot_media_type/_bot_media_url/_bot_media_file → 正确分派
         _bmt = str(onebot.get("_bot_media_type") or "").lower()
         _bmu = str(onebot.get("_bot_media_url") or "")
@@ -498,8 +610,9 @@ def _store_message(onebot: dict):
                 msg_type = "video"
         text = str(onebot.get("raw_message") or " ".join(text_parts) or "")
         # 图片附件：_attachment_image_urls 是明确的图片 url；语音消息不把附件当图片渲染
-        _att_only_img = onebot.get("_attachment_image_urls") or []
-        if msg_type != "voice" and not _att_only_img:
+        # 若已从 _attachments 精确分类则不再重复追加（避免图片双渲染）
+        _att_only_img = [] if _atts_processed else (onebot.get("_attachment_image_urls") or [])
+        if not _atts_processed and msg_type != "voice" and not _att_only_img:
             _att_only_img = onebot.get("attachments") or []
         if isinstance(_att_only_img, list):
             for a in _att_only_img:
@@ -516,6 +629,15 @@ def _store_message(onebot: dict):
             for _p in _lp:
                 if isinstance(_p, str) and _p.strip():
                     local_paths.append(_p)
+        # ===== 合并转发：message_type=103 或 msg_elements 非空 → 展开内部消息，不当整段纯文本 =====
+        forwards = []
+        _mt = onebot.get("_message_type")
+        _me = onebot.get("_msg_elements") or []
+        if (str(_mt) == "103") or (isinstance(_me, list) and _me):
+            forwards = _parse_msg_elements(_me)
+            if forwards:
+                msg_type = "forward"
+                text = f"[合并转发] {len(forwards)} 条消息"[:2000]
         # 消息唯一ID：优先官方真实 msg_id（ROBOT1.0_...）；机器人发送无官方id → 生成合成唯一id供前端增量定位
         _seq_id = str(onebot.get("_official_msg_id") or onebot.get("message_id") or "")
         if not _seq_id:
@@ -537,10 +659,11 @@ def _store_message(onebot: dict):
             "local_paths": local_paths[:6],
             "voices": voices[:3],
             "videos": videos[:3],
+            "files": files[:6],
             "msg_id": _seq_id,
             "recalled": False,
             "intercepted": bool(onebot.get("_bot_intercepted") or False),
-            "forwards": [],
+            "forwards": forwards,
         }
         with _lock:
             # 去重窗口：同秒 + 同群 + 同 is_bot + 同文本 + 同官方msgid → 视为重复，丢弃避免缓存双记
@@ -1235,6 +1358,7 @@ body{background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,Segoe UI,M
 .msg .imgs img{max-width:140px;max-height:140px;border-radius:8px;border:1px solid var(--border)}
 .voice{display:inline-block;color:var(--accent);font-size:12px;padding:4px 10px;background:var(--card);border:1px solid var(--border);border-radius:8px}
 .vid-link{color:var(--accent)}
+.file-item{font-size:13px;color:var(--fg);padding:2px 0}
 .dur-select{width:64px;padding:2px 4px;font-size:11px;background:var(--bg);border:1px solid var(--border);color:var(--fg);border-radius:4px}
 .dur-custom{width:54px;padding:2px 6px;font-size:11px;background:var(--bg);border:1px solid var(--border);color:var(--fg);border-radius:4px}
 .forward-block{border-left:3px solid var(--accent);background:var(--bg);border-radius:8px;padding:8px 10px;margin-top:4px}
@@ -1536,11 +1660,23 @@ function renderMsg(m){
     const vs=(m.voices||[]).map(function(v){
       var sec=v.duration;
       if(sec>=1000) sec=Math.round(sec/1000);
-      return '<span class="voice">🔊 [语音]'+(sec?(' '+sec+'秒'):'')+'</span>';
+      var label='🔊 [语音]'+(sec?(' '+sec+'秒'):'');
+      var asr=v.asr;
+      // 有语音转写文案 → 追加显示，绝不当图片
+      if(asr){ label+=' 「'+asr+'」'; }
+      if(v && v.url){ label='<a class="vid-link" href="'+esc(v.url)+'" target="_blank" rel="noopener" title="点击播放/下载语音">'+label+' ▶</a>'; }
+      return '<span class="voice">'+label+'</span>';
     }).join('');
     body=vs||'<span class="voice">🔊 [语音]</span>';
   } else if(m.type==='video' || (m.videos&&m.videos.length)){
     body=videoPlaceholder(m.videos);
+  } else if(m.type==='file' || (m.files&&m.files.length)){
+    const fs=(m.files||[]).map(function(f){
+      var label='📎 '+(f.name||'附件')+(f.size?(' ('+fmtSize(f.size)+')'):'');
+      if(f && f.url){ label='<a class="vid-link" href="'+esc(f.url)+'" target="_blank" rel="noopener">'+label+' ⬇ 下载</a>'; }
+      return '<div class="file-item">'+label+'</div>';
+    }).join('');
+    body='<div class="fwd-atts">'+fs+'</div>';
   } else if(imgs){
     body='<div class="imgs">'+imgs+'</div>';
   } else {
