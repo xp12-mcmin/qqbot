@@ -1765,6 +1765,17 @@ button:hover{border-color:var(--accent);color:var(--accent)}
 #sendMsg{font-size:12px;color:var(--muted);flex-shrink:0}
 .empty{color:var(--muted);text-align:center;padding:40px 0;margin:auto}
 input,select{font-family:inherit}
+/* ===== 图片预览 Lightbox ===== */
+#lightbox{display:none;position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.9);align-items:center;justify-content:center}
+#lightbox.show{display:flex}
+#lb-img{max-width:92vw;max-height:92vh;object-fit:contain;border-radius:4px;box-shadow:0 0 30px rgba(0,0,0,.8)}
+#lb-close{position:fixed;top:14px;right:20px;font-size:34px;color:#fff;cursor:pointer;z-index:10000;line-height:1;padding:6px;background:transparent;border:none}
+#lb-close:hover{opacity:.7}
+.lb-nav{position:fixed;top:50%;transform:translateY(-50%);font-size:44px;color:#fff;cursor:pointer;z-index:10000;padding:10px;background:rgba(0,0,0,.3);border-radius:8px;border:none}
+.lb-nav:hover{background:rgba(0,0,0,.6)}
+#lb-prev{left:16px}
+#lb-next{right:16px}
+#lb-caption{position:fixed;bottom:48px;left:50%;transform:translateX(-50%);color:#ccc;font-size:13px;z-index:10000;background:rgba(0,0,0,.5);padding:3px 10px;border-radius:8px}
 </style>
 </head>
 <body>
@@ -1826,8 +1837,48 @@ input,select{font-family:inherit}
     </div>
   </section>
 </div>
+<!-- ===== 图片预览 Lightbox（全屏遮罩，z-index 高于页面，不随消息列表刷新关闭）===== -->
+<div id="lightbox" onclick="lightboxOnBg(event)">
+  <button id="lb-close" title="关闭 (Esc)" onclick="closeLightbox()">✕</button>
+  <button class="lb-nav" id="lb-prev" title="上一张 (←)" onclick="lightboxNav(-1)">❮</button>
+  <img id="lb-img" src="" alt="预览">
+  <button class="lb-nav" id="lb-next" title="下一张 (→)" onclick="lightboxNav(1)">❯</button>
+  <div id="lb-caption"></div>
+</div>
 <script>
 let sid=localStorage.getItem('wp_sid')||'', timer=null, gTimer=null;
+var lightboxList=[];   // 当前预览的图片 src 数组（支持多图切换）
+var lightboxIdx=0;     // 当前预览索引
+// ===== 图片预览 Lightbox =====
+function lightboxOnBg(ev){ if(ev && ev.target && ev.target.id==='lightbox') closeLightbox(); }
+function openLightbox(srcList, idx){
+  if(!srcList || !srcList.length) return;
+  lightboxList=srcList; lightboxIdx=idx||0;
+  renderLightbox();
+  document.getElementById('lightbox').classList.add('show');
+}
+function renderLightbox(){
+  var el=document.getElementById('lb-img');
+  var src=lightboxList[lightboxIdx]||'';
+  el.src=src;
+  var cap=document.getElementById('lb-caption');
+  cap.textContent=lightboxList.length>1?((lightboxIdx+1)+' / '+lightboxList.length):'';
+  document.getElementById('lb-prev').style.visibility=lightboxList.length>1?'visible':'hidden';
+  document.getElementById('lb-next').style.visibility=lightboxList.length>1?'visible':'hidden';
+}
+function lightboxNav(d){
+  if(!lightboxList.length) return;
+  lightboxIdx=(lightboxIdx+d+lightboxList.length)%lightboxList.length;
+  renderLightbox();
+}
+function closeLightbox(){
+  document.getElementById('lightbox').classList.remove('show');
+  lightboxList=[]; lightboxIdx=0;
+}
+// Esc 关闭
+document.addEventListener('keydown', function(ev){
+  if(ev.key==='Escape'){ closeLightbox(); }
+});
 var pendingImage=null;       // 待发送图片：{dataUrl, filename} 粘贴/选择暂存，发送时随文本一起发
 // 全局粘贴事件：Ctrl+V 带图片时捕获为待发送图
 document.addEventListener('paste', function(ev){
@@ -2126,7 +2177,11 @@ function renderForward(fwds){
 // 渲染单条消息（气泡：群友在左，机器人在右）
 function renderMsg(m){
   const local=(m.local_paths||[]);
-  const imgs=(m.images||[]).map(function(u,i){return '<img src="'+esc(imgSrc(u,local[i]))+'" data-fb="'+esc(u)+'" loading="lazy" onerror="imgFail(this)">';}).join('');
+  // 缩略图绑定点击事件：点击打开 Lightbox 预览原图；多图可切换
+  const imgSrcList=(m.images||[]).map(function(u,i){ return imgSrc(u,local[i]); });
+  const imgs=(m.images||[]).map(function(u,i){
+    return '<img src="'+esc(imgSrcList[i])+'" data-full="'+esc(imgSrcList[i])+'" data-fb="'+esc(u)+'" loading="lazy" onerror="imgFail(this)" onclick="openLightbox(imgSrcList, '+i+')" style="cursor:pointer">';
+  }).join('');
   const recTag=m.recalled?'<span class="rec-tag">[已撤回]</span>':'';
   const icTag=m.intercepted?'<span class="ic-tag">🛡️ 已拦截/已替换</span>':'';
   const botTag=m.is_bot?'<span class="bot-tag">🤖 Bot</span>':'';
