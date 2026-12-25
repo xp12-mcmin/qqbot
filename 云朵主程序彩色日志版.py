@@ -9459,14 +9459,25 @@ class MessageHandler:
                 should_reply = True
             elif message_type == "group":
                 should_reply = self.is_at_bot(data)
-                # ===== 【权限修复】指令消息免 @：!xxx / ！xxx / /xxx 开头一律进入指令路由 =====
-                # 否则群主发「!关闭欢迎」不 @ 机器人时指令不生效，还可能被当成聊天交给 AI
+                # ===== 指令前缀 `/` `!` 仅在明确 @ 机器人（或私聊/白名单）时才进指令路由 =====
+                # 普通聊天没 @ 机器人，即使以 `/` `!` 开头也不当指令处理，不回复"未知指令"
                 if not should_reply:
                     try:
-                        _raw_cmd_txt = (self._extract_pure_text(data) or "").strip()
-                        if _raw_cmd_txt[:1] in ("!", "！", "/"):
-                            should_reply = True
-                            print(f"[指令] 📌 指令消息免@放行: {_raw_cmd_txt[:30]!r}")
+                        _is_whitelist = False
+                        try:
+                            if self.admin_manager and self.admin_manager.is_admin(str(data.get("user_id", ""))):
+                                _is_whitelist = True
+                            elif data.get("_official_user_openid"):
+                                _oid = data.get("_official_user_openid")
+                                if self.admin_manager and self.admin_manager.is_admin(_oid):
+                                    _is_whitelist = True
+                        except Exception:
+                            pass
+                        if _is_whitelist:
+                            _raw_cmd_txt = (self._extract_pure_text(data) or "").strip()
+                            if _raw_cmd_txt[:1] in ("!", "！", "/"):
+                                should_reply = True
+                                print(f"[指令] 📌 指令消息免@放行（白名单用户）: {_raw_cmd_txt[:30]!r}")
                     except Exception:
                         pass
                 print(f"[DEBUG] should_reply = {should_reply}, bot_self_id = {self.bot_self_id}")
@@ -9547,11 +9558,11 @@ class MessageHandler:
                 return None
 
             # ============================================================
-            # 【终极防漏拦截网】绝对不允许 ! | ！ | / 开头的文本掉进 AI 聊天
-            # 只要是指令前缀，走到这里说明没被任何分支处理 → 硬性拦截
+            # 【终极防漏拦截网】仅当消息被判定为"指令"（@ 机器人/白名单/私聊）时才拦截。
+            # 若未 @ 机器人，即使以 ! | ！ | / 开头也按普通聊天放行（不回复"未知指令"）。
             # ============================================================
             _前置文本 = (text or "").strip()
-            if _前置文本[:1] in ("!", "！", "/"):
+            if should_reply and _前置文本[:1] in ("!", "！", "/"):
                 print(f"[指令拦截网] 🛡️ 未匹配到任何指令分支，已拦截（不进入 AI）: {_前置文本[:40]!r}")
                 return self._create_reply(message_type, user_id, group_id,
                     "❌ 未知指令，请发送 !帮助 查看指令列表")
@@ -9559,7 +9570,7 @@ class MessageHandler:
             # ========== 只有命令没匹配到，才继续执行后面的逻辑 ==========
             
             # ========== 【强制约束】AI 聊天只处理无指令前缀的普通聊天 ==========
-            if _前置文本[:1] in ("!", "！", "/"):
+            if should_reply and _前置文本[:1] in ("!", "！", "/"):
                 return None
             
             # 敏感词检测
@@ -19047,12 +19058,15 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
         _v = _m.group(1).strip()
         if not _v:
             continue
-        # 若 v 是假QQ号，反查真实 openid；否则 v 本身可能就是 openid
+        # 若 v 是假QQ号，反查真实 openid；否则 v 本身可能就是 openid。
+        # 只保留能解析成完整 member_openid(32位) 的目标；解析不到就用纯文本，不拼错 @
+        _real = _v
         try:
-            _real = _uid_map.get(str(_v), _v)
+            if _uid_map:
+                _real = _uid_map.get(str(_v), _v)
         except Exception:
             _real = _v
-        if _real and _real not in _at_openids:
+        if _real and len(str(_real)) >= 30 and _real not in _at_openids:
             _at_openids.append(_real)
     # 补充网页"@人"传入的额外 at_openids（文本里显示 @昵称，openid 单独传）
     # 必须为完整 member_openid(32位)；若是假QQ号/数字，反查映射成真实 openid，绝不当普通文本清理掉
@@ -19069,7 +19083,8 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
                         _ao = str(_mapped)
                 except Exception:
                     pass
-            if _ao and _ao not in _at_openids:
+            # 只保留能解析成完整 member_openid(32位) 的目标；解析不到则用纯文本，不拼错 @
+            if _ao and len(str(_ao)) >= 30 and _ao not in _at_openids:
                 _at_openids.append(_ao)
     # ② 构造带 @ 的正文：每个 @ 目标拼成 <@member_openid>（官方富媒体@格式），不要当普通文本清理掉
     clean_message = _re.sub(r'\[CQ:at,qq=[^\]]+\]', '', message)
