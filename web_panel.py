@@ -27,9 +27,38 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 # ==================== 常量 ====================
-HOST = "127.0.0.1"
-# 端口：默认 8088，可用环境变量 WEB_PANEL_PORT 覆盖（便于测试/部署避开端口冲突）
-PORT = int(os.environ.get("WEB_PANEL_PORT", "8088") or 8088)
+# 监听地址：默认 0.0.0.0（局域网可访问），可用 config.json 的 WEB_HOST / 环境变量 WEB_PANEL_HOST 覆盖
+def _get_web_host():
+    try:
+        if os.path.exists(CONFIG_PATH):
+            with open(CONFIG_PATH, "r", encoding="utf-8") as _f:
+                _cfg = json.load(_f)
+            _h = _cfg.get("WEB_HOST") or ""
+            if _h:
+                return str(_h)
+    except Exception:
+        pass
+    return os.environ.get("WEB_PANEL_HOST") or "0.0.0.0"
+
+HOST = _get_web_host()
+
+# 端口：默认 8088，可用 config.json 的 WEB_PORT / 环境变量 WEB_PANEL_PORT 覆盖（便于测试/部署避开端口冲突）
+def _get_web_port():
+    try:
+        if os.path.exists(CONFIG_PATH):
+            with open(CONFIG_PATH, "r", encoding="utf-8") as _f:
+                _cfg = json.load(_f)
+            _p = _cfg.get("WEB_PORT")
+            if _p:
+                try:
+                    return int(_p)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return int(os.environ.get("WEB_PANEL_PORT", "8088") or 8088)
+
+PORT = _get_web_port()
 MAX_MESSAGES = 2000         # 缓存上限（内存+日志历史，最多约 2000 条）
 LOG_HISTORY_LINES = 500     # 启动时从 group_messages.log 恢复的历史条数
 SALT_BYTES = 16
@@ -1592,6 +1621,17 @@ def start(loop=None, recall_fn=None, send_fn=None, group_openid_resolver=None, m
             _srv = ThreadingHTTPServer((HOST, PORT), Handler)
             state = "已注册，直接登录" if is_registered() else "未注册，首次访问将引导设置密码"
             print(f"[中控台] ✅ 本地网页监控服务已连接: http://{HOST}:{PORT}  （{state}）")
+            # 打印局域网 IP，方便手机访问 http://电脑IP:端口
+            try:
+                import socket as _sk
+                _s = _sk.socket(_sk.AF_INET, _sk.SOCK_DGRAM)
+                _s.connect(("8.8.8.8", 80))
+                _lan_ip = _s.getsockname()[0]
+                _s.close()
+                if _lan_ip and not _lan_ip.startswith("127."):
+                    print(f"[中控台] 📱 局域网访问: http://{_lan_ip}:{PORT}（手机需与电脑同一 WiFi/网段）")
+            except Exception:
+                pass
             _srv.serve_forever()
         except Exception as e:
             print(f"[中控台] ❌ 启动失败（不影响主程序）: {e}")
