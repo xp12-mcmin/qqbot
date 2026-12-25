@@ -192,6 +192,7 @@ def _cache_avatar(avatar_url: str, member_openid: str = "") -> str:
         if os.path.exists(_dst) and os.path.getsize(_dst) > 128:
             with _avatar_cache_lock:
                 _avatar_cache[_safe] = _dst
+            print(f"[中控台] 🖼️ 头像复用已有文件: {_dst} ({os.path.getsize(_dst)} bytes)")
             return _dst
         # 下载（带 UA + Referer，重试2次，失败打日志不静默吞）
         _buf = None
@@ -206,14 +207,16 @@ def _cache_avatar(avatar_url: str, member_openid: str = "") -> str:
                 with urllib.request.urlopen(_req, timeout=8) as _resp:
                     _buf = _resp.read()
                     _last_err = f"HTTP {_resp.status}"
+                    print(f"[中控台] 🖼️ 头像下载响应: {_last_err} 大小={len(_buf)} bytes url={str(avatar_url)[:80]!r}")
                 break
             except Exception as _e:
                 _last_err = f"{type(_e).__name__}: {_e}"
+                print(f"[中控台] ⚠️ 头像下载尝试{_attempt}失败: {_last_err} url={str(avatar_url)[:80]!r}")
             if _attempt < 2:
                 import time as _t
                 _t.sleep(1)
         if _buf is None or len(_buf) < 128:  # 空/太小视为无效
-            print(f"[中控台] ⚠️ 头像下载失败: {_last_err} url={str(avatar_url)[:80]!r}")
+            print(f"[中控台] ⚠️ 头像下载最终失败: {_last_err} url={str(avatar_url)[:80]!r}")
             return ""
         try:
             with open(_dst, "wb") as _f:
@@ -221,9 +224,12 @@ def _cache_avatar(avatar_url: str, member_openid: str = "") -> str:
         except Exception as _e:
             print(f"[中控台] ⚠️ 头像保存失败: {_e}")
             return ""
+        # 验证文件已落盘
+        if not os.path.exists(_dst):
+            print(f"[中控台] ⚠️ 头像文件未落盘: {_dst}")
         with _avatar_cache_lock:
             _avatar_cache[_safe] = _dst
-        print(f"[中控台] 🖼️ 头像已缓存: {_safe}{_ext}")
+        print(f"[中控台] 🖼️ 头像已保存: {_dst} ({os.path.getsize(_dst)} bytes)")
         return _dst
     except Exception as _e:
         print(f"[中控台] ⚠️ 头像缓存异常: {_e}")
