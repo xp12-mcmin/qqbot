@@ -1472,9 +1472,11 @@ def _is_duplicate_msg(msg_id: str) -> bool:
 
 # ========== 官方群聊图片附件下载（AI 图像识别支持）==========
 # 官方事件 d.attachments[] 中图片项的 url 带时效签名，必须在收到事件时立即下载。
-# 文件名用消息 id（多附件时用 附件id_序号），存到 .qq-images/ 目录。
+# 文件名用消息 id（多附件时用 附件id_序号），存到 static/media/ 长期目录（重启后历史图片仍可显示）。
+# 兼容旧数据：.qq-images/ 里的历史文件仍可由 /api/image 读取（相对项目根解析）。
 
-QQ_IMAGES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".qq-images")
+QQ_IMAGES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "media")
+LEGACY_QQ_IMAGES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".qq-images")
 
 def _content_type_to_ext(content_type: str) -> str:
     """按响应 Content-Type 嗅探扩展名"""

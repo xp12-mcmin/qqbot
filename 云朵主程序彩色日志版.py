@@ -17968,6 +17968,9 @@ async def delete_official_group_message(group_openid: str, message_id: str) -> t
 _默认欢迎图 = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             "data", "assets", "ENDFIELD_SHARE_1792681693.png")
 
+# 最近一次统一发送的失败原因（官方 code + message），供网页中控台读取显示具体错误
+LAST_SEND_ERROR = ""
+
 
 async def 发送图文入群欢迎(群openid: str, 新人openid: str,
                        图片路径: str = None,
@@ -18746,6 +18749,33 @@ def _提取官方消息id(resp_body: str) -> str:
     except Exception:
         return ""
 
+
+def _提取官方错误(resp_body: str, resp_status: int = 0) -> str:
+    """从官方发送接口的错误响应体提取可读错误信息（code + message）。
+
+    官方错误体样例：
+      {"message":"消息发送失败，机器人非群成员","code":11293,"err_code":40034101,"trace_id":"..."}
+    返回如 "HTTP 400 [11293] 消息发送失败，机器人非群成员"（同时保留 err_code 方便前端识别）。
+    解析不出则返回原始摘要。
+    """
+    import json as _json
+    try:
+        _j = _json.loads(resp_body or "{}")
+        _code = _j.get("code")
+        _err_code = _j.get("err_code")
+        _msg = _j.get("message") or _j.get("msg") or _j.get("error_description") or ""
+        if _code is not None:
+            _s = f"HTTP {resp_status} [{_code}]"
+            if _err_code is not None and str(_err_code) != str(_code):
+                _s += f" err_code={_err_code}"
+            if _msg:
+                _s += f" {str(_msg)[:120]}"
+            return _s
+    except Exception:
+        pass
+    return f"HTTP {resp_status} {str(resp_body or '')[:160]}"
+
+
 async def _send_message_official_impl(message: str, user_openid=None, group_openid=None, official_msg_id=None,
                                 channel_id=None, markdown=None, bypass_check: bool = False,
                                 at_openids=None, official_msg_seq=None, no_retry: bool = False):
@@ -19175,19 +19205,25 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
                                 channel_id=None, markdown=None, bypass_check: bool = False,
                                 at_openids=None, official_msg_seq=None, no_retry: bool = False):
     """统一发送入口（兼容所有历史调用）：发送成功后把机器人自己发的群消息写入网页缓存。
-    群消息发送成功 → web_panel.push_bot_message(...)；失败不记录。"""
+    群消息发送成功 → web_panel.push_bot_message(...)；失败不记录。
+    最近一次发送的失败原因（官方 code+message）保存在模块级 LAST_SEND_ERROR，供网页中控台读用。"""
+    global LAST_SEND_ERROR
+    LAST_SEND_ERROR = ""
     _ok = await _send_message_official_impl(
         message, user_openid=user_openid, group_openid=group_openid,
         official_msg_id=official_msg_id, channel_id=channel_id, markdown=markdown,
         bypass_check=bypass_check, at_openids=at_openids, official_msg_seq=official_msg_seq,
         no_retry=no_retry)
-    # 兼容 impl 返回 (bool) 或 (bool, msg_id) 或 (bool, msg_id, final_text, intercepted)
+    # 兼容 impl 返回 (bool) 或 (bool, msg_id) 或 (bool, err_or_msgid, final_text, intercepted)
+    # 失败时 impl 返回 (False, error_text, final_text, intercepted)，第2元素是错误文本
     _气囊拦截 = False
     if isinstance(_ok, tuple):
         _ok_flag = bool(_ok[0])
         _sent_msg_id = str(_ok[1] or "") if len(_ok) >= 2 else ""
         _最终发送文本 = str(_ok[2]) if len(_ok) >= 3 and _ok[2] else (message or "")
         _气囊拦截 = bool(_ok[3]) if len(_ok) >= 4 else False
+        if not _ok_flag and _sent_msg_id:
+            LAST_SEND_ERROR = _sent_msg_id   # 失败：保留官方错误文本（含 code）
     else:
         _ok_flag = bool(_ok)
         _sent_msg_id = ""
@@ -21215,26 +21251,44 @@ def start_bot():
 
     _cleanup_temp_media()
 
-    # ===== 启动前清理 .qq-images 图片附件缓存 =====
+    # ===== 启动前清理图片附件缓存（只清未被历史引用且超过30天的旧文件，绝不删历史引用的图）=====
     def _cleanup_qq_images():
-        qq_images_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".qq-images")
-        if not os.path.isdir(qq_images_dir):
-            print("[系统] .qq-images 目录不存在，跳过图片附件缓存清理")
+        import time as _t
+        import re as _re_ci
+        _base = os.path.dirname(os.path.abspath(__file__))
+        _dirs = [os.path.join(_base, ".qq-images"), os.path.join(_base, "static", "media")]
+        # 收集历史日志里引用的文件名（图片/视频/语音/文件都算），这些绝不能删
+        _referenced = set()
+        try:
+            _log_paths = [os.path.join(_base, "data", "logs", "group_messages.log")]
+            for _lp in _log_paths:
+                if os.path.isfile(_lp):
+                    with open(_lp, "r", encoding="utf-8", errors="replace") as _lf:
+                        for _line in _lf:
+                            for _tok in _line.split():
+                                _tok = _tok.strip().strip("[]()\"',;")
+                                if _tok and ("." in _tok) and ("/" in _tok or "\\" in _tok or _tok.startswith("ROBOT")):
+                                    _referenced.add(os.path.basename(_tok.replace("\\", "/")))
+        except Exception as _e_ref:
+            print(f"[系统] 读取历史引用失败（跳过此轮清理）: {_e_ref}")
             return
         cleaned = 0
-        for name in os.listdir(qq_images_dir):
-            p = os.path.join(qq_images_dir, name)
-            try:
-                if os.path.isfile(p):
-                    os.remove(p)
-                    cleaned += 1
-                elif os.path.isdir(p) and not os.path.islink(p):
-                    import shutil
-                    shutil.rmtree(p, ignore_errors=True)
-                    cleaned += 1
-            except Exception as e:
-                print(f"[系统] 清理 .qq-images 失败 {p}: {e}")
-        print(f"[系统] 启动前已自动清理 .qq-images 图片附件缓存（共 {cleaned} 项）")
+        for _d in _dirs:
+            if not os.path.isdir(_d):
+                continue
+            for name in os.listdir(_d):
+                if name in _referenced:
+                    continue   # 历史引用的文件，永不删除
+                p = os.path.join(_d, name)
+                try:
+                    if os.path.isfile(p):
+                        _age_days = (_t.time() - os.path.getmtime(p)) / 86400.0
+                        if _age_days > 30:
+                            os.remove(p)
+                            cleaned += 1
+                except Exception as e:
+                    print(f"[系统] 清理图片缓存失败 {p}: {e}")
+        print(f"[系统] 图片缓存清理完成（仅删除未被历史引用且超过30天的旧文件，共 {cleaned} 项）")
 
     _cleanup_qq_images()
 

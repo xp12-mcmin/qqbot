@@ -516,6 +516,8 @@ def _parse_log_line(raw):
                 if u.startswith(("http://", "https://")):
                     images.append(u)
                 else:
+                    # 本地路径同时填入 images（与 local_paths 一一对应），否则前端 images 为空不渲染
+                    images.append(u)
                     local_paths.append(u)
             elif kind == "视频":
                 videos.append({"url": u, "duration": 0, "size": 0, "file": ""})
@@ -1079,6 +1081,21 @@ def register_handlers(loop, recall_fn, send_fn, group_openid_resolver=None):
     _group_openid_resolver = group_openid_resolver
 
 
+def _read_last_send_error() -> str:
+    """读取主程序 send_message_official 记录的最近一次失败原因（官方 code+message）。"""
+    try:
+        import sys as _sys
+        for _modname in ("__main__", "云朵主程序彩色日志版"):
+            _m = _sys.modules.get(_modname)
+            if _m is not None and hasattr(_m, "LAST_SEND_ERROR"):
+                _v = str(getattr(_m, "LAST_SEND_ERROR") or "")
+                if _v:
+                    return _v
+    except Exception:
+        pass
+    return ""
+
+
 def _run_coro(coro, timeout=15):
     if _loop is None or _loop.is_closed():
         return False, "主事件循环不可用", {}
@@ -1318,6 +1335,9 @@ def do_send(group_id_or_openid: str, text: str, at_openids=None):
             _meta = _r[2]
     else:
         _ok, _err = bool(_r), ""
+    # 主程序 send_message_official 失败只返回 bool，具体错误存 LAST_SEND_ERROR
+    if not _ok and not _err:
+        _err = _read_last_send_error()
     # 超时：不能直接判失败，先确认消息是否已实际发送/已记入中控台
     if not _ok and _meta.get("timed_out"):
         if _msg_actually_sent(goid, text):
@@ -1381,6 +1401,8 @@ def do_send_image(group_id_or_openid: str, image_dataurl: str, filename: str = "
             _meta = _r[2]
     else:
         _ok, _err = bool(_r), ""
+    if not _ok and not _err:
+        _err = _read_last_send_error()
     if not _ok and _meta.get("timed_out"):
         if _msg_actually_sent(goid, f"[CQ:image,file=file:///{_tmp}]"):
             return True, "已发送（响应超时）", {"timed_out": True, "sent": True}
@@ -1453,6 +1475,18 @@ class Handler(BaseHTTPRequestHandler):
             }.get(ext, "application/octet-stream")
             with open(target, "rb") as f:
                 data = f.read()
+            # 未知扩展名（.img/.bin）按文件头嗅探真实图片类型，避免浏览器因 octet-stream 不渲染
+            if _ct == "application/octet-stream" and data[:16]:
+                if data[:8] == b"\x89PNG\r\n\x1a\n":
+                    _ct = "image/png"
+                elif data[:6] in (b"\xff\xd8\xff\xe0", b"\xff\xd8\xff\xe1", b"\xff\xd8\xff\xdb", b"\xff\xd8\xff\xee"):
+                    _ct = "image/jpeg"
+                elif data[:6] in (b"GIF87a", b"GIF89a"):
+                    _ct = "image/gif"
+                elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+                    _ct = "image/webp"
+                elif data[:2] == b"\xff\xd8":
+                    _ct = "image/jpeg"
             self.send_response(200)
             self.send_header("Content-Type", _ct)
             self.send_header("Content-Length", str(len(data)))
@@ -2153,6 +2187,8 @@ var sending=false;           // 发送在途锁：防止 Enter 自动重复/双�
 var recalling=false;         // 撤回在途锁：防止双击/刷新重建后重复撤回同一条消息
 var muteInfo={}, muteTicker=null;
 var DEFAULT_AVATAR='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+// 图片加载失败时的占位图（内联 SVG，避免空白裂图）
+var DEFAULT_PLACEHOLDER_IMG='data:image/svg+xml;charset=utf-8,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100"><rect width="160" height="100" rx="8" fill="#1c2129"/><text x="80" y="48" font-size="12" text-anchor="middle" fill="#8b949e">图片无法显示</text><text x="80" y="66" font-size="10" text-anchor="middle" fill="#6e7681">加载失败</text></svg>');
 // 群默认头像：预编码 SVG data URI（不用 btoa，避免在脚本加载期因非 Latin1 字符抛错卡住登录页）
 var GROUP_AVATAR='data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI0NCIgaGVpZ2h0PSI0NCI+PHJlY3Qgd2lkdGg9IjQ0IiBoZWlnaHQ9IjQ0IiByeD0iMjIiIGZpbGw9IiMxYzIxMjkiLz48dGV4dCB4PSIyMiIgeT0iMzAiIGZvbnQtc2l6ZT0iMjIiIHRleHQtYW5jaG9yPSJtaWRkbGUiIGZpbGw9IiM1OGE2ZmYiPvCfkaU8L3RleHQ+PC9zdmc+';
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
@@ -2183,7 +2219,8 @@ function mapRecallErrorToMessage(err){
 function mapErrorToMessage(err){
   if(!err) return '发送失败';
   var s=String(err);
-  // 常见官方错误码 → 明确提示
+  // 常见官方错误码 → 明确提示（11293/40034101=机器人非群成员；40034105=未开主动发言 等）
+  if(s.indexOf('11293')>=0 || s.indexOf('40034101')>=0 || s.indexOf('机器人非群成员')>=0) return '你当前不在这个群聊';
   if(s.indexOf('40034105')>=0) return '该群未开启机器人主动发言权限，请群主在机器人资料卡中开启"主动在群聊内发言"开关';
   if(s.indexOf('40062003')>=0) return '操作失败：接口内部错误(40062003)，请稍后重试';
   if(s.indexOf('40103004')>=0) return '不能操作该成员（目标为管理员/群主/机器人）';
@@ -2376,17 +2413,43 @@ function imgSrc(u,localPath){
   // 本地化图片优先走 /api/image；本地路径缺失但 image_urls.json 有映射时用映射路径（重启后历史图片仍可加载）
   if(localPath) return '/api/image?sid='+encodeURIComponent(sid)+'&p='+encodeURIComponent(localPath);
   if(u && imageUrlMap[u]) return '/api/image?sid='+encodeURIComponent(sid)+'&p='+encodeURIComponent(imageUrlMap[u]);
+  // u 本身是本地路径（非 http/data），也走 /api/image 服务，不走相对静态路由（可能 404）
+  if(u && !/^https?:|^data:|^blob:/.test(u)) return '/api/image?sid='+encodeURIComponent(sid)+'&p='+encodeURIComponent(u);
   return u;
 }
 function imgFail(el){
-  // 直接加载失败 → 若尚未走代理，则经 /api/image_proxy 后端下载内联返回（绕过防盗链/失效签名）
-  if(el.dataset.f==='proxy'){ el.dataset.f='dead'; el.onerror=null; el.src=el.dataset.fb||DEFAULT_AVATAR; return; }
-  if(el.dataset.f) return;
-  el.dataset.f='proxy'; el.onerror=null;
-  var src=el.dataset.src||el.src;
-  if(src && src.indexOf('/api/')===0){ el.dataset.f='dead'; el.onerror=null; el.src=el.dataset.fb||DEFAULT_AVATAR; return; }
-  el.dataset.src=src;
-  el.src='/api/image_proxy?sid='+encodeURIComponent(sid)+'&url='+encodeURIComponent(src);
+  // 加载失败：打印失败路径（确认是否全部 404），再依次回退：本地路径 → 远端代理 → 占位图
+  var failedSrc=el.src||'';
+  try{ console.warn('[中控台] 图片加载失败:', failedSrc, 'data-fb=', el.dataset.fb||''); }catch(e){}
+  // 已到终态 → 显示占位图，不再循环
+  if(el.dataset.f==='dead'){ el.onerror=null; return; }
+  var fb=el.dataset.fb||'';
+  // 1) 当前是 /api/image 本地路径失败 → 回退原始远端 URL（若可用）走代理
+  if(!el.dataset.f && failedSrc.indexOf('/api/image?')===0){
+    el.dataset.f='remote';
+    el.onerror=null;
+    var raw=el.dataset.fb||'';
+    if(raw && raw.indexOf('http')===0){
+      el.src='/api/image_proxy?sid='+encodeURIComponent(sid)+'&url='+encodeURIComponent(raw);
+    } else {
+      el.dataset.f='dead'; el.onerror=null;
+      el.src=DEFAULT_PLACEHOLDER_IMG||DEFAULT_AVATAR;
+    }
+    return;
+  }
+  // 2) 远端 URL 直接失败 → 走代理
+  if(!el.dataset.f){
+    el.dataset.f='proxy'; el.onerror=null;
+    var src=el.dataset.src||failedSrc;
+    if(src.indexOf('http')===0){
+      el.dataset.src=src;
+      el.src='/api/image_proxy?sid='+encodeURIComponent(sid)+'&url='+encodeURIComponent(src);
+      return;
+    }
+  }
+  // 3) 代理也失败 → 显示占位图（不裂图）
+  el.dataset.f='dead'; el.onerror=null;
+  el.src=DEFAULT_PLACEHOLDER_IMG||DEFAULT_AVATAR;
 }
 function avatarFail(el){
   // 头像加载失败 → 回退默认占位（本地路径已失效则走代理再回退默认）
@@ -2759,21 +2822,22 @@ async function doSend(){
     // ===== 有粘贴/选择图片：先发所有图片（一起上传），再发文字（如有）=====
     if(pendingImages.length){
       // 逐张经 /api/send_image 保存临时文件并走统一出口发送；有一张失败则提示并跳过（其余继续）
-      var imgOk=0, imgFailCnt=0;
+      var imgOk=0, imgFailCnt=0, imgErrMsg='';
       for(var pi=0; pi<pendingImages.length; pi++){
         const im=pendingImages[pi];
         try{
           const ir=await api('/api/send_image',{method:'POST',body:JSON.stringify({group_openid:goid, image: im.dataUrl, filename: im.filename, at_openids:atOids})});
           if(ir && ir.ok){ imgOk++; }
-          else{ imgFailCnt++; if(ir && ir.error){ msg.textContent=mapErrorToMessage(ir.error); msg.style.color='var(--red)'; } }
-        }catch(e){ imgFailCnt++; }
+          else{ imgFailCnt++; if(ir && ir.error && !imgErrMsg){ imgErrMsg=mapErrorToMessage(ir.error); } }
+        }catch(e){ imgFailCnt++; if(!imgErrMsg){ imgErrMsg='网络错误'; } }
       }
       var imgText='';
       if(imgOk>0){ imgText='已发送 '+imgOk+' 张图片'; } else { imgText='图片发送失败'; }
       if(imgFailCnt>0){ imgText+='，'+imgFailCnt+' 张失败'; }
+      if(imgFailCnt>0 && imgErrMsg){ imgText+='：'+imgErrMsg; }  // 保留并显示具体原因（如 11293 非群成员）
       msg.textContent=imgText;
       msg.style.color=imgOk?'var(--green)':'var(--red)';
-      clearImgPreviews();  // 发送后清空当前群图片列表（不影响其他群草稿）
+      if(imgOk>0){ clearImgPreviews(); }  // 有成功发送才清空；全失败保留图片以便重试
       if(!clean){ /* 纯图片无文字 */ forceScrollNext=Date.now(); load(); if(btn){ btn.disabled=false; btn.textContent=origBtn; } sending=false; return; }
       // 有文字：继续发文字
     }
