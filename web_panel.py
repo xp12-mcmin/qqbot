@@ -1830,7 +1830,9 @@ body{background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,Segoe UI,M
 /* ================= 类QQ 左右分栏布局 ================= */
 #app{display:none;height:100vh;overflow:hidden}
 #sidebar{width:280px;min-width:240px;background:var(--card);border-right:1px solid var(--border);display:flex;flex-direction:column;height:100%}
-#main{flex:1;display:flex;flex-direction:column;height:100%;min-width:0}
+#main{flex:1;display:flex;flex-direction:column;height:100%;min-width:0;position:relative}
+#sideToggle{display:none;position:absolute;top:50%;left:0;transform:translateY(-50%);z-index:300;width:20px;height:56px;background:var(--card);border:1px solid var(--border);border-left:none;border-radius:0 8px 8px 0;color:var(--accent);font-size:14px;cursor:pointer;align-items:center;justify-content:center;line-height:1}
+#sideToggle:hover{background:var(--card2)}
 .side-header{display:flex;align-items:center;justify-content:space-between;padding:14px 14px 10px;border-bottom:1px solid var(--border)}
 .side-header h1{font-size:16px;color:var(--accent);margin:0;white-space:nowrap}
 .side-header h1 small{font-size:11px;color:var(--muted);font-weight:normal}
@@ -1933,6 +1935,15 @@ input,select{font-family:inherit}
 #lb-prev{left:16px}
 #lb-next{right:16px}
 #lb-caption{position:fixed;bottom:48px;left:50%;transform:translateX(-50%);color:#ccc;font-size:13px;z-index:10000;background:rgba(0,0,0,.5);padding:3px 10px;border-radius:8px}
+/* ================= 手机端：群列表默认折叠，左侧中间箭头展开 ================= */
+@media (max-width:768px){
+  #app{flex-direction:row}
+  #sidebar{position:fixed;left:0;top:0;bottom:0;z-index:400;transform:translateX(-100%);transition:transform .25s ease;box-shadow:2px 0 12px rgba(0,0,0,.4)}
+  #sidebar.open{transform:translateX(0)}
+  #main{width:100%}
+  #sideToggle{display:flex}
+  #sideToggle.open{left:280px;border-left:1px solid var(--border);border-right:none;border-radius:8px 0 0 8px}
+}
 </style>
 </head>
 <body>
@@ -1975,6 +1986,7 @@ input,select{font-family:inherit}
     <div id="grouplist"></div>
   </aside>
   <section id="main">
+    <button id="sideToggle" title="群列表" onclick="toggleSidebar()">▶</button>
     <header id="curBar">
       <div class="c-avatar" id="curAvatar">👥</div>
       <div>
@@ -2102,6 +2114,13 @@ function clearImgPreviews(){
   pendingImages=[];
   pendingImgSeq=0;
   renderImgPreviews();
+}
+// 手机端：折叠/展开群列表（左侧中间箭头）
+function toggleSidebar(){
+  var sb=document.getElementById('sidebar');
+  var tg=document.getElementById('sideToggle');
+  var open=sb.classList.toggle('open');
+  if(tg){ tg.classList.toggle('open', open); tg.textContent=open?'◀':'▶'; }
 }
 function pickImage(){ document.getElementById('fileImg').click(); }
 function fileToSendImage(input){
@@ -2252,6 +2271,15 @@ function selectGroup(gid, goid){
   document.querySelectorAll('.group-item').forEach(function(e){ e.classList.toggle('active', e.dataset.gid===gid); });
   loadDraft(gid);  // 显示该群自己的草稿（无则清空输入框，不把上个群带过去）
   load();  // 加载该群消息
+  // 手机端：选中群后自动收起群列表
+  try{
+    if(window.innerWidth<=768){
+      var sb=document.getElementById('sidebar');
+      var tg=document.getElementById('sideToggle');
+      if(sb){ sb.classList.remove('open'); }
+      if(tg){ tg.classList.remove('open'); tg.textContent='▶'; }
+    }
+  }catch(e){}
 }
 // 群名/头像/最后消息/未读 → 左侧会话列表
 async function loadGroups(force){
