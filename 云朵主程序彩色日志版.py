@@ -18030,19 +18030,23 @@ async def 发送图文入群欢迎(群openid: str, 新人openid: str,
             _img = _默认欢迎图
         print(f"[入群欢迎] 🎯 图片路径选择: 传入={bool(图片路径)} 默认图存在={os.path.exists(_默认欢迎图)} _img={os.path.basename(_img) if _img else 'None（将纯文本）'}")
 
-        # ===== 带图 → 经统一出口发图文（CQ 码）；无图 → 纯文本 =====
-        _内容 = _文本
+        # ===== 带图 → 先发图片，再单独发文字（msg_type=7 媒体消息不携带 content，避免拒收）=====
+        _img_ok = True
         if _img:
-            _内容 = f"[CQ:image,file=file:///{os.path.abspath(_img)}] {_文本}"
+            _img_ok = await send_message_official(
+                f"[CQ:image,file=file:///{os.path.abspath(_img)}]",
+                group_openid=群openid, bypass_check=True, no_retry=True)
+            _img_ok = bool(_img_ok[0]) if isinstance(_img_ok, tuple) else bool(_img_ok)
+        # 无论图片成功与否都发文字（除非主动发言权限被拒）
         _ok_欢迎 = await send_message_official(
-            _内容, group_openid=群openid, bypass_check=True, no_retry=True)
+            _文本, group_openid=群openid, bypass_check=True, no_retry=True)
         if isinstance(_ok_欢迎, tuple):
             _ok_flag = bool(_ok_欢迎[0])
             _ok_err = str(_ok_欢迎[1] or "") if len(_ok_欢迎) >= 2 else ""
         else:
             _ok_flag = bool(_ok_欢迎)
             _ok_err = ""
-        if _ok_flag:
+        if _ok_flag or _img_ok:
             print(f"[入群欢迎] ✅ 已发送并记录到中控台: 群={str(群openid)[:12]}... 新人={str(新人openid)[:12]}...")
             return True
         # 失败：透出官方错误码/原因
@@ -18835,10 +18839,7 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
                 "msg_type": 7,
                 "media": {"file_info": file_info},
             }
-            # 图文消息：把图片 CQ 码后的正文一并发送（否则只发图不发文字）
-            _正文 = re.sub(r'\[CQ:image,file=[^\]]+\]\s*', '', message).strip()
-            if _正文:
-                payload["content"] = _正文
+            # 注意：msg_type=7 媒体消息不携带 content 字段（部分版本 API 会拒收导致图片发送失败）
             if official_msg_id:
                 payload["msg_id"] = official_msg_id
             
@@ -18855,11 +18856,7 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
                 "msg_type": 7,
                 "media": {"file_info": file_info},
             }
-            # 图文消息：把图片 CQ 码后的正文一并发送（否则只发图不发文字）
-            if not _正文:
-                _正文 = re.sub(r'\[CQ:image,file=[^\]]+\]\s*', '', message).strip()
-            if _正文:
-                payload["content"] = _正文
+            # msg_type=7 媒体消息不携带 content 字段
             if official_msg_id:
                 payload["msg_id"] = official_msg_id
             
