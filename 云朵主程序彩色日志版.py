@@ -18833,8 +18833,12 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
             url = f"https://api.bot.qq.com/v2/groups/{group_openid}/messages"
             payload = {
                 "msg_type": 7,
-                "media": {"file_info": file_info}
+                "media": {"file_info": file_info},
             }
+            # 图文消息：把图片 CQ 码后的正文一并发送（否则只发图不发文字）
+            _正文 = re.sub(r'\[CQ:image,file=[^\]]+\]\s*', '', message).strip()
+            if _正文:
+                payload["content"] = _正文
             if official_msg_id:
                 payload["msg_id"] = official_msg_id
             
@@ -18849,8 +18853,13 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
             url = f"https://api.bot.qq.com/v2/users/{user_openid}/messages"
             payload = {
                 "msg_type": 7,
-                "media": {"file_info": file_info}
+                "media": {"file_info": file_info},
             }
+            # 图文消息：把图片 CQ 码后的正文一并发送（否则只发图不发文字）
+            if not _正文:
+                _正文 = re.sub(r'\[CQ:image,file=[^\]]+\]\s*', '', message).strip()
+            if _正文:
+                payload["content"] = _正文
             if official_msg_id:
                 payload["msg_id"] = official_msg_id
             
