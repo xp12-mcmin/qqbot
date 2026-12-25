@@ -2570,24 +2570,40 @@ function parseDurSec(s){
 function atMember(btn){
   const oid=btn.dataset.oid||'', nick=btn.dataset.nick||'';
   if(!oid){ alert('缺少 OpenID，无法@'); return; }
-  const exists=atList.some(function(a){return a.oid===oid;});
-  if(!exists){ atList.push({oid:oid, nick:nick}); }
+  // 生成唯一占位符（昵称相同时加序号），支持同屏多个 @ 不互相覆盖
+  var placeholder='@'+nick;
+  var dupCount=1;
+  while(atList.some(function(a){ return a.placeholder===placeholder; })){
+    dupCount++;
+    placeholder='@'+nick+'('+dupCount+')';
+  }
+  if(!atList.some(function(a){ return a.oid===oid; })){
+    atList.push({oid:oid, nick:nick, placeholder:placeholder});
+  } else {
+    // 已存在该 openid：更新其占位符（如果换了一批显示）
+    var idx=atList.findIndex(function(a){ return a.oid===oid; });
+    atList[idx].placeholder=placeholder;
+    atList[idx].nick=nick;
+  }
   const input=document.getElementById('sendText');
-  const label=atList.map(function(a){return '@'+a.nick;}).join(' ');
-  const raw=input.value;
-  input.value=label+(raw?(' '+raw.replace(/(^|\\s)@[^\\s@]+/g,'').trim()):'');
-  saveDraft();  // @ 后同步保存当前群草稿
+  // 在光标处插入占位符，保留原有内容与光标后的文本
+  const start=input.selectionStart||input.value.length;
+  const end=input.selectionEnd||input.value.length;
+  const before=input.value.substring(0, start);
+  const after=input.value.substring(end);
+  input.value=before+placeholder+after;
+  // 光标移到占位符末尾
+  const newPos=start+placeholder.length;
+  input.setSelectionRange(newPos, newPos);
   input.focus();
+  saveDraft();  // @ 后同步保存当前群草稿
 }
-// 发送前一致性校验：文本里没有该 @ 昵称 → 丢弃对应 openid（用户删除 @ 后不再发送残留 mention）
+// 发送前一致性校验：文本里没有该占位符 → 丢弃对应 openid（用户删除 @ 后不再发送残留 mention）
 function syncAtListWithText(text){
   const t=text||'';
-  // 先重建一个仅含"文本中仍存在 @昵称"的列表
   const kept=atList.filter(function(a){
-    const nickLabel='@'+a.nick;
-    return t.indexOf(nickLabel)>=0;
+    return t.indexOf(a.placeholder)>=0;
   });
-  // 记录被移除的，避免残留 mention
   const removed=atList.filter(function(a){ return kept.indexOf(a)<0; });
   if(removed.length){
     console.log('[中控台] 已从@列表移除(文本中删除):', removed.map(function(a){return a.nick;}).join(','));
@@ -2610,9 +2626,10 @@ async function doSend(){
     // ===== 发送前一致性校验：以输入框实际保留的 @ 为准，被删除的 @ 不残留 mention =====
     syncAtListWithText(text);
     const atOids=atList.map(function(a){return a.oid;});
-    const labels=atList.map(function(a){return '@'+a.nick;});
+    // 用占位符剔除（可能含 @昵称(2) 等重复区分），保留实际输入文本
+    const placeholders=atList.map(function(a){return a.placeholder;});
     let clean=text;
-    for(let i=0;i<labels.length;i++){ clean=clean.split(labels[i]).join(''); }
+    for(let i=0;i<placeholders.length;i++){ clean=clean.split(placeholders[i]).join(''); }
     clean=clean.replace(/^\\s+|\\s+$/g,'');
     if(!clean && !pendingImages.length){ msg.textContent='请输入发送内容或粘贴图片（可先@人再输入文字）'; msg.style.color='var(--red)'; return; }
     const goid=currentGroupOpenid||currentGroup;
