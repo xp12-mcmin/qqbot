@@ -2353,6 +2353,22 @@ function atMember(btn){
   saveDraft();  // @ 后同步保存当前群草稿
   input.focus();
 }
+// 发送前一致性校验：文本里没有该 @ 昵称 → 丢弃对应 openid（用户删除 @ 后不再发送残留 mention）
+function syncAtListWithText(text){
+  const t=text||'';
+  // 先重建一个仅含"文本中仍存在 @昵称"的列表
+  const kept=atList.filter(function(a){
+    const nickLabel='@'+a.nick;
+    return t.indexOf(nickLabel)>=0;
+  });
+  // 记录被移除的，避免残留 mention
+  const removed=atList.filter(function(a){ return kept.indexOf(a)<0; });
+  if(removed.length){
+    console.log('[中控台] 已从@列表移除(文本中删除):', removed.map(function(a){return a.nick;}).join(','));
+  }
+  atList=kept;
+  return atList;
+}
 async function doSend(){
   // 在途锁：上一次 /api/send 尚未返回时，忽略重复触发（Enter 自动重复/双击/按钮连点）
   if(sending){ return; }
@@ -2365,6 +2381,8 @@ async function doSend(){
   try{
     const text=input.value;
     if(!currentGroup){ msg.textContent='请先在左侧选择群'; msg.style.color='var(--red)'; return; }
+    // ===== 发送前一致性校验：以输入框实际保留的 @ 为准，被删除的 @ 不残留 mention =====
+    syncAtListWithText(text);
     const atOids=atList.map(function(a){return a.oid;});
     const labels=atList.map(function(a){return '@'+a.nick;});
     let clean=text;
