@@ -2082,6 +2082,19 @@ var openidNameMap={};   // member_openid -> 昵称（后端 _store_message 填�
 var imageUrlMap={};     // 图像URL -> 本地路径（后端 image_urls.json 恢复，供加载历史图片/头像）
 var openidAvatarMap={}; // member_openid -> 头像URL/本地路径（供历史消息头像渲染）
 // 从 /api/messages 返回的条目中同步昵称映射
+function mapRecallErrorToMessage(err){
+  if(!err) return '撤回失败';
+  var s=String(err);
+  // 常见撤回错误码 → 明确提示
+  if(s.indexOf('40064004')>=0) return '该消息已超过撤回时限，无法撤回';
+  if(s.indexOf('40064010')>=0) return '该消息已被本机器人撤回，无需重复操作';
+  if(s.indexOf('40062003')>=0) return '无操作权限，无法撤回（40062003）';
+  if(s.indexOf('40103004')>=0) return '不能操作该成员（目标为管理员/群主/机器人）';
+  if(s.indexOf('40054005')>=0) return '消息已被去重，请勿重复操作';
+  if(s.indexOf('40034105')>=0) return '该群未开启机器人主动发言权限';
+  // 其它：原样返回（含 code + message）
+  return s;
+}
 function mapErrorToMessage(err){
   if(!err) return '发送失败';
   var s=String(err);
@@ -2386,16 +2399,18 @@ function renderMsg(m){
   }
   const noOpenid=!m.group_openid;
   const noRecMsgId=!m.msg_id;
+  // 撤回时限：官方限制 2 分钟内可撤回，超过则禁用撤回按钮并提示可能失败
+  const recallExpired=isRecallExpired(m);
   // 机器人自己消息不显示/禁用禁言按钮
   const canMute=!m.is_bot && mid && !noOpenid;
   const muteBtn=canMute
     ? '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+mid+'" data-msgid="'+esc(m.msg_id)+'" onclick="mute(this)">禁言</button>'
     : '<button class="btn-red" disabled title="'+(m.is_bot?'不能禁言机器人自己':'历史记录缺少 OpenID')+'">禁言</button>';
-  // 撤回：需真实官方 msg_id；机器人消息带官方 id 也可撤回
-  const canRecall=!noOpenid && !noRecMsgId && !/^(local_|hist_)/.test(m.msg_id||'');
+  // 撤回：需真实官方 msg_id；机器人消息带官方 id 也可撤回；超时限禁用并提示可能失败
+  const canRecall=!noOpenid && !noRecMsgId && !/^(local_|hist_)/.test(m.msg_id||'') && !recallExpired;
   const recallBtn=canRecall
     ? '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+esc(m.msg_id)+'" onclick="recall(this)">撤回</button>'
-    : '<button class="btn-red" disabled title="历史记录缺少 OpenID">撤回</button>';
+    : '<button class="btn-red" disabled title="'+(recallExpired?'已超过撤回时限，可能无法撤回':(noOpenid||noRecMsgId?'历史记录缺少 OpenID':'无法撤回'))+'">撤回</button>';
   // @人按钮：仅当有完整 member_openid(32位) 才可@；机器人自己/缺真实OpenID则禁用
   // 不能传昵称或假QQ，否则后端 mentions 无法命中官方 openid 导致 @ 不生效
   const canAt=!m.is_bot && !!m.member_openid && /^[A-Za-z0-9_-]{30,}$/.test(m.member_openid||'');
@@ -2512,14 +2527,14 @@ async function recall(btn){
       const msgEl=btn.closest('.msg');
       if(msgEl) msgEl.classList.add('recalled');
       // 后端明确成功（含 40064010 已撤回幂等）→ 标记已撤回并禁用/隐藏撤回按钮
-      btn.parentElement.innerHTML='<span class="rec-tag">'+(r.error&&r.error.indexOf('该消息已撤回')>=0?'[该消息已撤回]':'[已撤回]')+'</span>';
+      btn.parentElement.innerHTML='<span class="rec-tag">'+(r.error&&r.error.indexOf('该消息已被')>=0?'[该消息已被撤回]':(r.error&&r.error.indexOf('该消息已')>=0?'[该消息已撤回]':'[已撤回]'))+'</span>';
     }
     else if(r.timed_out){
       // 后端超时：不能标已撤回，提示未知并建议稍后刷新确认（不重复误标）
       btn.parentElement.insertAdjacentHTML('beforeend','<span class="rec-tag" style="color:#d29922">[撤回结果未知，请稍后刷新确认]</span>');
       setTimeout(function(){ btn.parentElement.querySelector('.rec-tag') && btn.parentElement.querySelector('.rec-tag').remove(); }, 4000);
     }
-    else alert('撤回失败：'+(r.error||'未知'));
+    else alert(mapRecallErrorToMessage(r.error));
   } finally {
     recalling=false;
   }
@@ -2566,6 +2581,19 @@ function parseDurSec(s){
   if(u==='h') return n*3600;
   if(u==='d') return n*86400;
   return n;
+}
+// 撤回时限：官方 2 分钟内可撤回；消息时间超过 2 分钟返回 true（禁用撤回按钮）
+function isRecallExpired(m){
+  var t=m&&m.time?String(m.time):'';
+  if(!t) return false;
+  var p=t.split(':');
+  if(p.length!==3) return false;
+  var msgSecs=parseInt(p[0])*3600+parseInt(p[1])*60+parseInt(p[2]);
+  var now=new Date();
+  var nowSecs=now.getHours()*3600+now.getMinutes()*60+now.getSeconds();
+  var diff=nowSecs-msgSecs;
+  if(diff<0) diff+=86400; // 跨天
+  return diff>120;  // 超过 2 分钟
 }
 function atMember(btn){
   const oid=btn.dataset.oid||'', nick=btn.dataset.nick||'';

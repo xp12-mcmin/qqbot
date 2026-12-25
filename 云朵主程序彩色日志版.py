@@ -17931,7 +17931,7 @@ async def delete_official_group_message(group_openid: str, message_id: str) -> t
                     return True, "该消息已撤回"
                 else:
                     print(f"[官方适配] ❌ 群消息撤回失败: HTTP {resp.status} - {resp_body[:300]}")
-                    return False, f"HTTP {resp.status} {resp_body[:300]}"
+                    return False, _提取官方错误(resp_body, resp.status)
     except Exception as e:
         import traceback
         print(f"[官方适配] ❌ 群消息撤回异常: {type(e).__name__}: {e}\n{traceback.format_exc()}")
