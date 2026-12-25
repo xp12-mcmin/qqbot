@@ -78,6 +78,7 @@ _openid_name_map = {}   # member_openid -> nickname（供前端把 @openid 渲�
 _openid_name_lock = threading.Lock()
 _recalled_ids = set()   # 已撤回的 msg_id 集合（持久化到 data/recalled.json，重启/刷新后仍为已撤回）
 _recalled_lock = threading.Lock()
+_openid_avatar_map = {}   # member_openid -> 头像URL/本地路径（供前端历史消息头像渲染）
 
 
 def _load_recalled_file():
@@ -821,6 +822,10 @@ def _store_message(onebot: dict):
         # 写入头像URL→本地路径到 image_urls.json（供网页加载；远程URL无效则记原始URL让前端回退默认）
         if _avatar_src and (_avatar_local or True):
             _save_image_url_mapping(_avatar_src, _avatar_local)
+        # 记录 member_openid -> 头像本地路径，供前端渲染历史消息头像（无 avatar 字段时也能用）
+        if _mid_open and _avatar_local and _avatar_local.startswith(("http://", "/api/", "data:", "static/")):
+            with _openid_name_lock:
+                _openid_avatar_map.setdefault(_mid_open, _avatar_local)
         # 写入用户/机器人图片URL→本地路径到 image_urls.json（images 与 local_paths 按序配对）
         for _ui, _u in enumerate(images[:6]):
             _l = local_paths[_ui] if _ui < len(local_paths) else ""
@@ -1438,6 +1443,32 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+    def _serve_image_proxy(self, url: str):
+        """图片代理：后端下载远端图片并以内联（inline）方式返回，绕过浏览器防盗链/失效签名。
+        返回带 Cache-Control，前端 0.3s 刷新不重建节点也能复用缓存。失败返回 JSON。"""
+        try:
+            if not url or not url.startswith(("http://", "https://")):
+                self._send_json({"ok": False, "error": "bad url"}, 400)
+                return
+            import urllib.request
+            _req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://bot.q.qq.com/"})
+            with urllib.request.urlopen(_req, timeout=20) as _resp:
+                _data = _resp.read()
+            _ct = _resp.headers.get("Content-Type", "application/octet-stream")
+            if not _ct or _ct.startswith("text/"):
+                _ct = "application/octet-stream"
+            self.send_response(200)
+            self.send_header("Content-Type", _ct)
+            self.send_header("Content-Length", str(len(_data)))
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.end_headers()
+            self.wfile.write(_data)
+        except Exception:
+            try:
+                self._send_json({"ok": False, "error": "image proxy failed"}, 502)
+            except Exception:
+                pass
+
     # ---------- GET ----------
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -1547,11 +1578,17 @@ class Handler(BaseHTTPRequestHandler):
             # 本地化图片展示：把 .qq-images/本机图片路径安全地返回给前端（防目录穿越）
             _p = query.get("p", [""])[0] if query.get("p") else ""
             self._serve_local_image(_p)
+        elif path == "/api/image_proxy":
+            # 图片代理：后端下载远端图片内联返回，绕过防盗链/失效签名
+            _u = query.get("url", [""])[0] if query.get("url") else ""
+            self._serve_image_proxy(_u)
         elif path == "/api/image_urls":
-            # 返回 图像URL→本地路径 映射（启动时从 image_urls.json 恢复，供前端加载历史图片/头像）
+            # 返回 图像URL→本地路径 映射 + member_openid→头像路径（启动时从文件恢复，供前端加载历史图片/头像）
             with _image_url_map_lock:
                 _m = dict(_image_url_map)
-            self._send_json({"ok": True, "urls": _m})
+            with _openid_name_lock:
+                _am = dict(_openid_avatar_map)
+            self._send_json({"ok": True, "urls": _m, "avatars": _am})
         elif path == "/api/download":
             # 视频/文件下载代理：响应头带 Content-Disposition attachment 直接下载，保留原名/扩展名
             _url = query.get("url", [""])[0] if query.get("url") else ""
@@ -1998,9 +2035,13 @@ function renderAtText(t){
 }
 var openidNameMap={};   // member_openid -> 昵称（后端 _store_message 填充，前端查询）
 var imageUrlMap={};     // 图像URL -> 本地路径（后端 image_urls.json 恢复，供加载历史图片/头像）
+var openidAvatarMap={}; // member_openid -> 头像URL/本地路径（供历史消息头像渲染）
 // 从 /api/messages 返回的条目中同步昵称映射
 function syncOpenidNames(msgs){
-  (msgs||[]).forEach(function(m){ if(m.member_openid && m.nickname) openidNameMap[m.member_openid]=m.nickname; });
+  (msgs||[]).forEach(function(m){
+    if(m.member_openid && m.nickname) openidNameMap[m.member_openid]=m.nickname;
+    if(m.member_openid && m.avatar && (m.avatar.indexOf('http')===0||m.avatar.indexOf('static/')===0)) openidAvatarMap[m.member_openid]=m.avatar;
+  });
 }
 function debouncedLoad(){ clearTimeout(timer); timer=setTimeout(load,300); }
 function debouncedLoadGroups(){ clearTimeout(gTimer); gTimer=setTimeout(loadGroups,300); }
@@ -2037,7 +2078,7 @@ async function showApp(){
   document.getElementById('auth').style.display='none';
   const app=document.getElementById('app'); app.style.display='flex';
   // 加载 图像URL→本地路径 映射（历史图片/头像本地化后仍可加载）
-  try{ const ur=await api('/api/image_urls'); if(ur.ok&&ur.urls){ imageUrlMap=ur.urls||{}; } }catch(e){}
+  try{ const ur=await api('/api/image_urls'); if(ur.ok){ if(ur.urls) imageUrlMap=ur.urls||{}; if(ur.avatars) openidAvatarMap=ur.avatars||{}; } }catch(e){}
   restoreDrafts();  // 恢复各群草稿（刷新页面也保留）
   await loadGroups(true);
   // 默认自动选择第一个有消息的群
@@ -2172,12 +2213,24 @@ function imgSrc(u,localPath){
   return u;
 }
 function imgFail(el){
+  // 直接加载失败 → 若尚未走代理，则经 /api/image_proxy 后端下载内联返回（绕过防盗链/失效签名）
+  if(el.dataset.f==='proxy'){ el.dataset.f='dead'; el.onerror=null; el.src=el.dataset.fb||DEFAULT_AVATAR; return; }
   if(el.dataset.f) return;
-  el.dataset.f='1'; el.onerror=null; el.src=el.dataset.fb;
+  el.dataset.f='proxy'; el.onerror=null;
+  var src=el.dataset.src||el.src;
+  if(src && src.indexOf('/api/')===0){ el.dataset.f='dead'; el.onerror=null; el.src=el.dataset.fb||DEFAULT_AVATAR; return; }
+  el.dataset.src=src;
+  el.src='/api/image_proxy?sid='+encodeURIComponent(sid)+'&url='+encodeURIComponent(src);
 }
 function avatarFail(el){
+  // 头像加载失败 → 回退默认占位（本地路径已失效则走代理再回退默认）
+  if(el.dataset.f==='proxy'){ el.dataset.f='dead'; el.onerror=null; el.src=el.dataset.fb||DEFAULT_AVATAR; return; }
   if(el.dataset.f) return;
-  el.dataset.f='1'; el.onerror=null; el.src=el.dataset.fb||DEFAULT_AVATAR;
+  el.dataset.f='proxy'; el.onerror=null;
+  var src=el.dataset.src||el.src;
+  if(src && (src.indexOf('/api/')===0 || src.indexOf('data:')===0)){ el.dataset.f='dead'; el.onerror=null; el.src=el.dataset.fb||DEFAULT_AVATAR; return; }
+  el.dataset.src=src;
+  el.src='/api/image_proxy?sid='+encodeURIComponent(sid)+'&url='+encodeURIComponent(src);
 }
 // 下载链接：经 /api/download 代理，响应头带 Content-Disposition attachment 直接下载，保留原名/扩展名
 function downloadSrc(url, name){
@@ -2292,11 +2345,12 @@ function renderMsg(m){
     : '<button class="btn" disabled title="'+(m.is_bot?'不能@机器人自己':(!m.member_openid?'缺少完整 member_openid，无法@':'缺少真实 OpenID，无法@'))+'">@</button>';
   const mRec=mid?muteInfo[mid]:null;
   const initMuteBadge=(mRec && mRec.remaining>0)?'<span class="mute-badge">🔇 禁言中 '+mRec.remaining+'s</span>':'';
-  const avt=m.avatar||DEFAULT_AVATAR;
+  // 头像：消息自带 avatar 优先；历史消息缺 avatar 时用 openidAvatarMap（member_openid -> 缓存路径）
+  const avt0=m.avatar||(m.member_openid?openidAvatarMap[m.member_openid]:'')||DEFAULT_AVATAR;
   // 本地缓存头像路径经 /api/image 渲染；远程/占位/机器人图直接 src；data: 直接用
-  const avtSrc=(avt&&!avt.startsWith('http')&&!avt.startsWith('data:')&&avt!==DEFAULT_AVATAR&&avt!==GROUP_AVATAR)
-    ? ('/api/image?sid='+encodeURIComponent(sid)+'&p='+encodeURIComponent(avt))
-    : avt;
+  const avtSrc=(avt0&&!avt0.startsWith('http')&&!avt0.startsWith('data:')&&avt0!==DEFAULT_AVATAR&&avt0!==GROUP_AVATAR)
+    ? ('/api/image?sid='+encodeURIComponent(sid)+'&p='+encodeURIComponent(avt0))
+    : avt0;
   const isBot=m.is_bot;
   return '<div class="msg '+(isBot?'bot':'member')+(m.recalled?' recalled':'')+'" data-msgid="'+esc(m.msg_id)+'" data-member="'+esc(mid)+'">'+
     '<img class="m-avatar" src="'+esc(avtSrc)+'" data-fb="'+DEFAULT_AVATAR+'" loading="lazy" onerror="avatarFail(this)">'+
