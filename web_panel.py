@@ -557,6 +557,12 @@ def push_bot_message(text: str, group_id: str, group_openid: str = "", nickname:
                 _media_type, _media_url = "video", _m_video.group(1).strip()
             elif _m_record:
                 _media_type, _media_url = "voice", _m_record.group(1).strip()
+        # 去掉 file:// 前缀，存干净的绝对/相对路径，前端经 /api/image 展示（避免裂图）
+        for _i in range(2):
+            if _media_url.startswith("file:///"):
+                _media_url = _media_url[len("file:///"):]
+            if _media_file.startswith("file:///"):
+                _media_file = _media_file[len("file:///"):]
         # 去掉 CQ 码，保留纯文本（媒体单独存字段）
         _clean = _re.sub(r'\[CQ:[^\]]+\]', '', _txt).strip()
         onebot = {
@@ -1845,6 +1851,10 @@ body{background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,Segoe UI,M
 .sendbar{display:flex;gap:10px;align-items:center;padding:12px 16px;border-top:1px solid var(--border);background:var(--card)}
 .sendbar input[type=text]{flex:1;min-width:160px;background:var(--bg);border:1px solid var(--border);color:var(--fg);padding:10px 12px;border-radius:8px;font-size:14px}
 .sendbar input[type=text]:focus{outline:none;border-color:var(--accent)}
+.img-preview-item{position:relative;display:inline-block;margin-right:4px}
+.img-preview-item img{display:block;height:40px;border-radius:6px;border:1px solid var(--border);background:var(--card2)}
+.img-preview-del{position:absolute;top:-6px;right:-6px;width:18px;height:18px;border-radius:50%;border:1px solid var(--red);background:var(--bg);color:var(--red);font-size:11px;line-height:14px;padding:0;cursor:pointer}
+.img-preview-del:hover{background:var(--red);color:#fff}
 button{background:var(--card2);border:1px solid var(--border);color:var(--fg);padding:7px 12px;border-radius:8px;cursor:pointer;font-size:13px}
 button:hover{border-color:var(--accent);color:var(--accent)}
 .btn-red{color:var(--red);border-color:var(--red)}
@@ -1919,7 +1929,7 @@ input,select{font-family:inherit}
     <div class="sendbar">
       <button class="btn" id="btnPasteImg" title="粘贴图片发送（Ctrl+V）" onclick="pickImage()">🖼️ 粘贴</button>
       <input type="file" id="fileImg" accept="image/*" style="display:none" onchange="fileToSendImage(this)">
-      <span id="imgPreview" style="display:none;cursor:pointer" title="点击移除已粘贴图片" onclick="clearImgPreview()"><img style="height:34px;border-radius:6px;border:1px solid var(--border)"></span>
+      <span id="imgPreviews" style="display:inline-flex;align-items:center;gap:6px;margin-right:6px"></span>
       <input type="text" id="sendText" placeholder="发送到当前群..." oninput="saveDraft()" onkeydown="if(event.key==='Enter')doSend()">
       <button class="btn-green" onclick="doSend()">发送</button>
       <span id="sendMsg"></span>
@@ -1968,42 +1978,77 @@ function closeLightbox(){
 document.addEventListener('keydown', function(ev){
   if(ev.key==='Escape'){ closeLightbox(); }
 });
-var pendingImage=null;       // 待发送图片：{dataUrl, filename} 粘贴/选择暂存，发送时随文本一起发
-// 全局粘贴事件：Ctrl+V 带图片时捕获为待发送图
+var pendingImages=[];   // 待发送图片数组：[{dataUrl, filename, id}] 粘贴/选择暂存，发送时一起上传
+var pendingImgSeq=0;    // 图片 id 递增，用于预览删除
+// 全局粘贴事件：Ctrl+V 带图片时捕获全部文件，存入数组（支持多图）
 document.addEventListener('paste', function(ev){
   var items=ev.clipboardData && ev.clipboardData.items;
-  if(!items) return;
-  for(var i=0;i<items.length;i++){
-    var it=items[i];
-    if(it.type && it.type.indexOf('image')===0){
-      var blob=it.getAsFile();
-      if(!blob) continue;
-      ev.preventDefault();
-      var reader=new FileReader();
-      reader.onload=function(){ setPendingImage(reader.result, (blob.name||'clipboard.png')); };
-      reader.readAsDataURL(blob);
-      break;
+  var files=ev.clipboardData && ev.clipboardData.files;
+  if(!items && !files) return;
+  var added=false;
+  // 优先遍历 files（一次多张）；其次 items
+  var blobs=[];
+  if(files && files.length){
+    for(var f=0; f<files.length; f++){
+      if(files[f].type && files[f].type.indexOf('image')===0){
+        blobs.push({file: files[f], name: files[f].name||('clipboard_'+(f+1)+'.png')});
+      }
+    }
+  } else {
+    for(var i=0;i<items.length;i++){
+      var it=items[i];
+      if(it.type && it.type.indexOf('image')===0){
+        var b=it.getAsFile();
+        if(b) blobs.push({file: b, name: b.name||('clipboard_'+(blobs.length+1)+'.png')});
+      }
     }
   }
+  if(!blobs.length) return;
+  ev.preventDefault();
+  for(var j=0;j<blobs.length;j++){
+    (function(blob){
+      var rid=++pendingImgSeq;
+      var reader=new FileReader();
+      reader.onload=function(){ addPendingImage(reader.result, blob.name, rid); };
+      reader.readAsDataURL(blob.file);
+    })(blobs[j]);
+  }
 });
-function setPendingImage(dataUrl, fname){
-  pendingImage={dataUrl:dataUrl, filename:fname||'image.png'};
-  var p=document.getElementById('imgPreview');
-  p.style.display='inline-flex'; p.title='点击移除已粘贴图片';
-  p.querySelector('img').src=dataUrl;
+function addPendingImage(dataUrl, fname, id){
+  pendingImages.push({dataUrl:dataUrl, filename:fname||'image.png', id:id});
+  renderImgPreviews();
 }
-function clearImgPreview(){
-  pendingImage=null;
-  var p=document.getElementById('imgPreview');
-  p.style.display='none'; p.querySelector('img').src='';
+function removePendingImage(id){
+  pendingImages=pendingImages.filter(function(im){ return im.id!==id; });
+  renderImgPreviews();
+}
+function renderImgPreviews(){
+  var box=document.getElementById('imgPreviews');
+  if(!box) return;
+  if(!pendingImages.length){ box.innerHTML=''; return; }
+  box.innerHTML=pendingImages.map(function(im){
+    return '<span class="img-preview-item" data-id="'+im.id+'">'+
+      '<img src="'+esc(im.dataUrl)+'" style="height:40px;border-radius:6px;border:1px solid var(--border)">'+
+      '<button class="img-preview-del" title="移除" onclick="removePendingImage('+im.id+')">✕</button></span>';
+  }).join('');
+}
+function clearImgPreviews(){
+  pendingImages=[];
+  pendingImgSeq=0;
+  renderImgPreviews();
 }
 function pickImage(){ document.getElementById('fileImg').click(); }
 function fileToSendImage(input){
-  var f=input.files && input.files[0];
-  if(!f) return;
-  var reader=new FileReader();
-  reader.onload=function(){ setPendingImage(reader.result, f.name||'image.png'); };
-  reader.readAsDataURL(f);
+  var files=input.files||[];
+  if(!files.length) return;
+  for(var f=0; f<files.length; f++){
+    (function(file){
+      var rid=++pendingImgSeq;
+      var reader=new FileReader();
+      reader.onload=function(){ addPendingImage(reader.result, file.name||('image_'+(f+1)+'.png'), rid); };
+      reader.readAsDataURL(file);
+    })(files[f]);
+  }
   input.value='';
 }
 var currentGroup='';          // 当前查看的群 group_id（数字假群号）
@@ -2555,21 +2600,26 @@ async function doSend(){
     let clean=text;
     for(let i=0;i<labels.length;i++){ clean=clean.split(labels[i]).join(''); }
     clean=clean.replace(/^\\s+|\\s+$/g,'');
-    if(!clean && !pendingImage){ msg.textContent='请输入发送内容或粘贴图片（可先@人再输入文字）'; msg.style.color='var(--red)'; return; }
+    if(!clean && !pendingImages.length){ msg.textContent='请输入发送内容或粘贴图片（可先@人再输入文字）'; msg.style.color='var(--red)'; return; }
     const goid=currentGroupOpenid||currentGroup;
-    // ===== 有粘贴/选择图片：先发图片，再发文字（如有）=====
-    if(pendingImage){
-      // 图片经 /api/send_image 保存到临时文件并走统一出口发送
-      const ir=await api('/api/send_image',{method:'POST',body:JSON.stringify({group_openid:goid, image: pendingImage.dataUrl, filename: pendingImage.filename, at_openids:atOids})});
-      if(ir && ir.ok){
-        msg.textContent='已发送图片'+(ir.timed_out?'（响应超时）':'到当前群');
-        msg.style.color='var(--green)';
-      } else {
-        msg.textContent=(ir&&ir.error)||'图片发送失败';
-        msg.style.color='var(--red)';
-        if(ir && ir.error && ir.error.indexOf('40034105')>=0){ alert('该群未开启机器人主动发言权限，无法发送图片。'); }
+    // ===== 有粘贴/选择图片：先发所有图片（一起上传），再发文字（如有）=====
+    if(pendingImages.length){
+      // 逐张经 /api/send_image 保存临时文件并走统一出口发送；有一张失败则提示并跳过（其余继续）
+      var imgOk=0, imgFailCnt=0;
+      for(var pi=0; pi<pendingImages.length; pi++){
+        const im=pendingImages[pi];
+        try{
+          const ir=await api('/api/send_image',{method:'POST',body:JSON.stringify({group_openid:goid, image: im.dataUrl, filename: im.filename, at_openids:atOids})});
+          if(ir && ir.ok){ imgOk++; }
+          else{ imgFailCnt++; if(ir && ir.error && ir.error.indexOf('40034105')>=0){ msg.textContent='该群未开启机器人主动发言权限，无法发送图片。'; msg.style.color='var(--red)'; } }
+        }catch(e){ imgFailCnt++; }
       }
-      clearImgPreview();  // 清掉已粘贴图片（发送或失败都清）
+      var imgText='';
+      if(imgOk>0){ imgText='已发送 '+imgOk+' 张图片'; } else { imgText='图片发送失败'; }
+      if(imgFailCnt>0){ imgText+='，'+imgFailCnt+' 张失败'; }
+      msg.textContent=imgText;
+      msg.style.color=imgOk?'var(--green)':'var(--red)';
+      clearImgPreviews();  // 发送后清空当前群图片列表（不影响其他群草稿）
       if(!clean){ /* 纯图片无文字 */ forceScrollNext=Date.now(); load(); if(btn){ btn.disabled=false; btn.textContent=origBtn; } sending=false; return; }
       // 有文字：继续发文字
     }
