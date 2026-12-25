@@ -67,6 +67,7 @@ LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "log
 AVATAR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "avatars")  # 头像本地缓存目录
 IMAGE_URL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "image_urls.json")  # 图像URL→本地路径映射持久化文件
 RECALLED_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "recalled.json")  # 撤回状态持久化文件（msg_id -> true，重启/刷新后仍是已撤回）
+AVATAR_MAP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "avatars.json")  # member_openid -> 头像路径 持久化文件（重启后仍能显示历史头像）
 
 # 头像缓存：url-hash -> 本地文件路径（避免重复下载；下载失败/过期回退默认头像）
 _avatar_cache = {}
@@ -95,6 +96,36 @@ def _load_recalled_file():
     except Exception as _e:
         print(f"[中控台] ⚠️ 读取 recalled.json 失败: {_e}")
     return _recalled_ids
+
+
+def _load_avatar_map_file():
+    """启动时读取 data/avatars.json，恢复 member_openid -> 头像路径（重启后历史头像仍显示）。"""
+    global _openid_avatar_map
+    try:
+        if os.path.exists(AVATAR_MAP_FILE):
+            with open(AVATAR_MAP_FILE, "r", encoding="utf-8") as _f:
+                _data = json.load(_f)
+            if isinstance(_data, dict):
+                with _openid_name_lock:
+                    _openid_avatar_map = {str(k): str(v) for k, v in _data.items()}
+            print(f"[中控台] 📂 已从 avatars.json 恢复 {len(_openid_avatar_map)} 个成员头像映射")
+    except Exception as _e:
+        print(f"[中控台] ⚠️ 读取 avatars.json 失败: {_e}")
+    return _openid_avatar_map
+
+
+def _persist_avatar_map_file():
+    """把 member_openid -> 头像路径 写入 data/avatars.json（worker 线程内，不阻塞主线程）。"""
+    try:
+        _dir = os.path.dirname(AVATAR_MAP_FILE)
+        if not os.path.isdir(_dir):
+            os.makedirs(_dir, exist_ok=True)
+        with _openid_name_lock:
+            _data = dict(_openid_avatar_map)
+        with open(AVATAR_MAP_FILE, "w", encoding="utf-8") as _f:
+            json.dump(_data, _f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
 
 
 def _persist_recalled_file():
@@ -142,48 +173,61 @@ def _save_image_url_mapping(url: str, local_path: str):
             pass
 
 
-def _cache_avatar(avatar_url: str) -> str:
-    """把群友头像 author.avatar 异步下载到本地 static/avatars/ 缓存，返回本地路径。
-    下载失败/链接过期 → 返回 ""（前端回退默认头像，绝不裸用临时 URI）。
-    用哈希命名，相同头像不重复下载；本地已存在直接复用。"""
+def _cache_avatar(avatar_url: str, member_openid: str = "") -> str:
+    """把群友头像 author.avatar 下载到本地 static/avatars/ 缓存，返回本地路径。
+    - 文件名用 安全化后的 member_openid（仅字母数字下划线），形如 static/avatars/{openid}.{ext}
+    - 带浏览器 UA + Referer（QQ 头像域名），下载失败重试2次并打日志，失败回退默认头像
+    """
     if not avatar_url or not str(avatar_url).startswith(("http://", "https://")):
         return ""
-    import hashlib
+    import re as _re
     try:
-        _key = hashlib.md5(avatar_url.encode("utf-8")).hexdigest()
-        with _avatar_cache_lock:
-            _cached = _avatar_cache.get(_key)
-        if _cached and os.path.exists(_cached):
-            return _cached
+        _safe = _re.sub(r'[^A-Za-z0-9_]', '_', str(member_openid or "")).strip('_') or "unknown"
         _ext = os.path.splitext(avatar_url.split("?")[0])[1].lower()
         if _ext not in (".jpg", ".jpeg", ".png", ".gif", ".webp"):
             _ext = ".png"
         os.makedirs(AVATAR_DIR, exist_ok=True)
-        _dst = os.path.join(AVATAR_DIR, _key + _ext)
-        if os.path.exists(_dst):
+        _dst = os.path.join(AVATAR_DIR, _safe + _ext)
+        # 本地已有该 openid 的头像文件 → 直接复用（无需再下载）
+        if os.path.exists(_dst) and os.path.getsize(_dst) > 128:
             with _avatar_cache_lock:
-                _avatar_cache[_key] = _dst
+                _avatar_cache[_safe] = _dst
             return _dst
-        # 异步下载（worker 线程内，不阻塞主事件循环）；失败回退默认，不抛
+        # 下载（带 UA + Referer，重试2次，失败打日志不静默吞）
         _buf = None
-        try:
-            import urllib.request
-            _req = urllib.request.Request(avatar_url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(_req, timeout=6) as _resp:
-                _buf = _resp.read()
-        except Exception:
-            return ""
-        if not _buf or len(_buf) < 128:  # 空/太小视为无效
+        _last_err = ""
+        for _attempt in range(1, 3):
+            try:
+                import urllib.request
+                _req = urllib.request.Request(avatar_url, headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+                    "Referer": "https://bot.q.qq.com/",
+                })
+                with urllib.request.urlopen(_req, timeout=8) as _resp:
+                    _buf = _resp.read()
+                    _last_err = f"HTTP {_resp.status}"
+                break
+            except Exception as _e:
+                _last_err = f"{type(_e).__name__}: {_e}"
+            if _attempt < 2:
+                import time as _t
+                _t.sleep(1)
+        if _buf is None or len(_buf) < 128:  # 空/太小视为无效
+            print(f"[中控台] ⚠️ 头像下载失败: {_last_err} url={str(avatar_url)[:80]!r}")
             return ""
         try:
             with open(_dst, "wb") as _f:
                 _f.write(_buf)
-        except Exception:
+        except Exception as _e:
+            print(f"[中控台] ⚠️ 头像保存失败: {_e}")
             return ""
         with _avatar_cache_lock:
-            _avatar_cache[_key] = _dst
+            _avatar_cache[_safe] = _dst
+        print(f"[中控台] 🖼️ 头像已缓存: {_safe}{_ext}")
         return _dst
-    except Exception:
+    except Exception as _e:
+        print(f"[中控台] ⚠️ 头像缓存异常: {_e}")
+        return ""
         return ""
 
 
@@ -824,14 +868,18 @@ def _store_message(onebot: dict):
             # 机器人头像：config BOT_AVATAR 或默认本地图
             _avatar_local = _avatar_src if _avatar_src.startswith(("http://", "https://", "/api/", "data:")) else (_get_bot_avatar() or "")
         else:
-            _avatar_local = _cache_avatar(_avatar_src) or _avatar_src  # 群友头像本地缓存
+            _avatar_local = _cache_avatar(_avatar_src, _mid_open) or _avatar_src  # 群友头像本地缓存
         # 写入头像URL→本地路径到 image_urls.json（供网页加载；远程URL无效则记原始URL让前端回退默认）
         if _avatar_src and (_avatar_local or True):
             _save_image_url_mapping(_avatar_src, _avatar_local)
         # 记录 member_openid -> 头像本地路径，供前端渲染历史消息头像（无 avatar 字段时也能用）
-        if _mid_open and _avatar_local and _avatar_local.startswith(("http://", "/api/", "data:", "static/")):
+        if _mid_open and _avatar_local:
             with _openid_name_lock:
-                _openid_avatar_map.setdefault(_mid_open, _avatar_local)
+                _openid_avatar_map[_mid_open] = _avatar_local
+            try:
+                _persist_avatar_map_file()  # 写 data/avatars.json，重启后历史头像仍显示
+            except Exception:
+                pass
         # 写入用户/机器人图片URL→本地路径到 image_urls.json（images 与 local_paths 按序配对）
         for _ui, _u in enumerate(images[:6]):
             _l = local_paths[_ui] if _ui < len(local_paths) else ""
