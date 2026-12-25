@@ -1056,11 +1056,16 @@ def do_recall(group_id: str, msg_id: str, admin: str = ""):
         return False, "无法解析群 OpenID", {}
     if _recall_fn is None:
         return False, "撤回回调未注册", {}
-    # _run_coro 返回 (ok, err, meta)；兼容旧 (ok, err) 或裸 bool
+    # _run_coro 返回 (ok, err, meta) 或 ((ok, err), "", {})（内层是回调返回值）；兼容旧 (ok, err) 或裸 bool
     _r = _run_coro(_recall_fn(goid, msg_id, admin))
     _meta = {}
     if isinstance(_r, tuple):
-        _ok = bool(_r[0])
+        _ok = _r[0]
+        # 若 _r[0] 本身是 (ok, err) 元组（delete_official_group_message 返回），需解包取 bool
+        if isinstance(_ok, tuple):
+            _ok = bool(_ok[0]) if len(_ok) >= 1 else False
+        else:
+            _ok = bool(_ok)
         _err = _r[1] if len(_r) >= 2 else ""
         if len(_r) >= 3 and isinstance(_r[2], dict):
             _meta = _r[2]
@@ -2347,6 +2352,11 @@ async function recall(btn){
       const msgEl=btn.closest('.msg');
       if(msgEl) msgEl.classList.add('recalled');
       btn.parentElement.innerHTML='<span class="rec-tag">[已撤回]</span>';
+    }
+    else if(r.timed_out){
+      // 后端超时：不能标已撤回，提示未知并建议稍后刷新确认（不重复误标）
+      btn.parentElement.insertAdjacentHTML('beforeend','<span class="rec-tag" style="color:#d29922">[撤回结果未知，请稍后刷新确认]</span>');
+      setTimeout(function(){ btn.parentElement.querySelector('.rec-tag') && btn.parentElement.querySelector('.rec-tag').remove(); }, 4000);
     }
     else alert('撤回失败：'+(r.error||'未知'));
   } finally {
