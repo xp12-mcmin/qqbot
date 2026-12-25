@@ -18910,11 +18910,11 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
                             _sent_img_msg_id = _提取官方消息id(resp_body)
                             return (True, _sent_img_msg_id, _最终发送文本, _气囊拦截)
                         _last_err = f"HTTP {resp.status} {resp_body[:200]}"
-                        # 去重/过期/无权限等确定性错误 → 不重试
+                        # 去重/过期/无权限等确定性错误 → 不重试；同时透传官方错误码/原因
                         if any(k in _last_err for k in ("40054005", "40034005", "40034024",
                                                         "40034105", "40034128", "40034026")):
                             print(f"[官方适配] 🚫 发送图片不可重试错误: {_last_err}")
-                            return False
+                            return (False, _提取官方错误(resp_body, resp.status), _最终发送文本, _气囊拦截)
                         print(f"[官方适配] ⚠️ 发送图片失败(第{_try}次): {_last_err}")
             except _asio_img.TimeoutError:
                 _last_err = f"Timeout({_to}s)"
@@ -19002,7 +19002,7 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
                         return (True, _sent_vc_msg_id, _最终发送文本, _气囊拦截)
                     else:
                         print(f"[官方适配] ❌ 发送语音失败: HTTP {resp.status} - {resp_body[:300]}")
-                        return False
+                        return (False, _提取官方错误(resp_body, resp.status), _最终发送文本, _气囊拦截)
         except asyncio.TimeoutError:
             print(f"[官方适配] ⏱️ 发送语音超时（10s），url={url}")
             return False
@@ -19178,7 +19178,8 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
                         return (True, _sent_msg_id, _最终发送文本, _气囊拦截)
                     else:
                         print(f"[官方适配] ❌ 发送文本失败: HTTP {resp.status} - {resp_body[:300]}")
-                        return (False, "", _最终发送文本, _气囊拦截)
+                        # 解析官方错误码+message，返回给前端显示具体原因（40034105/40062003/40103004等）
+                        return (False, _提取官方错误(resp_body, resp.status), _最终发送文本, _气囊拦截)
         except asyncio.TimeoutError as _te:
             _last_err = f"超时({_te.__class__.__name__})"
             print(f"[官方适配] ⏱️ 发送文本超时（total=30s），url={url}（第{_try}/{_max_tries}次）")

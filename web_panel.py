@@ -2082,6 +2082,20 @@ var openidNameMap={};   // member_openid -> 昵称（后端 _store_message 填�
 var imageUrlMap={};     // 图像URL -> 本地路径（后端 image_urls.json 恢复，供加载历史图片/头像）
 var openidAvatarMap={}; // member_openid -> 头像URL/本地路径（供历史消息头像渲染）
 // 从 /api/messages 返回的条目中同步昵称映射
+function mapErrorToMessage(err){
+  if(!err) return '发送失败';
+  var s=String(err);
+  // 常见官方错误码 → 明确提示
+  if(s.indexOf('40034105')>=0) return '该群未开启机器人主动发言权限，请群主在机器人资料卡中开启"主动在群聊内发言"开关';
+  if(s.indexOf('40062003')>=0) return '操作失败：接口内部错误(40062003)，请稍后重试';
+  if(s.indexOf('40103004')>=0) return '不能操作该成员（目标为管理员/群主/机器人）';
+  if(s.indexOf('40034005')>=0) return '消息发送过于频繁，请稍后重试';
+  if(s.indexOf('40054005')>=0) return '该消息已被去重，请勿重复发送';
+  if(s.indexOf('40034128')>=0) return '消息发送失败(40034128)，请稍后重试';
+  if(s.indexOf('40034024')>=0) return '消息发送失败(40034024)，请稍后重试';
+  // 其它：原样返回（含 code + message）
+  return s;
+}
 function syncOpenidNames(msgs){
   (msgs||[]).forEach(function(m){
     if(m.member_openid && m.nickname) openidNameMap[m.member_openid]=m.nickname;
@@ -2611,7 +2625,7 @@ async function doSend(){
         try{
           const ir=await api('/api/send_image',{method:'POST',body:JSON.stringify({group_openid:goid, image: im.dataUrl, filename: im.filename, at_openids:atOids})});
           if(ir && ir.ok){ imgOk++; }
-          else{ imgFailCnt++; if(ir && ir.error && ir.error.indexOf('40034105')>=0){ msg.textContent='该群未开启机器人主动发言权限，无法发送图片。'; msg.style.color='var(--red)'; } }
+          else{ imgFailCnt++; if(ir && ir.error){ msg.textContent=mapErrorToMessage(ir.error); msg.style.color='var(--red)'; } }
         }catch(e){ imgFailCnt++; }
       }
       var imgText='';
@@ -2634,13 +2648,12 @@ async function doSend(){
       load();  // 立即刷新当前群消息区，显示机器人新消息
     }
     else{
-      // 群未开启主动发言 40034105 → 明确提示
-      msg.textContent=r.error||'发送失败';
+      // 失败：显示官方具体原因（40034105/40062003/40103004 等映射为明确提示），不显示笼统"发送失败"
+      msg.textContent=mapErrorToMessage(r.error);
       msg.style.color='var(--red)';
-      if(r.error && r.error.indexOf('40034105')>=0){ alert('该群未开启机器人主动发言权限，无法发送。'); }
-      else if(r.timed_out){
+      if(r.timed_out){
         // 超时但未确认发送：保留草稿，仅提示，不重发
-        alert(r.error||'发送超时');
+        alert(mapErrorToMessage(r.error)+'，请稍后刷新确认');
       }
     }
   } finally {
