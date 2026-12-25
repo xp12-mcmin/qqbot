@@ -66,6 +66,7 @@ CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.j
 LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "logs", "group_messages.log")
 AVATAR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "avatars")  # 头像本地缓存目录
 IMAGE_URL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "image_urls.json")  # 图像URL→本地路径映射持久化文件
+RECALLED_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "recalled.json")  # 撤回状态持久化文件（msg_id -> true，重启/刷新后仍是已撤回）
 
 # 头像缓存：url-hash -> 本地文件路径（避免重复下载；下载失败/过期回退默认头像）
 _avatar_cache = {}
@@ -75,6 +76,38 @@ _image_url_map = {}
 _image_url_map_lock = threading.Lock()
 _openid_name_map = {}   # member_openid -> nickname（供前端把 @openid 渲染成 @昵称）
 _openid_name_lock = threading.Lock()
+_recalled_ids = set()   # 已撤回的 msg_id 集合（持久化到 data/recalled.json，重启/刷新后仍为已撤回）
+_recalled_lock = threading.Lock()
+
+
+def _load_recalled_file():
+    """启动时读取 data/recalled.json，恢复已撤回状态（重启/刷新后仍显示已撤回）。"""
+    global _recalled_ids
+    try:
+        if os.path.exists(RECALLED_FILE):
+            with open(RECALLED_FILE, "r", encoding="utf-8") as _f:
+                _data = json.load(_f)
+            if isinstance(_data, list):
+                with _recalled_lock:
+                    _recalled_ids = set(str(x) for x in _data)
+            print(f"[中控台] 📂 已从 recalled.json 恢复 {len(_recalled_ids)} 条已撤回状态")
+    except Exception as _e:
+        print(f"[中控台] ⚠️ 读取 recalled.json 失败: {_e}")
+    return _recalled_ids
+
+
+def _persist_recalled_file():
+    """把已撤回 msg_id 集合写入 data/recalled.json（worker 线程内，不阻塞主线程）。"""
+    try:
+        _dir = os.path.dirname(RECALLED_FILE)
+        if not os.path.isdir(_dir):
+            os.makedirs(_dir, exist_ok=True)
+        with _recalled_lock:
+            _data = sorted(_recalled_ids)
+        with open(RECALLED_FILE, "w", encoding="utf-8") as _f:
+            json.dump(_data, _f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
 
 
 def _load_image_url_file():
@@ -810,7 +843,7 @@ def _store_message(onebot: dict):
             "videos": videos[:3],
             "files": files[:6],
             "msg_id": _seq_id,
-            "recalled": False,
+            "recalled": (_seq_id in _recalled_ids),
             "intercepted": bool(onebot.get("_bot_intercepted") or False),
             "forwards": forwards,
         }
@@ -1061,22 +1094,31 @@ def do_recall(group_id: str, msg_id: str, admin: str = ""):
     _meta = {}
     if isinstance(_r, tuple):
         _ok = _r[0]
-        # 若 _r[0] 本身是 (ok, err) 元组（delete_official_group_message 返回），需解包取 bool
+        _err = _r[1] if len(_r) >= 2 else ""
+        # 若 _r[0] 本身是 (ok, err) 元组（delete_official_group_message 返回），需先取出内层 bool 与错误
         if isinstance(_ok, tuple):
-            _ok = bool(_ok[0]) if len(_ok) >= 1 else False
+            _inner = _ok
+            _ok = bool(_inner[0]) if len(_inner) >= 1 else False
+            if len(_inner) >= 2 and not _err:
+                _err = _inner[1]
         else:
             _ok = bool(_ok)
-        _err = _r[1] if len(_r) >= 2 else ""
         if len(_r) >= 3 and isinstance(_r[2], dict):
             _meta = _r[2]
     else:
         _ok, _err = bool(_r), ""
-    # 撤回成功 → 同步把缓存里该条消息标记为“已撤回”，刷新后仍保持灰显
+    # 撤回成功 → 同步把缓存里该条消息标记为“已撤回”，刷新后仍保持灰显；并持久化撤回状态
     if _ok and msg_id:
         with _lock:
             for _m in _msgs:
                 if _m.get("msg_id") == msg_id:
                     _m["recalled"] = True
+        with _recalled_lock:
+            _recalled_ids.add(str(msg_id))
+        try:
+            _persist_recalled_file()  # 写 data/recalled.json，重启/刷新后仍为已撤回
+        except Exception:
+            pass
     return _ok, _err, _meta
 
 
@@ -1644,6 +1686,11 @@ def start(loop=None, recall_fn=None, send_fn=None, group_openid_resolver=None, m
     # 启动时从 image_urls.json 恢复图像URL→本地路径映射（重启后网页仍能加载历史图片/头像）
     try:
         _load_image_url_file()
+    except Exception:
+        pass
+    # 启动时从 recalled.json 恢复已撤回状态（重启/刷新后仍显示已撤回）
+    try:
+        _load_recalled_file()
     except Exception:
         pass
     # 启动时从 group_messages.log 恢复历史消息到内存缓存（重启后网页历史不丢）
@@ -2351,7 +2398,8 @@ async function recall(btn){
     if(r.ok){
       const msgEl=btn.closest('.msg');
       if(msgEl) msgEl.classList.add('recalled');
-      btn.parentElement.innerHTML='<span class="rec-tag">[已撤回]</span>';
+      // 后端明确成功（含 40064010 已撤回幂等）→ 标记已撤回并禁用/隐藏撤回按钮
+      btn.parentElement.innerHTML='<span class="rec-tag">'+(r.error&&r.error.indexOf('该消息已撤回')>=0?'[该消息已撤回]':'[已撤回]')+'</span>';
     }
     else if(r.timed_out){
       // 后端超时：不能标已撤回，提示未知并建议稍后刷新确认（不重复误标）

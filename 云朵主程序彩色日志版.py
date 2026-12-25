@@ -17914,6 +17914,10 @@ async def delete_official_group_message(group_openid: str, message_id: str) -> t
                 if resp.status in (200, 204):
                     print(f"[官方适配] ✅ 群消息撤回成功: {message_id}")
                     return True, None
+                elif "40064010" in resp_body:
+                    # 40064010 = 消息已被本机器人撤回 → 视为「已撤回（幂等成功）」，不重试、不当严重错误
+                    print(f"[官方适配] ⏭️ 消息已被本机器人撤回（40064010），视为已撤回成功: {message_id}")
+                    return True, "该消息已撤回"
                 else:
                     print(f"[官方适配] ❌ 群消息撤回失败: HTTP {resp.status} - {resp_body[:300]}")
                     return False, f"HTTP {resp.status} {resp_body[:300]}"
