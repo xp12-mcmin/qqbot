@@ -401,7 +401,19 @@ async def _scan_group(group_openid: str):
                 continue
             remote.add(mid)
 
+        # ===== 二次确认前先核对完整 openid：打印接口返回的完整 members 列表与本地 openid 供核对 =====
+        try:
+            print(f"[禁言监控] 🔍 接口 members({len(remote)}个): {[m[:12] for m in sorted(remote)][:12]}")
+            print(f"[禁言监控] 🔍 本地 openid({len(local)}个): {[m[:12] for m in sorted(local.keys())][:12]}")
+        except Exception:
+            pass
+
         for mid, rec in local.items():
+            # 防呆：本地记录若被截断（<32位），无法与接口完整 openid 匹配，直接清理避免误判"已解禁"
+            if len(str(mid)) < 32:
+                clear_mute(group_openid, mid)
+                print(f"[禁言监控] 🧹 清理截断 openid 本地记录: {str(mid)[:16]!r}")
+                continue
             local_until = _parse_rfc3339(rec.get("mute_until"))
             if not local_until:
                 clear_mute(group_openid, mid)
@@ -416,14 +428,15 @@ async def _scan_group(group_openid: str):
             if grace and now < grace:
                 print(f"[禁言监控] 🛡️ {rec.get('username', mid[:12])} 处于保护期，跳过巡检")
                 continue
-            # ③ 接口里有 → 正常，清除疑似标记
+            # ③ 接口里有完整 openid → 正常，清除疑似标记
             if mid in remote:
                 if rec.get("suspect_since"):
                     with _LOCK:
                         if str(group_openid) in _DATA and mid in _DATA[str(group_openid)]:
                             _DATA[str(group_openid)][mid]["suspect_since"] = ""
                 continue
-            # ④ 接口无 → 二次确认（明确日志：记录存在但接口已解禁）
+            # ④ 接口无该完整 openid → 二次确认（明确日志：记录存在但接口已解禁）
+            #    注意：这里比对的是完整 member_openid，本地记录若被截断将无法与接口匹配，需先清理
             print(f"[禁言监控] 🔍 记录存在但接口查询已解禁: {rec.get('username', mid[:12])} "
                   f"mute_until={_dt_to_rfc3339(local_until)}（等待二次确认后补刀）")
             suspect = _parse_rfc3339(rec.get("suspect_since"))
