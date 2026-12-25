@@ -5829,6 +5829,13 @@ class MessageHandler:
         # _spam_strikes: {group_id: {user_id: 次数}}                 触发等级
         self._spam_ts = {}
         self._spam_strikes = {}
+        # ===== 防刷屏处罚去重/冷却（防止双向刷屏）=====
+        # _spam_cooldown: { (group_openid, member_openid): {type: 到期时间戳} }
+        #   type: "mute" 禁言冷却60s（冷却内不重复禁言/不发提示）；"warn" 警告去重（同事件只发1条）
+        self._spam_cooldown = {}
+        self._spam_cooldown_lock = threading.Lock()
+        # 机器人自己发出的处罚提示去重：同一惩罚事件只发 1 条，避免连发复读
+        self._spam_sent_hint = {}
         # 定时清理后台任务（防内存撑爆）
         try:
             async def _spam_cleanup_loop():
@@ -8511,6 +8518,22 @@ class MessageHandler:
             if not gid or not uid:
                 return None
 
+            # ===== 机器人自己发的消息：绝不对自己处罚（避免处罚提示回环触发刷屏）=====
+            try:
+                import official_bot_adapter as _oba_self
+                _bot_oid = _oba_self.get_bot_openid_sync()
+                _sender_oid = data.get("_official_user_openid") or ""
+                if _sender_oid and _bot_oid and str(_sender_oid) == str(_bot_oid):
+                    return None
+            except Exception:
+                pass
+            # OneBot 模式：sender.user_id == self_id 即机器人自己
+            try:
+                if data.get("self_id") and str(data.get("self_id")) == str(data.get("user_id", "")):
+                    return None
+            except Exception:
+                pass
+
             # ===== 管理员白名单：直接跳过（AI 管理员 / 默认管理员，含 openid 转换）=====
             _am = getattr(self, 'admin_manager', None)
             if _am is not None:
@@ -8551,15 +8574,8 @@ class MessageHandler:
             if not (freq_hit or rep_hit or at_hit):
                 return None
 
-            # ===== 触发：升级处罚 =====
-            strikes = self._spam_strikes.setdefault(gid, {}).get(uid, 0) + 1
-            self._spam_strikes.setdefault(gid, {})[uid] = strikes
-
-            reason = "刷屏" if (freq_hit or rep_hit) else "@骚扰"
-            print(f"[刷屏检测] 🚨 官方模式 用户{uid} 触发{reason}（第{strikes}次）："
-                  f"频率={len(rec_list)}条/10s 复读={rep_hit} @={at_hit}")
-
-            # ===== 组装处罚动作 =====
+            # ===== 处罚冷却/去重：同一用户同一波刷屏只处罚一次，避免双向刷屏 =====
+            now = time.time()
             group_openid = data.get("_official_group_openid")
             user_openid = data.get("_official_user_openid")
             if not user_openid:
@@ -8568,9 +8584,30 @@ class MessageHandler:
             if not group_openid:
                 _cache = getattr(self, "_official_group_openid_cache", {}) or {}
                 group_openid = _cache.get(gid)
+            _cd_key = (str(group_openid or gid), str(user_openid or uid))
+            with self._spam_cooldown_lock:
+                _cd = self._spam_cooldown.get(_cd_key, {})
+                _mute_until = _cd.get("mute", 0)
+                _warn_until = _cd.get("warn", 0)
+            # 禁言冷却 60s 内：不再重复禁言、不再重复发警告/处罚提示
+            if now < _mute_until:
+                print(f"[刷屏检测] ⏭️ 用户{uid} 禁言冷却中（{int(_mute_until-now)}s 后结束），跳过本次处罚")
+                return None
 
-            # 第 1 次 → 警告
+            # ===== 触发：升级处罚 =====
+            strikes = self._spam_strikes.setdefault(gid, {}).get(uid, 0) + 1
+            self._spam_strikes.setdefault(gid, {})[uid] = strikes
+
+            reason = "刷屏" if (freq_hit or rep_hit) else "@骚扰"
+            # 第 1 次 → 警告（警告去重：10s 内不重复发警告）
             if strikes == 1:
+                if now < _warn_until:
+                    print(f"[刷屏检测] ⏭️ 用户{uid} 警告 10s 去重窗口内，不重复发")
+                    return None
+                with self._spam_cooldown_lock:
+                    self._spam_cooldown.setdefault(_cd_key, {})["warn"] = now + 10
+                print(f"[刷屏检测] 🚨 官方模式 用户{uid} 触发{reason}（第{strikes}次）："
+                      f"频率={len(rec_list)}条/10s 复读={rep_hit} @={at_hit}")
                 warn = (f"[CQ:at,qq={uid}] ⚠️ 检测到{reason}行为，请停止。\n"
                         f"再犯将禁言 1 分钟")
                 return {
@@ -8582,7 +8619,11 @@ class MessageHandler:
                     "user_openid": user_openid,
                     "is_at": cur["is_at"],
                 }
-            # 第 2 次及以上 → 禁言 1 分钟（官方 mute_expire_at）
+            # 第 2 次及以上 → 禁言 1 分钟（官方 mute_expire_at），禁言冷却 60s
+            with self._spam_cooldown_lock:
+                self._spam_cooldown.setdefault(_cd_key, {})["mute"] = now + 60
+            print(f"[刷屏检测] 🚨 官方模式 用户{uid} 触发{reason}（第{strikes}次）："
+                  f"频率={len(rec_list)}条/10s 复读={rep_hit} @={at_hit}")
             return {
                 "action": "spam_mute",
                 "group_id": gid,
@@ -8623,6 +8664,19 @@ class MessageHandler:
                         self._spam_ts[gid].pop(uid, None)
                 if not self._spam_ts[gid]:
                     del self._spam_ts[gid]
+            # ===== 清理处罚冷却/提示去重（过期条目）=====
+            with self._spam_cooldown_lock:
+                for _k in list(self._spam_cooldown.keys()):
+                    _expired = True
+                    for _v in self._spam_cooldown[_k].values():
+                        if now < _v:
+                            _expired = False
+                            break
+                    if _expired:
+                        del self._spam_cooldown[_k]
+                for _k in list(self._spam_sent_hint.keys()):
+                    if now - self._spam_sent_hint[_k] > max_age:
+                        del self._spam_sent_hint[_k]
         except Exception as e:
             print(f"[刷屏检测] 定时清理异常: {e}")
 
@@ -8667,17 +8721,26 @@ class MessageHandler:
     async def _do_official_mute(self, group_openid: str, member_openid: str,
                                 duration: int, gid=None, uid=None):
         """官方禁言（mute_expire_at），带提示
-        走统一重试入口：遇 11703「机器人不是群管理员」等确定性错误立即放弃、不自动重试。"""
+        走统一重试入口：遇 11703「机器人不是群管理员」等确定性错误立即放弃、不自动重试。
+        提示去重：同一 (group_openid, member_openid) 的禁言提示 60s 内只发 1 条，避免连发复读。"""
         try:
             ok = await self._official_mute_with_retry(group_openid, member_openid, duration)
             if ok:
                 print(f"[刷屏检测] 🔨 官方禁言 {uid or member_openid} {duration}s 成功")
-                # 禁言后发提示（异步、静默容错）
+                # 禁言后发提示（异步、静默容错；同一惩罚事件去重，只发 1 条）
                 if gid and uid:
-                    tip = (f"[CQ:at,qq={uid}] 🚫 刷屏/骚扰，已禁言 1 分钟")
-                    await self._send_official_warning(
-                        gid, uid, tip,
-                        group_openid=group_openid, user_openid=member_openid)
+                    _hint_key = ("mute_hint", str(group_openid or ""), str(member_openid or ""))
+                    _now_h = time.time()
+                    with self._spam_cooldown_lock:
+                        _last_hint = self._spam_sent_hint.get(_hint_key, 0)
+                        if _now_h - _last_hint >= 60:
+                            self._spam_sent_hint[_hint_key] = _now_h
+                            tip = (f"[CQ:at,qq={uid}] 🚫 刷屏/骚扰，已禁言 1 分钟")
+                            await self._send_official_warning(
+                                gid, uid, tip,
+                                group_openid=group_openid, user_openid=member_openid)
+                        else:
+                            print(f"[刷屏检测] ⏭️ 该用户禁言提示 60s 内已发过，跳过（去重）")
             else:
                 print(f"[刷屏检测] ❌ 官方禁言失败（无权限或无需重试，已放弃）")
         except Exception as e:
