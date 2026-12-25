@@ -464,6 +464,7 @@ def _parse_log_line(raw):
         member_openid = ""
         msg_id = ""
         sender = ""
+        avatar = ""
         is_bot = False
         intercepted = False
         # 用 key= 前缀识别各字段（兼容旧日志缺字段）
@@ -483,6 +484,8 @@ def _parse_log_line(raw):
                 is_bot = ("bot" in _p[len("发送者类型="):].strip().lower())
             elif _p.startswith("拦截="):
                 intercepted = ("是" in _p[len("拦截="):].strip())
+            elif _p.startswith("头像="):
+                avatar = _p[len("头像="):].strip()
             else:
                 _content_parts.append(_p)
         content = "|".join(_content_parts)
@@ -551,6 +554,7 @@ def _parse_log_line(raw):
             "user_id": uid,
             "member_openid": member_openid,
             "nickname": sender or uid,
+            "avatar": avatar,
             "type": mtype,
             "text": text[:2000],
             "images": images[:6],

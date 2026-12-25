@@ -253,10 +253,10 @@ def _附件类型(_att, _url: str) -> str:
 
 
 def 群消息日志(群号, 发送者: str, 内容, 附件=None, 本地路径=None,
-             group_openid="", member_openid="", msg_id=""):
+             group_openid="", member_openid="", msg_id="", avatar=""):
     """记录一条群消息到 data/logs/group_messages.log。
 
-    格式：时间 | 群号 | 群openid | 发送者 | 成员openid | 消息id | 内容（含完整图片/文件/视频链接）
+    格式：时间 | 群号 | 群openid | 发送者 | 成员openid | 消息id | 头像=... | 内容（含完整图片/文件/视频链接）
     附件：官方模式 attachments 数组（图片/文件/视频的真实链接在这里，不在 content 里）
     本地路径：官方附件本地化后的文件路径（.qq-images/...），一并写入日志，供网页重启恢复时经 /api/image 展示。
     解析不出 url 的富媒体一律降级打印为 [未知附件/表情]。
@@ -321,7 +321,9 @@ def 群消息日志(群号, 发送者: str, 内容, 附件=None, 本地路径=No
         if not _t:
             _t = "（空消息）"
 
-        _群消息logger.info(f"群={群号} | 群openid={group_openid} | 发送者={发送者} | 成员openid={member_openid} | 消息id={msg_id} | 内容={_t}")
+        _群消息logger.info(
+            f"群={群号} | 群openid={group_openid} | 发送者={发送者} | 成员openid={member_openid} "
+            f"| 消息id={msg_id} | 头像={str(avatar or '').strip()} | 内容={_t}")
     except Exception as _e:
         print(f"[logger] 群消息日志写入失败: {_e}")
 

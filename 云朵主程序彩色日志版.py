@@ -9270,7 +9270,8 @@ class MessageHandler:
                                本地路径=data.get("_local_image_paths") or [],
                                group_openid=str(data.get("_official_group_openid") or ""),
                                member_openid=str(data.get("_official_user_openid") or ""),
-                               msg_id=str(data.get("_official_msg_id") or ""))
+                               msg_id=str(data.get("_official_msg_id") or ""),
+                               avatar=data.get("_avatar") or "")
                 except Exception as _e_lg:
                     pass
             
@@ -17111,7 +17112,8 @@ async def handle_message_event(websocket, handler, data, bot_self_id):
                         本地路径=data.get("_local_image_paths") or [],
                         group_openid=str(data.get("_official_group_openid") or ""),
                         member_openid=str(data.get("_official_user_openid") or ""),
-                        msg_id=str(data.get("_official_msg_id") or ""))
+                        msg_id=str(data.get("_official_msg_id") or ""),
+                        avatar=data.get("_avatar") or "")
         except Exception:
             pass
 
@@ -20469,7 +20471,8 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                                                       本地路径=onebot.get("_local_image_paths") or [],
                                                       group_openid=str(onebot.get("_official_group_openid") or ""),
                                                       member_openid=str(onebot.get("_official_user_openid") or ""),
-                                                      msg_id=str(onebot.get("_official_msg_id") or ""))
+                                                      msg_id=str(onebot.get("_official_msg_id") or ""),
+                                                      avatar=onebot.get("_avatar") or "")
                                         except Exception:
                                             pass
                                     except Exception:
@@ -20928,7 +20931,8 @@ async def poll_adapter(handler):
                                                    本地路径=data.get("_local_image_paths") or [],
                                                    group_openid=str(data.get("_official_group_openid") or ""),
                                                    member_openid=str(data.get("_official_user_openid") or ""),
-                                                   msg_id=str(data.get("_official_msg_id") or ""))
+                                                   msg_id=str(data.get("_official_msg_id") or ""),
+                                                   avatar=data.get("_avatar") or "")
                                     except Exception:
                                         pass
                                 except Exception:
