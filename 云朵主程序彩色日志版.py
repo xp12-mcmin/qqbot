@@ -18014,6 +18014,7 @@ async def 发送图文入群欢迎(群openid: str, 新人openid: str,
         _文本 += f"\n\n{附加提示}"
 
     # ---------- 单次发送：有图则图文(msg_type=7)，无图降级纯文本(msg_type=0) ----------
+    # 走统一发送出口，成功后记录到网页中控台（类型/文本/group_openid/真实msgid/发送者=Bot）
     try:
         _token = ensure_token()
         if not _token:
@@ -18025,63 +18026,29 @@ async def 发送图文入群欢迎(群openid: str, 新人openid: str,
             _img = 图片路径
         elif os.path.exists(_默认欢迎图):
             _img = _默认欢迎图
-        # 【调试】确认图片路径选择与是否走图文
         print(f"[入群欢迎] 🎯 图片路径选择: 传入={bool(图片路径)} 默认图存在={os.path.exists(_默认欢迎图)} _img={os.path.basename(_img) if _img else 'None（将纯文本）'}")
 
-        _url = f"https://api.bot.qq.com/v2/groups/{群openid}/messages"
-        _headers = {"Authorization": f"QQBot {_token}", "Content-Type": "application/json"}
-        _payload = None
+        # ===== 带图 → 经统一出口发图文（CQ 码）；无图 → 纯文本 =====
+        _内容 = _文本
         if _img:
-            # ===== 图文：先上传图片拿 file_info，再 msg_type=7 图文发送（失败自动重试3次） =====
-            try:
-                import official_bot_adapter as _oba_w
-                with open(_img, "rb") as _if:
-                    _img_data = _if.read()
-                _img_name = os.path.basename(_img)
-                _file_info = None
-                _up_err = ""
-                for _t in range(1, 4):   # 最多 3 次重试
-                    try:
-                        _file_info = await _oba_w.upload_image_official_group(
-                            群openid, _img_data, _img_name)
-                        if _file_info:
-                            break
-                        _up_err = "返回空 file_info"
-                    except Exception as _e_up:
-                        _up_err = _异常详情(_e_up)
-                    print(f"[入群欢迎] ⏳ 图片上传失败（第{_t}/3次: {_up_err}），2s后重试")
-                    if _t < 3:
-                        await asyncio.sleep(2)
-                if _file_info:
-                    _payload = {
-                        "msg_type": 7,
-                        "media": {"file_info": _file_info},
-                        "content": _文本,
-                    }
-                    print(f"[入群欢迎] 🖼️ 图文欢迎: 已上传图片 {_img_name} ({len(_img_data)} bytes)")
-                else:
-                    print(f"[入群欢迎] ⚠️ 图片上传失败（3次重试后仍失败），降级纯文本")
-            except Exception as _e_img:
-                print(f"[入群欢迎] ⚠️ 图文上传异常，降级纯文本: {_异常详情(_e_img)}")
-        if _payload is None:
-            # ===== 纯文本 =====
-            _payload = {"msg_type": 0, "content": _文本}
-
-        async with _aiohttp.ClientSession() as _sess:
-            async with _sess.post(
-                _url, json=_payload, headers=_headers,
-                timeout=_aiohttp.ClientTimeout(total=30, connect=15, sock_read=30)
-            ) as _resp:
-                _body = await _resp.text()
-                if _resp.status == 200:
-                    print(f"[入群欢迎] ✅ 已发送: 群={str(群openid)[:12]}... 新人={str(新人openid)[:12]}...")
-                    return True
-                # 无主动发言权限 → 一行提示，立刻中断
-                if "40034105" in _body:
-                    print("⚠️ 本群未开启主动发言权限，跳过欢迎")
-                    return False
-                print(f"[入群欢迎] ❌ 发送失败: HTTP {_resp.status} - {_body[:150]}")
-                return False
+            _内容 = f"[CQ:image,file=file:///{os.path.abspath(_img)}] {_文本}"
+        _ok_欢迎 = await send_message_official(
+            _内容, group_openid=群openid, bypass_check=True, no_retry=True)
+        if isinstance(_ok_欢迎, tuple):
+            _ok_flag = bool(_ok_欢迎[0])
+            _ok_err = str(_ok_欢迎[1] or "") if len(_ok_欢迎) >= 2 else ""
+        else:
+            _ok_flag = bool(_ok_欢迎)
+            _ok_err = ""
+        if _ok_flag:
+            print(f"[入群欢迎] ✅ 已发送并记录到中控台: 群={str(群openid)[:12]}... 新人={str(新人openid)[:12]}...")
+            return True
+        # 失败：透出官方错误码/原因
+        if "40034105" in _ok_err:
+            print("⚠️ 本群未开启主动发言权限，跳过欢迎")
+            return False
+        print(f"[入群欢迎] ❌ 发送失败: {_ok_err or str(_ok_欢迎)}")
+        return False
     except asyncio.TimeoutError:
         print("[入群欢迎] ⏱️ 发送超时（30s），跳过")
     except Exception as _e:
