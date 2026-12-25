@@ -2008,7 +2008,15 @@ var lightboxList=[];   // 当前预览的图片 src 数组（支持多图切换�
 var lightboxIdx=0;     // 当前预览索引
 // ===== 图片预览 Lightbox =====
 function lightboxOnBg(ev){ if(ev && ev.target && ev.target.id==='lightbox') closeLightbox(); }
-function openLightbox(srcList, idx){
+function openLightbox(srcList, idx, el){
+  // 支持从 DOM 的 data-list 读取（内联 onclick 无法引用局部变量，必须传元素本身）
+  if(arguments.length>=3 && el){
+    var el2=el; while(el2 && !el2.dataset.list){ el2=el2.parentElement; }
+    if(el2 && el2.dataset.list){ try{ srcList=JSON.parse(el2.dataset.list); }catch(e){} }
+    // 用 data-i 精确取点击的图片序号；无 data-i 再按 src 匹配
+    if(el.dataset && el.dataset.i!=null){ idx=parseInt(el.dataset.i,10)||0; }
+    else if(srcList && srcList.length){ idx=Math.max(0, srcList.indexOf(el.src)); }
+  }
   if(!srcList || !srcList.length) return;
   lightboxList=srcList; lightboxIdx=idx||0;
   renderLightbox();
@@ -2415,7 +2423,8 @@ function renderMsg(m){
   // 缩略图绑定点击事件：点击打开 Lightbox 预览原图；多图可切换
   const imgSrcList=(m.images||[]).map(function(u,i){ return imgSrc(u,local[i]); });
   const imgs=(m.images||[]).map(function(u,i){
-    return '<img src="'+esc(imgSrcList[i])+'" data-full="'+esc(imgSrcList[i])+'" data-fb="'+esc(u)+'" loading="lazy" onerror="imgFail(this)" onclick="openLightbox(imgSrcList, '+i+')" style="cursor:pointer">';
+    // 图片列表存 data-list，点击序号存 data-i；onclick 传 this 从 DOM 读取，避免内联引用局部变量失效
+    return '<img src="'+esc(imgSrcList[i])+'" data-full="'+esc(imgSrcList[i])+'" data-fb="'+esc(u)+'" data-list="'+esc(JSON.stringify(imgSrcList))+'" data-i="'+i+'" loading="lazy" onerror="imgFail(this)" onclick="openLightbox(null,0,this)" style="cursor:pointer">';
   }).join('');
   const recTag=m.recalled?'<span class="rec-tag">[已撤回]</span>':'';
   const icTag=m.intercepted?'<span class="ic-tag">🛡️ 已拦截/已替换</span>':'';
