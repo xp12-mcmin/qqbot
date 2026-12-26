@@ -20550,6 +20550,8 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                 await asyncio.sleep(5)
                 continue
             headers = {"Authorization": f"QQBot {token}"}
+            # 心跳看门狗停止标志：每轮重连重置（finally 里可能早于 async with 执行到）
+            _guard_stop = {"stop": False}
             
             # 校验网关地址：不能为 None/空，否则直接报错（绝不能用 None 去 connect）
             if not gateway_url:
@@ -20614,27 +20616,66 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                 except asyncio.TimeoutError:
                     print(f"[{label}] ⚠️ Identify 响应超时")
                 
-                # 心跳任务
-                async def heartbeat_task(ws, interval):
+                # ===== 心跳任务 + 半开连接看门狗 =====
+                # 原来只发 op=1 从不看 op=11 回包，半开连接（对端已死但本端 TCP 未感知）
+                # 时心跳照样"成功"、接收循环把 30s 超时当正常静默，于是永远发现不了掉线。
+                try:
+                    import ws_guard as _wsg
+                    _guard = _wsg.HeartbeatGuard(heartbeat_interval)
+                except Exception:
+                    _guard = None
+                _guard_stop["stop"] = False
+
+                async def heartbeat_task(ws, interval, _g=_guard):
                     while True:
                         await asyncio.sleep(interval / 1000)
+                        if _guard_stop.get("stop"):
+                            return
+                        if _g is not None and _g.is_stale():
+                            print(f"[{label}] 💔 检测到连接已静默失效（{_g.summary()}），"
+                                  f"主动断开并重连...")
+                            try:
+                                await ws.close()
+                            except Exception:
+                                pass
+                            return
                         try:
                             await ws.send(json.dumps({"op": 1, "d": None}))
-                        except:
-                            break
+                            if _g is not None:
+                                _g.note_sent()
+                        except Exception as _he:
+                            print(f"[{label}] 💔 心跳发送失败（{type(_he).__name__}），触发重连: {_he}")
+                            try:
+                                await ws.close()
+                            except Exception:
+                                pass
+                            return
                 asyncio.create_task(heartbeat_task(ws, heartbeat_interval))
                 
                 # ===== 消息循环 =====
+                _idle_timeouts = 0
                 while True:
                     if time.time() >= TOKEN_EXPIRE_TIME:
                         print(f"[{label}] 🔄 Token 过期，重连...")
                         break
+                    # 连接已关闭时不要继续空转
+                    try:
+                        if getattr(ws, "close_code", None) is not None:
+                            print(f"[{label}] 🔄 连接已关闭(code={ws.close_code})，重连...")
+                            break
+                    except Exception:
+                        pass
                     
                     try:
                         raw = await asyncio.wait_for(ws.recv(), timeout=30)
+                        _idle_timeouts = 0
+                        if _guard is not None:
+                            _guard.note_rx()
                         data = json.loads(raw)
                         op = data.get("op")
                         if op == 11:
+                            if _guard is not None:
+                                _guard.note_rx(is_ack=True)
                             continue
                         # ===== 抓包：打印所有 op == 0 的原始数据包（含群聊/频道 @ / 全量消息） =====
                         if op == 0:
@@ -21039,6 +21080,12 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                         elif op == 10:
                             heartbeat_interval = data.get("d", {}).get("heartbeat_interval", 41250)
                     except asyncio.TimeoutError:
+                        # 收包超时本身不算断开；但持续静默 + 心跳无 ACK → 判定半开连接
+                        _idle_timeouts += 1
+                        if _guard is not None and _guard.is_stale():
+                            print(f"[{label}] 💔 长时间无任何回包（{_guard.summary()}，"
+                                  f"连续超时{_idle_timeouts}次），判定连接失效，重连...")
+                            break
                         continue
                     except websockets.exceptions.ConnectionClosed:
                         print(f"[{label}] 🔄 WebSocket 断开，重连...")
@@ -21047,6 +21094,11 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
         except Exception as e:
             print(f"[{label}] ❌ 连接异常: {e}")
             await asyncio.sleep(5)
+        finally:
+            try:
+                _guard_stop["stop"] = True
+            except Exception:
+                pass
 
 # ========== 测试模式 ==========
 async def test_mode():
@@ -21170,11 +21222,24 @@ async def run_bot(port=8765):
                     
                     last_check_time = time.time()
                     
+                    # ===== 半开连接看门狗（OneBot/NapCat/LLOneBot）=====
+                    # 原来 recv 每次都 1s 超时并落到通用 except → 只打印"消息循环异常"后
+                    # 继续死循环；连接半开时永远发现不了，表现为"莫名断开且程序没识别到"。
+                    # 这里用"多久没收到任何数据（含 meta_event 心跳）"判定。
+                    _ob_guard = None
+                    try:
+                        import ws_guard as _wsg_ob
+                        _ob_guard = _wsg_ob.HeartbeatGuard(10000)   # 10s 无任何数据 → 25s 判失效
+                    except Exception:
+                        _ob_guard = None
+
                     while True:
                         try:
                             raw_data = await asyncio.wait_for(websocket.recv(), timeout=1.0)
+                            if _ob_guard is not None:
+                                _ob_guard.note_rx()
                             data = json.loads(raw_data)
-                            
+
                             if "echo" in data:
                                 echo = data.get("echo")
                                 if hasattr(handler, 'pending_requests') and echo in handler.pending_requests:
@@ -21211,6 +21276,13 @@ async def run_bot(port=8765):
                         except websockets.exceptions.ConnectionClosed:
                             print("[连接] WebSocket 连接断开，重新连接...")
                             break
+                        except asyncio.TimeoutError:
+                            # 1s 收包超时是正常的（空闲群）；只有长时间完全静默才判定半开连接
+                            if _ob_guard is not None and _ob_guard.is_stale():
+                                print(f"[连接] 💔 长时间无任何数据（{_ob_guard.summary()}），"
+                                      f"判定连接失效，重新连接...")
+                                break
+                            continue
                         except Exception as e:
                             print(f"[错误] 消息循环异常: {e}")
                             await asyncio.sleep(1)
