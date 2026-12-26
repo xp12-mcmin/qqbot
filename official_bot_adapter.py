@@ -40,6 +40,13 @@ TOKEN_EXPIRE_TIME = 0
 WS_URL = None
 handler = None
 BOT_OPENID = None  # 机器人自身 OpenID（首次请求后缓存）
+LAST_BOT_OPENID_ERROR = ""  # 连续获取失败后的最后一条错误（供排查/监控，不阻塞主流程）
+BOT_OPENID_FETCH_ATTEMPTS = 3
+BOT_OPENID_RETRY_DELAY = 1.5
+_bot_openid_bg_task = None
+_bot_openid_lock = None
+_bot_openid_lock_loop = None
+_bot_openid_next_retry_at = 0.0
 
 if APP_ID:
     print(f"[官方适配] ✅ 已读取 APP_ID: {APP_ID[:6]}...")
@@ -96,72 +103,127 @@ def ensure_token():
     return ACCESS_TOKEN
 
 # ========== 机器人自身 OpenID 获取 ==========
-async def get_bot_openid() -> str:
-    """获取机器人自身 OpenID（GET /users/@me），成功则缓存到 BOT_OPENID。
-    失败时输出明确警告并把 BOT_OPENID 留空。"""
-    global BOT_OPENID
+def _get_bot_openid_lock():
+    """每个事件循环复用一把锁，避免并发请求重复打 /users/@me。"""
+    global _bot_openid_lock, _bot_openid_lock_loop
+    loop = asyncio.get_running_loop()
+    if _bot_openid_lock is None or _bot_openid_lock_loop is not loop:
+        _bot_openid_lock = asyncio.Lock()
+        _bot_openid_lock_loop = loop
+    return _bot_openid_lock
+
+
+def _bot_openid_task_done(task):
+    """消费后台任务异常，避免 asyncio 的 Task exception was never retrieved。"""
+    global _bot_openid_bg_task
+    if _bot_openid_bg_task is task:
+        _bot_openid_bg_task = None
+    if task.cancelled():
+        return
+    try:
+        task.result()
+    except Exception as exc:
+        print(f"[官方适配] ⚠️ WARNING 后台获取机器人 OpenID 任务异常（主流程继续）: {type(exc).__name__}: {exc}")
+
+
+def ensure_bot_openid_background():
+    """异步预热机器人 OpenID：有运行中的事件循环就后台拉取，立即返回；绝不阻塞调用方。
+    已有缓存/后台任务在跑直接复用；连续失败后冷却 15 秒再允许自动重试。"""
+    global _bot_openid_bg_task
+    if BOT_OPENID:
+        return None
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    task = _bot_openid_bg_task
+    if task is not None and not task.done() and task.get_loop() is loop:
+        return task
+    if time.time() < _bot_openid_next_retry_at:
+        return None
+    try:
+        task = loop.create_task(get_bot_openid())
+    except Exception as exc:
+        print(f"[官方适配] ⚠️ WARNING 创建机器人 OpenID 后台任务失败（不影响主流程）: {type(exc).__name__}: {exc}")
+        return None
+    _bot_openid_bg_task = task
+    task.add_done_callback(_bot_openid_task_done)
+    return task
+
+
+async def get_bot_openid(retries: int = None, delay: float = None) -> str:
+    """后台获取机器人自身 OpenID（GET /users/@me）。
+
+    默认最多 3 次、每次 10s 超时、间隔 1.5s；超时/网络错误/非 200 只记 warning，
+    连续失败后记录 LAST_BOT_OPENID_ERROR 并返回已有缓存或空串，不向上抛错。
+    调用方应在后台任务里 await，不要在消息主链路等待。"""
+    global BOT_OPENID, LAST_BOT_OPENID_ERROR, _bot_openid_next_retry_at
     if BOT_OPENID:
         return BOT_OPENID
     try:
-        token = ensure_token()
-        if not token:
-            print("[官方适配] ❌ 获取机器人 OpenID 失败：无有效 Token")
-            BOT_OPENID = ""
-            return ""
-        import aiohttp
+        _retries = max(1, int(retries if retries is not None else BOT_OPENID_FETCH_ATTEMPTS))
+    except (TypeError, ValueError):
+        _retries = BOT_OPENID_FETCH_ATTEMPTS
+    try:
+        _delay = max(0.0, float(delay if delay is not None else BOT_OPENID_RETRY_DELAY))
+    except (TypeError, ValueError):
+        _delay = BOT_OPENID_RETRY_DELAY
+    _last_err = ""
+    async with _get_bot_openid_lock():
+        if BOT_OPENID:
+            return BOT_OPENID
         url = "https://api.sgroup.qq.com/users/@me"
-        headers = {"Authorization": f"QQBot {token}"}
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, headers=headers, timeout=10) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    bot_id = data.get("id", "") or ""
-                    if bot_id:
-                        BOT_OPENID = bot_id
-                        print(f"[官方适配] ✅ 机器人自身 OpenID: {BOT_OPENID}")
-                    else:
-                        BOT_OPENID = ""
-                        print(f"[官方适配] ⚠️ /users/@me 返回中未找到 id 字段: {data}")
+        for _try in range(1, _retries + 1):
+            try:
+                # ensure_token 内部是同步 requests；放到线程里，绝不阻塞事件循环。
+                _token = ACCESS_TOKEN if (ACCESS_TOKEN and time.time() < TOKEN_EXPIRE_TIME) else await asyncio.to_thread(ensure_token)
+                if not _token:
+                    _last_err = "无有效 Token"
                 else:
-                    err_text = await resp.text()
-                    BOT_OPENID = ""
-                    print(f"[官方适配] ❌ 获取机器人 OpenID 失败: HTTP {resp.status} - {err_text[:200]}")
-    except Exception as e:
-        BOT_OPENID = ""
-        print(f"[官方适配] ❌ 获取机器人 OpenID 异常: {e}")
-    return BOT_OPENID
+                    headers = {"Authorization": f"QQBot {_token}"}
+                    timeout = aiohttp.ClientTimeout(total=10, connect=5, sock_read=10)
+                    async with aiohttp.ClientSession() as session:
+                        async with session.get(url, headers=headers, timeout=timeout) as resp:
+                            if resp.status == 200:
+                                data = await resp.json()
+                                _bot_id = str((data or {}).get("id", "") or "").strip()
+                                if _bot_id:
+                                    BOT_OPENID = _bot_id
+                                    LAST_BOT_OPENID_ERROR = ""
+                                    _bot_openid_next_retry_at = 0.0
+                                    print(f"[官方适配] ✅ 机器人自身 OpenID: {BOT_OPENID}")
+                                    return BOT_OPENID
+                                _last_err = f"/users/@me 返回中未找到 id 字段: {str(data)[:200]}"
+                            else:
+                                _err_text = await resp.text()
+                                _last_err = f"HTTP {resp.status} - {_err_text[:200]}"
+            except asyncio.TimeoutError:
+                _last_err = "Read timeout (10s)"
+            except aiohttp.ClientError as exc:
+                _last_err = f"{type(exc).__name__}: {exc}"
+            except Exception as exc:
+                _last_err = f"{type(exc).__name__}: {exc}"
+            if _try < _retries:
+                print(f"[官方适配] ⚠️ WARNING 获取机器人 OpenID 失败（第{_try}/{_retries}次）: {_last_err}；{_delay:g}s 后重试")
+                if _delay:
+                    await asyncio.sleep(_delay)
+            else:
+                LAST_BOT_OPENID_ERROR = _last_err
+                _bot_openid_next_retry_at = time.time() + 15
+                print(f"[官方适配] ❌ 连续 {_retries} 次获取机器人 OpenID 失败: {_last_err}；保留已有缓存/默认空值，主流程继续")
+    return BOT_OPENID or ""
+
 
 def get_bot_openid_sync() -> str:
-    """同步版：获取机器人自身 OpenID（供非 async 场景如 is_at_bot 调用）。
-    与异步版共用 BOT_OPENID 缓存。"""
-    global BOT_OPENID
+    """非阻塞读取机器人 OpenID 缓存（供消息判断/mention 等同步接口调用）。
+    未命中立即返回空串并在有事件循环时调度后台获取；绝不发同步网络请求、绝不等待。"""
     if BOT_OPENID:
         return BOT_OPENID
     try:
-        token = ensure_token()
-        if not token:
-            print("[官方适配] ❌ 获取机器人 OpenID 失败：无有效 Token")
-            BOT_OPENID = ""
-            return ""
-        url = "https://api.sgroup.qq.com/users/@me"
-        headers = {"Authorization": f"QQBot {token}"}
-        resp = requests.get(url, headers=headers, timeout=10)
-        if resp.status_code == 200:
-            data = resp.json()
-            bot_id = data.get("id", "") or ""
-            if bot_id:
-                BOT_OPENID = bot_id
-                print(f"[官方适配] ✅ 机器人自身 OpenID: {BOT_OPENID}")
-            else:
-                BOT_OPENID = ""
-                print(f"[官方适配] ⚠️ /users/@me 返回中未找到 id 字段: {data}")
-        else:
-            BOT_OPENID = ""
-            print(f"[官方适配] ❌ 获取机器人 OpenID 失败: HTTP {resp.status_code} - {resp.text[:200]}")
-    except Exception as e:
-        BOT_OPENID = ""
-        print(f"[官方适配] ❌ 获取机器人 OpenID 异常: {e}")
-    return BOT_OPENID
+        ensure_bot_openid_background()
+    except Exception:
+        pass
+    return BOT_OPENID or ""
 
 # ========== Gateway 获取 ==========
 async def get_gateway_url(retries: int = 3, delay: float = 5.0):
@@ -1993,6 +2055,12 @@ async def official_bot_main():
     if not token:
         print("[适配器] ❌ 无法获取 Token")
         return
+
+    # 机器人 OpenID 仅用于设置 mentions.is_your_bot 等非关键字段：后台预热，不阻塞连接主链路。
+    try:
+        ensure_bot_openid_background()
+    except Exception as _e_oid:
+        print(f"[适配器] ⚠️ WARNING 调度机器人 OpenID 后台获取失败（不影响连接）: {_e_oid}")
     
     gateway_url = None
     for _gw_try in range(3):

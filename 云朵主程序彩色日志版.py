@@ -20106,6 +20106,16 @@ async def official_bot_main(handler):
     handler._官方模式 = True
     print("[适配器] ✅ 已设置官方适配器模式")
 
+    # ===== 机器人 OpenID：后台预热，不阻塞启动/消息主链路 =====
+    try:
+        import official_bot_adapter as _oba_prefetch_oid
+        _oid_bg_task = _oba_prefetch_oid.ensure_bot_openid_background()
+        if _oid_bg_task is not None:
+            handler._机器人OpenID后台任务 = _oid_bg_task
+        print("[官方适配] 🚀 机器人 OpenID 后台获取已调度（不阻塞启动）")
+    except Exception as _e_oid_bg:
+        print(f"[适配器] ⚠️ WARNING 调度机器人 OpenID 后台获取失败（不影响启动）: {_异常详情(_e_oid_bg)}")
+
     # ===== 网络时间校准：后台协程，首次立即刷新 + 每小时一次（防本地时间漂移）=====
     try:
         _时间校准任务 = asyncio.create_task(时间校准循环())
