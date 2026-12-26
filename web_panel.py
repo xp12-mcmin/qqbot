@@ -711,10 +711,11 @@ def push_message(onebot: dict):
 def push_bot_message(text: str, group_id: str, group_openid: str = "", nickname: str = "云朵",
                      media_url: str = "", media_type: str = "", media_file: str = "", msg_id: str = "",
                      intercepted: bool = False, text_override: str = None, caption_once: bool = False,
-                     batch_commit: bool = False):
+                     batch_commit: bool = False, media_urls=None):
     """机器人发送成功回调：把机器人自己发出的消息写入网页消息缓存。
     供主程序统一发送函数发送成功后调用，标记 sender 为机器人/云朵，前端显示 Bot 标签。
     media_url/media_type/media_file：若有媒体(图片/视频/语音)，传 URL 或本地文件路径及类型。
+    media_urls：一条消息里有多张图片时的全部本地路径列表（同一条 Markdown 图文消息）。
     msg_id：官方返回的机器人消息真实 id（供自己消息撤回用），非空则覆盖合成 id。
     intercepted：发送前安全气囊是否拦截并替换了原文（True → 前端标注"已拦截/已替换"）。"""
     try:
@@ -740,6 +741,15 @@ def push_bot_message(text: str, group_id: str, group_openid: str = "", nickname:
                 _media_url = _media_url[len("file:///"):]
             if _media_file.startswith("file:///"):
                 _media_file = _media_file[len("file:///"):]
+        _media_urls = []
+        if isinstance(media_urls, (list, tuple)):
+            for _mu in media_urls:
+                _mu = str(_mu or "").strip()
+                for _i in range(2):
+                    if _mu.startswith("file:///"):
+                        _mu = _mu[len("file:///"):]
+                if _mu:
+                    _media_urls.append(_mu)
         # 去掉 CQ 码，保留纯文本（媒体单独存字段）
         _clean = _re.sub(r'\[CQ:[^\]]+\]', '', _txt).strip()
         onebot = {
@@ -760,6 +770,7 @@ def push_bot_message(text: str, group_id: str, group_openid: str = "", nickname:
             "_bot_media_url": _media_url,
             "_bot_media_type": _media_type,
             "_bot_media_file": _media_file,
+            "_bot_media_urls": _media_urls,
             "_bot_text": _re.sub(r'\[CQ:[^\]]+\]', '', text_override).strip() if text_override is not None else _clean,
             "_caption_once": caption_once,
             "_batch_commit": batch_commit,
@@ -949,14 +960,23 @@ def _store_message(onebot: dict, pending_only: bool = False):
             msg_type = "text"
         if _bmt and _explicit_media:
             if _bmt == "image":
-                if _bmu:
-                    if not images:
-                        images.append(_bmu)
-                if _bmf:
-                    if not local_paths:
-                        local_paths.append(_bmf)
-                    if not images:
-                        images.append(_bmf)
+                _bmu_list = [str(x or "").strip() for x in (onebot.get("_bot_media_urls") or []) if str(x or "").strip()]
+                if _bmu_list:
+                    # 一条 Markdown 图文消息里可包含多张图（qqbot-media 引用）：把全部本地路径都记到同一条消息上
+                    for _u in _bmu_list[:6]:
+                        if _u not in images:
+                            images.append(_u)
+                        if _u not in local_paths:
+                            local_paths.append(_u)
+                else:
+                    if _bmu:
+                        if not images:
+                            images.append(_bmu)
+                    if _bmf:
+                        if not local_paths:
+                            local_paths.append(_bmf)
+                        if not images:
+                            images.append(_bmf)
                 msg_type = "image"
             elif _bmt == "voice":
                 voices.append({"url": _bmu, "duration": 0})
@@ -1620,6 +1640,50 @@ def _detect_image_format(data: bytes) -> str:
 
 
 _QQ_IMAGE_FORMATS = ("PNG", "JPEG", "GIF", "WEBP", "BMP")
+_IMAGE_EXT = {"PNG": ".png", "JPEG": ".jpg", "GIF": ".gif", "WEBP": ".webp", "BMP": ".bmp"}
+
+
+async def _prepare_temp_image(image_dataurl: str, filename: str = "image.png"):
+    """校验网页图片(base64)并写入临时文件。返回 (tmp_path, fmt, size, err)；失败时 tmp_path=""、err 为具体原因。"""
+    import base64 as _b64
+    import os as _os
+    _fname = str(filename or "image.png").strip() or "image.png"
+    if not image_dataurl:
+        return "", "", 0, "缺少图片数据"
+    try:
+        _data = _b64.b64decode(image_dataurl.split(",", 1)[1] if "," in image_dataurl else image_dataurl)
+    except Exception as _de:
+        print(f"[中控台] ❌ 图片 base64 解码失败: {type(_de).__name__}: {_de} file={_fname}")
+        return "", "", 0, f"图片数据解码失败（{type(_de).__name__}: {_de}）"
+    if not _data:
+        return "", "", 0, "图片数据为空"
+    # 官方富媒体图片(file_type=1)只支持 png/jpg/gif/webp/bmp，软限制 20MB；超限要给出具体原因，不能笼统报网络错误。
+    _fmt = _detect_image_format(_data)
+    if _fmt not in _QQ_IMAGE_FORMATS:
+        if _fmt == "HEIC/HEIF":
+            _fmt_msg = "不支持的图片格式 HEIC/HEIF（iPhone 原图常见），请转为 JPG/PNG 后重试"
+        else:
+            _fmt_msg = f"不支持的图片格式（文件头 {_data[:8].hex()}）；QQ 官方仅支持 PNG/JPG/GIF/WEBP/BMP"
+        print(f"[中控台] ❌ 图片格式校验失败: {_fmt_msg} file={_fname} size={len(_data)}")
+        return "", "", 0, _fmt_msg
+    if len(_data) > QQ_IMAGE_MAX_BYTES:
+        _size_msg = (f"图片过大：{len(_data) / 1024.0 / 1024.0:.1f} MB，"
+                     f"QQ 官方图片上传上限为 {QQ_IMAGE_MAX_BYTES // (1024 * 1024)} MB，请压缩后重试")
+        print(f"[中控台] ❌ 图片大小校验失败: {_size_msg} file={_fname}")
+        return "", "", 0, _size_msg
+    _dir = "data/temp_images"
+    _os.makedirs(_dir, exist_ok=True)
+    _tmp = _os.path.join(_dir, f"webpaste_{int(time.time())}_{secrets.token_hex(4)}_{len(_data)}_{_fname.replace(' ', '_')}")
+    _tmp = os.path.abspath(_tmp)
+    try:
+        def _write_paste():
+            with open(_tmp, "wb") as _f:
+                _f.write(_data)
+        await asyncio.to_thread(_write_paste)
+    except Exception as _we:
+        print(f"[中控台] ❌ 图片临时文件写入失败: {type(_we).__name__}: {_we} file={_fname}")
+        return "", "", 0, "图片临时文件写入失败"
+    return _tmp, _fmt, len(_data), ""
 
 
 async def do_send_image(group_id_or_openid: str, image_dataurl: str, filename: str = "image.png",
@@ -1643,41 +1707,10 @@ async def do_send_image(group_id_or_openid: str, image_dataurl: str, filename: s
     if official_msg_seq is None:
         # 旧版前端/单图入口也分配唯一递增 msg_seq，避免连续图片被 QQ 按重复消息(40054005)去重
         official_msg_seq = _next_image_msg_seq(1)
-    import base64 as _b64
-    import os as _os
     _fname = str(filename or "image.png").strip() or "image.png"
-    try:
-        _data = _b64.b64decode(image_dataurl.split(",", 1)[1] if "," in image_dataurl else image_dataurl)
-    except Exception as _de:
-        print(f"[中控台] ❌ 图片 base64 解码失败: {type(_de).__name__}: {_de} file={_fname}")
-        return False, f"图片数据解码失败（{type(_de).__name__}: {_de}）", {}
-    if not _data:
-        return False, "图片数据为空", {}
-    # 官方富媒体图片(file_type=1)只支持 png/jpg/gif/webp/bmp，软限制 20MB；超限要给出具体原因，不能笼统报网络错误。
-    _fmt = _detect_image_format(_data)
-    if _fmt not in _QQ_IMAGE_FORMATS:
-        if _fmt == "HEIC/HEIF":
-            _fmt_msg = "不支持的图片格式 HEIC/HEIF（iPhone 原图常见），请转为 JPG/PNG 后重试"
-        else:
-            _fmt_msg = f"不支持的图片格式（文件头 {_data[:8].hex()}）；QQ 官方仅支持 PNG/JPG/GIF/WEBP/BMP"
-        print(f"[中控台] ❌ 图片格式校验失败: {_fmt_msg} file={_fname} size={len(_data)}")
-        return False, _fmt_msg, {}
-    if len(_data) > QQ_IMAGE_MAX_BYTES:
-        _size_msg = (f"图片过大：{len(_data) / 1024.0 / 1024.0:.1f} MB，"
-                     f"QQ 官方图片上传上限为 {QQ_IMAGE_MAX_BYTES // (1024 * 1024)} MB，请压缩后重试")
-        print(f"[中控台] ❌ 图片大小校验失败: {_size_msg} file={_fname}")
-        return False, _size_msg, {}
-    _dir = "data/temp_images"
-    _os.makedirs(_dir, exist_ok=True)
-    _tmp = _os.path.join(_dir, f"webpaste_{int(time.time())}_{secrets.token_hex(4)}_{len(_data)}_{_fname.replace(' ', '_')}")
-    _tmp = os.path.abspath(_tmp)
-    try:
-        def _write_paste():
-            with open(_tmp, "wb") as _f:
-                _f.write(_data)
-        await asyncio.to_thread(_write_paste)
-    except Exception:
-        return False, "图片临时文件写入失败", {}
+    _tmp, _fmt, _size, _perr = await _prepare_temp_image(image_dataurl, filename)
+    if _perr:
+        return False, _perr, {}
     # 统一出口发送（bypass_check=True 人工消息不走 AI 安全气囊）
     _ats = []
     if isinstance(at_openids, (list, tuple)):
@@ -1685,7 +1718,7 @@ async def do_send_image(group_id_or_openid: str, image_dataurl: str, filename: s
             _ao = str(_a or "").strip()
             if _ao:
                 _ats.append(_ao)
-    print(f"[中控台] 📤 发送图片: group_openid={goid} file={_fname} size={len(_data)} bytes format={_fmt} "
+    print(f"[中控台] 📤 发送图片: group_openid={goid} file={_fname} size={_size} bytes format={_fmt} "
           f"msg_seq={official_msg_seq} path={_tmp}")
     try:
         from inspect import signature
@@ -1699,7 +1732,7 @@ async def do_send_image(group_id_or_openid: str, image_dataurl: str, filename: s
             _r = await _r
     except Exception as _se:
         import traceback as _tb
-        print(f"[中控台] ❌ 发送图片异常: group_openid={goid} file={_fname} size={len(_data)}: {type(_se).__name__}: {_se}")
+        print(f"[中控台] ❌ 发送图片异常: group_openid={goid} file={_fname} size={_size}: {type(_se).__name__}: {_se}")
         print(_tb.format_exc())
         return False, f"发送图片异常：{type(_se).__name__}: {_se}", {}
     _meta = {}
@@ -1715,10 +1748,10 @@ async def do_send_image(group_id_or_openid: str, image_dataurl: str, filename: s
     if not _ok and ("发送超时" in _err or "Timed out" in _err):
         _meta = {"timed_out": True, "sent": False}
     if not _ok:
-        print(f"[中控台] ❌ 图片发送失败: group_openid={goid} file={_fname} size={len(_data)} "
+        print(f"[中控台] ❌ 图片发送失败: group_openid={goid} file={_fname} size={_size} "
               f"msg_seq={official_msg_seq} 原因={_err or '发送失败'}")
     else:
-        print(f"[中控台] ✅ 图片发送成功: group_openid={goid} file={_fname} size={len(_data)} "
+        print(f"[中控台] ✅ 图片发送成功: group_openid={goid} file={_fname} size={_size} "
               f"msg_seq={official_msg_seq}")
     return _ok, (_err or ("发送成功" if _ok else "发送失败")), _meta
 
@@ -1735,47 +1768,220 @@ def _next_image_msg_seq(count=1):
         return _start
 
 
-async def do_send_images(group_id_or_openid: str, images, at_openids=None):
-    """批量发送图片（网页中控台一次粘贴多张）：前端一次提交整个图片数组，后端逐张校验、上传，
-    逐张用官方富媒体接口发送，msg_seq 依次递增（同一批连续分配，避免官方把后续图片当重复消息丢掉）。
-    返回 (ok, err, meta)；meta['results'] 与入参 images 一一对应，前端据此只移除成功的图片。"""
-    _items = []
+def _unpack_web_send_result(_r) -> tuple:
+    """统一 _send_fn 返回值 -> (ok, err, meta)。"""
+    if isinstance(_r, tuple):
+        _ok = bool(_r[0]) if len(_r) >= 1 else False
+        _err = str(_r[1] or "") if len(_r) >= 2 else ""
+        _meta = _r[2] if len(_r) >= 3 and isinstance(_r[2], dict) else {}
+        return _ok, _err, _meta
+    return bool(_r), "", {}
+
+
+async def _invoke_web_send(text_payload: str, goid: str, official_msg_seq=None, markdown=None, at_openids=None):
+    """按回调支持的参数调用统一发送出口，返回 (ok, err, meta)。"""
+    from inspect import signature
+    _params = signature(_send_fn).parameters
+    _kw = {}
+    if "at_openids" in _params and at_openids:
+        _kw["at_openids"] = at_openids
+    if official_msg_seq is not None and "official_msg_seq" in _params:
+        _kw["official_msg_seq"] = int(official_msg_seq)
+    if markdown is not None:
+        if "markdown" not in _params:
+            return False, "发送回调不支持 markdown 参数（无法走 msg_type=2 单条 Markdown 发送）", {}
+        _kw["markdown"] = markdown
+    _r = _send_fn(text_payload, group_openid=goid, **_kw)
+    if inspect.isawaitable(_r):
+        _r = await _r
+    _ok, _err, _meta = _unpack_web_send_result(_r)
+    if not _ok and not _err:
+        _err = _read_last_send_error()
+    _err = str(_err or "")
+    if not _ok and ("发送超时" in _err or "Timed out" in _err):
+        _meta = {"timed_out": True, "sent": False}
+    return _ok, _err, _meta
+
+
+async def do_send_images(group_id_or_openid: str, images, at_openids=None, text: str = ""):
+    """网页一次粘贴多张图片（+文字）发送：
+      1) 每张图校验并上传官方「素材管理」拿到 qqbot-media:// 引用；
+      2) 全部引用 + Markdown 文本拼进同一个 markdown.content，用 msg_type=2、msg_seq=1 一条消息发送；
+      3) 只有这条单条多图 Markdown 发送失败时，才降级为「一条 Markdown（文字+第一张图）+ 其余图片逐条富媒体」，
+         日志会打印降级原因。
+    返回 (ok, err, meta)。meta['results'] 与 images 一一对应（前端据此只清理成功项），
+    meta['text_sent'] 表示文字是否已随消息发出（前端据此决定是否清空输入框文字）。"""
+    _raw_items = []
     if isinstance(images, (list, tuple)):
         for _im in images:
             if isinstance(_im, dict):
-                _items.append((str(_im.get("image") or ""), str(_im.get("filename") or "image.png")))
+                _raw_items.append((str(_im.get("image") or ""), str(_im.get("filename") or "image.png")))
             elif isinstance(_im, str):
-                _items.append((_im, "image.png"))
-    _total = len(_items)
+                _raw_items.append((_im, "image.png"))
+    _total = len(_raw_items)
+    _text = str(text or "").strip()
     if not _total:
-        return False, "缺少图片数据", {"results": [], "sent": 0, "total": 0}
-    _results = []
-    _sent = 0
+        return False, "缺少图片数据", {"results": [], "sent": 0, "total": 0, "text_sent": not _text}
+    _g = str(group_id_or_openid or "")
+    if not _g:
+        return False, "缺少群 ID/OpenID", {"results": [], "sent": 0, "total": _total, "text_sent": False}
+    _goid = _resolve_group_openid(_g) if _g.isdigit() else _g
+    if not _goid:
+        return False, "无法解析群 OpenID", {"results": [], "sent": 0, "total": _total, "text_sent": False}
+    if _send_fn is None:
+        return False, "发送回调未注册", {"results": [], "sent": 0, "total": _total, "text_sent": False}
+
+    _at_list = []
+    if isinstance(at_openids, (list, tuple)):
+        for _a in at_openids:
+            _ao = str(_a or "").strip()
+            if _ao and _ao not in _at_list:
+                _at_list.append(_ao)
+    # 前端已把 @ 占位符从文字里去掉；这里补官方新 @ 标签，跟图片引用一起放进同一个 Markdown。
+    _md_text = _text
+    if _md_text and _at_list:
+        _md_text = "".join(f'<qqbot-at-user id="{_x}" />' for _x in _at_list) + " " + _md_text
+
+    _results = [None] * _total
+    _prepared = []
     _timed_out = False
-    _base_seq = _next_image_msg_seq(_total)
-    print(f"[中控台] 📤 批量图片发送开始: group_openid={group_id_or_openid} 共{_total}张 "
-          f"msg_seq={_base_seq}..{_base_seq + _total - 1}")
-    for _idx, (_dataurl, _fname) in enumerate(_items):
-        _seq = _base_seq + _idx
-        _ok, _err, _meta = await do_send_image(group_id_or_openid, _dataurl, _fname,
-                                               at_openids=at_openids, official_msg_seq=_seq)
-        _item = {"index": _idx, "ok": bool(_ok), "filename": _fname, "msg_seq": _seq,
-                 "error": ("" if _ok else str(_err or "发送失败"))}
-        if _ok:
-            _sent += 1
-        if _meta.get("timed_out"):
-            _item["timed_out"] = True
-            _timed_out = True
-        _results.append(_item)
+    # ---------- 1) 逐张校验并写入临时文件 ----------
+    for _idx, (_dataurl, _fname) in enumerate(_raw_items):
+        _tmp, _fmt, _size, _perr = await _prepare_temp_image(_dataurl, _fname)
+        if _perr:
+            _results[_idx] = {"index": _idx, "ok": False, "filename": _fname, "error": _perr}
+            print(f"[中控台] ❌ 批量图片[{_idx}] 校验失败: {_perr} file={_fname}")
+            continue
+        _prepared.append({"index": _idx, "filename": _fname, "tmp": _tmp, "fmt": _fmt, "size": _size})
+
+    _modes = []
+    _text_sent = not bool(_text)
+    _text_err = ""
+
+    if _prepared:
+        print(f"[中控台] 📤 批量图片发送开始: group_openid={_goid} 共{_total}张（有效{len(_prepared)}张）"
+              f" 文字={'有' if _text else '无'}")
+        # ---------- 2) 每张图上传素材管理 -> qqbot-media:// 引用 ----------
+        _refs = {}
+        for _p in _prepared:
+            _idx = _p["index"]
+            try:
+                with open(_p["tmp"], "rb") as _f:
+                    _data = _f.read()
+                import official_bot_adapter as _oba
+                # 用检测到的真实格式修正扩展名，避免手机剪贴板文件名(.png)与实际 JPEG 内容不一致导致素材校验失败
+                _up_name = (os.path.splitext(_p["filename"])[0] or f"image{_idx + 1}") + _IMAGE_EXT.get(_p["fmt"], ".png")
+                _ref = await _oba.upload_media_image(_data, _up_name)
+            except Exception as _ue:
+                _ref = None
+                print(f"[中控台] ❌ 素材管理上传异常[{_idx}]: {type(_ue).__name__}: {_ue}")
+            if _ref:
+                _refs[_idx] = str(_ref)
+                print(f"[中控台] ✅ 图片[{_idx}] 已上传素材管理: file={_p['filename']} size={_p['size']} "
+                      f"ref={str(_ref)[:48]}...")
+            else:
+                print(f"[中控台] ⚠️ 图片[{_idx}] 素材管理上传失败: file={_p['filename']} size={_p['size']} bytes；"
+                      f"该接口单张限 10MB、仅支持 png/jpeg/gif/webp；该图将走富媒体降级")
+
+        _md_items = [p for p in _prepared if p["index"] in _refs]
+        _pending = list(_prepared)
+        if _md_items:
+            # ---------- 3) 全部引用 + 文本 -> 同一个 Markdown，一条 msg_type=2 消息，msg_seq 固定 1 ----------
+            _md_content = "\n\n".join(f"![图片{i + 1}]({_refs[p['index']]})" for i, p in enumerate(_md_items))
+            if _md_text:
+                _md_content += "\n\n" + _md_text
+            _md_history = " ".join(f"[CQ:image,file=file:///{p['tmp']}]" for p in _md_items)
+            if _md_text:
+                _md_history += " " + _md_text
+            print(f"[中控台] 📤 发送单条 Markdown 图文: group_openid={_goid} 图片={len(_md_items)}张 "
+                  f"文字={'有' if _md_text else '无'} msg_type=2 msg_seq=1")
+            _ok, _err, _meta = await _invoke_web_send(_md_history, _goid, official_msg_seq=1, markdown=_md_content)
+            if _ok:
+                _modes.append("markdown")
+                for _p in _md_items:
+                    _results[_p["index"]] = {"index": _p["index"], "ok": True, "filename": _p["filename"],
+                                             "msg_seq": 1, "error": ""}
+                _pending = [p for p in _pending if p["index"] not in _refs]
+                _text_sent = True
+                print(f"[中控台] ✅ 单条 Markdown 图文发送成功: 图片={len(_md_items)}张 "
+                      f"文字={'已包含' if _md_text else '无'} msg_seq=1")
+            else:
+                if _meta.get("timed_out"):
+                    _timed_out = True
+                print(f"[中控台] ⚠️ 单条多图 Markdown 发送失败，降级为「一条 Markdown + 图片逐条发送」: "
+                      f"原因={_err or '未知错误'}（group_openid={_goid}，图片={len(_md_items)}张）")
+
+        # ---------- 4) 降级：一条 Markdown（文字+第一张有引用的图）+ 其余图片逐条富媒体 ----------
+        if _pending:
+            _lead = next((p for p in _pending if p["index"] in _refs), None)
+            if _lead is not None:
+                _seq = _next_image_msg_seq(1)
+                _fb_md = f"![图片]({_refs[_lead['index']]})"
+                if _md_text:
+                    _fb_md += "\n\n" + _md_text
+                _fb_history = f"[CQ:image,file=file:///{_lead['tmp']}]"
+                if _md_text:
+                    _fb_history += " " + _md_text
+                print(f"[中控台] 📤 降级发送 Markdown（文字+图片[{_lead['index']}]）: msg_seq={_seq}")
+                _ok, _err, _meta = await _invoke_web_send(_fb_history, _goid, official_msg_seq=_seq, markdown=_fb_md)
+                if _ok:
+                    _modes.append("fallback_markdown")
+                    _results[_lead["index"]] = {"index": _lead["index"], "ok": True,
+                                                "filename": _lead["filename"], "msg_seq": _seq, "error": ""}
+                    _pending = [p for p in _pending if p is not _lead]
+                    _text_sent = True
+                    print(f"[中控台] ✅ 降级 Markdown 发送成功: 图片[{_lead['index']}] + 文字")
+                else:
+                    print(f"[中控台] ❌ 降级 Markdown 发送失败: 原因={_err or '未知错误'}；继续尝试文字/逐图富媒体")
+            # 文字还没发出 -> 单独发一条文字 Markdown（msg_type=2）
+            if _text and not _text_sent:
+                _seq = _next_image_msg_seq(1)
+                _ok, _err, _meta = await _invoke_web_send(_md_text, _goid, official_msg_seq=_seq, markdown=_md_text)
+                if _ok:
+                    _text_sent = True
+                    _modes.append("fallback_text_markdown")
+                    print(f"[中控台] ✅ 降级文字 Markdown 发送成功: msg_seq={_seq}")
+                else:
+                    _text_err = _err or "文字发送失败"
+                    print(f"[中控台] ❌ 降级文字 Markdown 发送失败: 原因={_text_err}")
+            # 其余图片逐张走官方富媒体接口（msg_type=7）
+            for _p in _pending:
+                _seq = _next_image_msg_seq(1)
+                _dataurl, _fn = _raw_items[_p["index"]]
+                _ok, _err, _meta = await do_send_image(_goid, _dataurl, _fn, official_msg_seq=_seq)
+                _results[_p["index"]] = {"index": _p["index"], "ok": bool(_ok), "filename": _p["filename"],
+                                         "msg_seq": _seq, "error": ("" if _ok else str(_err or "发送失败"))}
+                if not _ok:
+                    if _meta.get("timed_out"):
+                        _results[_p["index"]]["timed_out"] = True
+                        _timed_out = True
+                    _modes.append("fallback_image")
+                else:
+                    _modes.append("fallback_image_ok")
+                print(f"[中控台] {'✅' if _ok else '❌'} 降级富媒体图片[{_p['index']}]: msg_seq={_seq} "
+                      f"原因={'' if _ok else (_err or '发送失败')}")
+    # 保护：极端情况下 results 仍有 None（不应出现）
+    for _i, _r in enumerate(_results):
+        if not isinstance(_r, dict):
+            _results[_i] = {"index": _i, "ok": False, "filename": _raw_items[_i][1], "error": "发送失败"}
+
+    _sent = sum(1 for r in _results if r.get("ok"))
     _failed = _total - _sent
-    if _failed == 0:
+    if _failed == 0 and _text_sent:
         _err = "发送成功"
-    else:
-        _first = next((r["error"] for r in _results if not r["ok"]), "发送失败")
+    elif _failed:
+        _first = next((r["error"] for r in _results if not r.get("ok")), "发送失败")
         _err = f"已发送 {_sent} 张，{_failed} 张失败：{_first}"
-    print(f"[中控台] 📤 批量图片发送完成: group_openid={group_id_or_openid} 共{_total}张 "
-          f"成功{_sent}张 失败{_failed}张")
-    return _failed == 0, _err, {"results": _results, "sent": _sent, "total": _total, "timed_out": _timed_out}
+        if _text and not _text_sent:
+            _err += f"；文字发送失败：{_text_err or '未知原因'}"
+    else:
+        _err = f"图片已发送，文字发送失败：{_text_err or '未知原因'}"
+    _mode = "markdown" if _modes and _modes[-1] == "markdown" else ("fallback" if _modes else "failed")
+    print(f"[中控台] 📤 批量图片发送完成: group_openid={_goid} 共{_total}张 成功{_sent}张 失败{_failed}张 "
+          f"文字={'已发送' if _text_sent else '未发送'} 模式={_mode} 步骤={_modes}")
+    return (_failed == 0 and _text_sent), _err, {
+        "results": _results, "sent": _sent, "total": _total,
+        "timed_out": _timed_out, "text_sent": bool(_text_sent), "mode": _mode}
 
 
 # ==================== HTTP Handler ====================
@@ -2179,7 +2385,7 @@ class Handler(BaseHTTPRequestHandler):
             _at = body.get("at_openids") or body.get("mentions") or []
             _imgs = body.get("images")
             if isinstance(_imgs, list):
-                _r = do_send_images(_gt, _imgs, at_openids=_at)
+                _r = do_send_images(_gt, _imgs, at_openids=_at, text=str(body.get("text", "") or ""))
             else:
                 _r = do_send_image(_gt, str(body.get("image", "")), str(body.get("filename", "image.png")), at_openids=_at)
             if inspect.isawaitable(_r):
@@ -2195,6 +2401,8 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(_imgs, list):
                 _resp["results"] = _meta.get("results", [])
                 _resp["total"] = int(_meta.get("total", 0) or 0)
+                _resp["text_sent"] = bool(_meta.get("text_sent", False))
+                _resp["mode"] = str(_meta.get("mode") or "")
             self._send_json(_resp)
         else:
             self._send_json({"ok": False, "error": "not found"}, 404)
@@ -3328,12 +3536,15 @@ async function doSend(){
   try{
     let imageError='';
     if(items.length){
-      // 整个图片数组一次提交给后端：由后端逐张上传并用官方富媒体接口发送、msg_seq 依次递增。
+      // 整个图片数组 + 文字一次提交给后端：逐张上传素材管理拿 qqbot-media:// 引用，
+      // 拼进同一个 Markdown（msg_type=2, msg_seq=1）一条消息发送；只有单条失败才降级。
       let resp={ok:false,error:'发送失败'};
       try{
         resp=await api('/api/send_image',{method:'POST',body:JSON.stringify({
           group_openid:goid,
-          images:items.map(function(im){return {image:im.dataUrl,filename:im.filename};})
+          images:items.map(function(im){return {image:im.dataUrl,filename:im.filename};}),
+          text:clean,
+          at_openids:atOids
         })});
       }catch(e){resp={ok:false,error:'网络错误'};}
       results=(resp&&Array.isArray(resp.results))?resp.results:[];
@@ -3350,17 +3561,38 @@ async function doSend(){
         pendingImages=pendingImages.filter(function(im){return !okIds[im.id];});
         renderImgPreviews();
       }
+      // 文字已随同一条 Markdown 消息发出 -> 清空输入框文字、@ 和草稿；未发出则保留文字
+      const textSent=!!(resp&&resp.text_sent);
+      if(clean&&textSent){
+        if(currentDraftKey()==='o:'+goid){input.value='';atList=[];lastInputValue='';}
+        draft={text:'',atList:[]};
+        drafts['o:'+goid]=draft;
+        delete inputHistory[goid];
+        try{sessionStorage.setItem(draftsKey,JSON.stringify(drafts));}catch(e){}
+      }
       const failed=items.length-ok;
       if(failed){
         const firstFail=results.find(function(r){return r&&!r.ok;});
         imageError='已发送 '+ok+' 张，'+failed+' 张失败：'+((firstFail&&firstFail.error)||(resp&&resp.error)||'发送失败');
       }
-    }
-    if(!clean){
-      msg.textContent=imageError||'已发送图片到原群';msg.style.color=imageError?'var(--red)':'var(--green)';
-      if(imageError&&items.length&&results.some(function(r){return r&&!r.ok&&r.timed_out;})){msg.textContent+='（响应超时，请刷新确认）';alert(msg.textContent);}
+      if(imageError){
+        msg.textContent=imageError+((clean&&!textSent)?'；文字未发送，已保留在输入框':'');
+        msg.style.color='var(--red)';
+      }else if(clean){
+        if(textSent){msg.textContent='已发送到当前群';msg.style.color='var(--green)';}
+        else{msg.textContent='图片已发送，但文字发送失败：'+((resp&&resp.error)||'请重试');msg.style.color='var(--red)';}
+      }else{
+        msg.textContent='已发送图片到原群';msg.style.color='var(--green)';
+      }
+      if(imageError&&results.some(function(r){return r&&!r.ok&&r.timed_out;})){msg.textContent+='（响应超时，请刷新确认）';alert(msg.textContent);}
+      if(ok||textSent){
+        restoreDraftStorageText(draft.text);
+        forceScrollNext=Date.now();
+        if(currentDraftKey()==='o:'+goid)load();
+      }
       return;
     }
+    // ---- 纯文字（没有待发送图片）沿用原有 /api/send 流程 ----
     let r;
     sentDraftChanged=function(){if(inputHistory[goid]===text)delete inputHistory[goid];};
     try{

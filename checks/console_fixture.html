@@ -1070,12 +1070,15 @@ async function doSend(){
   try{
     let imageError='';
     if(items.length){
-      // 整个图片数组一次提交给后端：由后端逐张上传并用官方富媒体接口发送、msg_seq 依次递增。
+      // 整个图片数组 + 文字一次提交给后端：逐张上传素材管理拿 qqbot-media:// 引用，
+      // 拼进同一个 Markdown（msg_type=2, msg_seq=1）一条消息发送；只有单条失败才降级。
       let resp={ok:false,error:'发送失败'};
       try{
         resp=await api('/api/send_image',{method:'POST',body:JSON.stringify({
           group_openid:goid,
-          images:items.map(function(im){return {image:im.dataUrl,filename:im.filename};})
+          images:items.map(function(im){return {image:im.dataUrl,filename:im.filename};}),
+          text:clean,
+          at_openids:atOids
         })});
       }catch(e){resp={ok:false,error:'网络错误'};}
       results=(resp&&Array.isArray(resp.results))?resp.results:[];
@@ -1092,17 +1095,38 @@ async function doSend(){
         pendingImages=pendingImages.filter(function(im){return !okIds[im.id];});
         renderImgPreviews();
       }
+      // 文字已随同一条 Markdown 消息发出 -> 清空输入框文字、@ 和草稿；未发出则保留文字
+      const textSent=!!(resp&&resp.text_sent);
+      if(clean&&textSent){
+        if(currentDraftKey()==='o:'+goid){input.value='';atList=[];lastInputValue='';}
+        draft={text:'',atList:[]};
+        drafts['o:'+goid]=draft;
+        delete inputHistory[goid];
+        try{sessionStorage.setItem(draftsKey,JSON.stringify(drafts));}catch(e){}
+      }
       const failed=items.length-ok;
       if(failed){
         const firstFail=results.find(function(r){return r&&!r.ok;});
         imageError='已发送 '+ok+' 张，'+failed+' 张失败：'+((firstFail&&firstFail.error)||(resp&&resp.error)||'发送失败');
       }
-    }
-    if(!clean){
-      msg.textContent=imageError||'已发送图片到原群';msg.style.color=imageError?'var(--red)':'var(--green)';
-      if(imageError&&items.length&&results.some(function(r){return r&&!r.ok&&r.timed_out;})){msg.textContent+='（响应超时，请刷新确认）';alert(msg.textContent);}
+      if(imageError){
+        msg.textContent=imageError+((clean&&!textSent)?'；文字未发送，已保留在输入框':'');
+        msg.style.color='var(--red)';
+      }else if(clean){
+        if(textSent){msg.textContent='已发送到当前群';msg.style.color='var(--green)';}
+        else{msg.textContent='图片已发送，但文字发送失败：'+((resp&&resp.error)||'请重试');msg.style.color='var(--red)';}
+      }else{
+        msg.textContent='已发送图片到原群';msg.style.color='var(--green)';
+      }
+      if(imageError&&results.some(function(r){return r&&!r.ok&&r.timed_out;})){msg.textContent+='（响应超时，请刷新确认）';alert(msg.textContent);}
+      if(ok||textSent){
+        restoreDraftStorageText(draft.text);
+        forceScrollNext=Date.now();
+        if(currentDraftKey()==='o:'+goid)load();
+      }
       return;
     }
+    // ---- 纯文字（没有待发送图片）沿用原有 /api/send 流程 ----
     let r;
     sentDraftChanged=function(){if(inputHistory[goid]===text)delete inputHistory[goid];};
     try{

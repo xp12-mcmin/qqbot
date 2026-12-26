@@ -19425,12 +19425,19 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
                     _media_url = _f
                 else:
                     _media_url = _media_file
+            # 一条 Markdown 图文消息里可能有多张图片（全部 CQ 码都在这条消息的 history 文本里）
+            _media_urls_all = []
+            for _mim in _re_bot.finditer(r'\[CQ:image,file=([^\]]+)\]', _最终发送文本):
+                _mf = _mim.group(1).strip().replace("file:///", "").replace("file://", "")
+                if _mf:
+                    _media_urls_all.append(_mf)
             # 媒体和文字放入同一批队列记录，防止消费线程让两张图文历史倒序或正文丢失。
             web_panel.push_bot_message(
                                        _history_text, _gid, group_openid=group_openid, nickname="云朵",
                                        media_url=_media_url, media_type=_media_type, media_file=_media_file,
                                        msg_id=_sent_msg_id, intercepted=_气囊拦截, batch_commit=True,
-                                       text_override=_caption_text, caption_once=True)
+                                       text_override=_caption_text, caption_once=True,
+                                       media_urls=_media_urls_all)
             _caption_sent = bool(_media_file and _caption_text)
             _stored_extra_caption = bool(_caption_text and _caption_sent)
             # 异步持久化机器人自己发送的消息（带 asyncio.Lock，不阻塞主线程）
@@ -20266,9 +20273,9 @@ async def official_bot_main(handler):
         web_panel.start(
             _wp_loop,
             recall_fn=_wp_recall_fn,
-            send_fn=lambda text, group_openid=None, at_openids=None, official_msg_seq=None: send_message_official(
+            send_fn=lambda text, group_openid=None, at_openids=None, official_msg_seq=None, markdown=None: send_message_official(
                 text, group_openid=group_openid, at_openids=at_openids, bypass_check=True, no_retry=True,
-                official_msg_seq=official_msg_seq),
+                official_msg_seq=official_msg_seq, markdown=markdown),
             group_openid_resolver=_wp_group_openid,
             mute_fn=_wp_mute_fn,
         )

@@ -124,6 +124,37 @@ pending.then(async()=>{
   assert.equal(sendBtn.disabled,false);
   assert.equal(get('pendingImages.length'),0);
   assert.equal(run("document.getElementById('imgPreviews').innerHTML"),'');
+  // 3f) Text + 3 images are submitted together and cleared together after the single Markdown message succeeds.
+  typeInput('**标题** 一条消息');
+  run(`pendingImages=[{id:9401,dataUrl:'data:image/png;base64,AA==',filename:'a.png'},{id:9402,dataUrl:'data:image/png;base64,AA==',filename:'b.png'},{id:9403,dataUrl:'data:image/png;base64,AA==',filename:'c.png'}]; renderImgPreviews();
+    window.__comboCalls=[];
+    api=async function(url,opt){ window.__comboCalls.push(url.split('?')[0]); if(url.indexOf('/api/send_image')===0){ window.__comboBody=JSON.parse(opt.body); return {ok:true,mode:'markdown',text_sent:true,results:[{index:0,ok:true,msg_seq:1},{index:1,ok:true,msg_seq:1},{index:2,ok:true,msg_seq:1}]}; } return {ok:false,error:'unexpected /api/send call'}; };`);
+  await run('doSend()');
+  assert.deepEqual(jget('__comboCalls'),['/api/send_image'],'text+images must be ONE request (no /api/send)');
+  assert.equal(jget('__comboBody.text'),'**标题** 一条消息');
+  assert.equal(jget('__comboBody.images.length'),3);
+  assert.equal(get('pendingImages.length'),0);
+  assert.equal(run("document.getElementById('imgPreviews').innerHTML"),'');
+  assert.equal(input.value,'','input text must be cleared after combined Markdown success');
+  assert.equal(run("document.getElementById('sendMsg').textContent"),'已发送到当前群');
+  // 3g) Partial failure with text_sent: sent images/text cleared, only failed image stays.
+  typeInput('部分失败文字');
+  run(`pendingImages=[{id:9501,dataUrl:'data:image/png;base64,AA==',filename:'a.png'},{id:9502,dataUrl:'data:image/png;base64,AA==',filename:'b.png'},{id:9503,dataUrl:'data:image/png;base64,AA==',filename:'c.png'}]; renderImgPreviews();
+    api=async function(url,opt){ if(url.indexOf('/api/send_image')===0) return {ok:false,mode:'markdown',text_sent:true,results:[{index:0,ok:true,msg_seq:1},{index:1,ok:false,error:'图片过大：21.0 MB，QQ 官方图片上传上限为 20 MB'},{index:2,ok:true,msg_seq:1}]}; return {ok:false,error:'unexpected'}; };`);
+  await run('doSend()');
+  assert.deepEqual(jget('pendingImages.map(function(i){return i.id;})'),[9502]);
+  assert(run("document.getElementById('imgPreviews').innerHTML").includes('data-id="9502"'));
+  assert.equal(input.value,'','text was sent with the Markdown message so input must be cleared');
+  assert.match(run("document.getElementById('sendMsg').textContent"),/^已发送 2 张，1 张失败：图片过大/);
+  // 3h) Whole request failed (text_sent=false): text and all images stay in the input for retry.
+  typeInput('保留的文字');
+  run(`pendingImages=[{id:9601,dataUrl:'data:image/png;base64,AA==',filename:'a.png'},{id:9602,dataUrl:'data:image/png;base64,AA==',filename:'b.png'}]; renderImgPreviews();
+    api=async function(url,opt){ if(url.indexOf('/api/send_image')===0) return {ok:false,error:'网络错误',text_sent:false}; return {ok:false,error:'unexpected'}; };`);
+  await run('doSend()');
+  assert.equal(get('pendingImages.length'),2);
+  assert.equal(input.value,'保留的文字');
+  assert.match(run("document.getElementById('sendMsg').textContent"),/^已发送 0 张，2 张失败：网络错误；文字未发送，已保留在输入框/);
+  assert.equal(get('sending'),false);
   // 4) Error maps + recall failure/success update only on r.ok.
   assert.match(run("mapRecallErrorToMessage('err_code=40064004')"),/超/);
   assert.match(run("mapRecallErrorToMessage('err_code=40064010')"),/已撤回/);
