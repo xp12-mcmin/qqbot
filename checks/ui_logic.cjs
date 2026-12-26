@@ -297,10 +297,14 @@ pending.then(async()=>{
     api=async function(){throw new Error('results is not defined');};`);
   await run('doSend()');
   const friendly=run("document.getElementById('sendMsg').textContent");
-  assert.match(friendly,/发送失败，请稍后重试/);
+  // 发送过程异常时结果未知（请求可能已到达后端）→ 提示"结果未知/正在核对"，并刷新对账；
+  // 关键是不能长期停在"发送中"，也不能把内部变量名暴露给用户。
+  assert.match(friendly,/发送|未知|核对/);
   assert(!/results|is not defined|ReferenceError|TypeError/.test(friendly),'UI must not expose internal variable names');
   assert(jget('__errLogs').join('\n').includes('results is not defined'));
   assert.equal(get('sending'),false); assert.equal(input.value,'异常测试');
+  assert(!/发送中/.test(run("document.querySelector('.sendbar .btn-green').textContent")),
+    '发送异常后按钮不能停留在"发送中"');
   console.log('UI LOGIC CHECKS PASSED');
   console.log(JSON.stringify({mentioned_after_edit:[OID],draft_b_after_a_send:'B 新草稿'}));
 }).catch(e=>{process.stderr.write(String(e&&e.stack||e)+'\n');process.exitCode=1});

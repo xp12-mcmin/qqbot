@@ -590,10 +590,26 @@ function syncOpenidNames(msgs){
 }
 function debouncedLoad(){ clearTimeout(timer); timer=setTimeout(load,300); }
 function debouncedLoadGroups(){ clearTimeout(gTimer); gTimer=setTimeout(loadGroups,300); }
-function api(url,opt={}){
+function api(url,opt={},timeoutMs){
   const sep=url.includes('?')?'&':'?';
   opt.headers=Object.assign({'Content-Type':'application/json'},opt.headers||{});
-  return fetch(url+sep+'sid='+encodeURIComponent(sid),opt).then(r=>r.json()).catch(()=>({ok:false,error:'网络错误'}));
+  // 必须带超时：否则任何卡住的请求都会一直占着浏览器连接（每域名约 6 条），
+  // 卡满后整页连刷新都发不出去（表现为"发消息卡住 → 网页刷新不了"）。
+  const _isSend=/\/api\/(send|send_image|send_file|send_voice|chess\/start|chess\/stop)/.test(url);
+  const _ms=typeof timeoutMs==='number'?timeoutMs:(_isSend?45000:15000);
+  let _timer=null, _ctrl=null;
+  try{ _ctrl=new AbortController(); }catch(e){ _ctrl=null; }
+  if(_ctrl && opt.signal===undefined) opt.signal=_ctrl.signal;
+  const _to=new Promise(function(resolve){
+    _timer=setTimeout(function(){
+      try{ if(_ctrl) _ctrl.abort(); }catch(e){}
+      resolve({ok:false,error:'请求超时',timed_out:true});
+    },_ms);
+  });
+  const _req=fetch(url+sep+'sid='+encodeURIComponent(sid),opt)
+    .then(r=>r.json())
+    .catch(()=>({ok:false,error:'网络错误'}));
+  return Promise.race([_req,_to]).finally(function(){ if(_timer) clearTimeout(_timer); });
 }
 function showLogin(){ document.getElementById('authLoading').style.display='none'; document.getElementById('loginPanel').style.display='block'; document.getElementById('regPanel').style.display='none'; }
 function showRegister(){ document.getElementById('authLoading').style.display='none'; document.getElementById('loginPanel').style.display='none'; document.getElementById('regPanel').style.display='block'; }
@@ -632,9 +648,18 @@ async function showApp(){
   startMuteTicker();
   syncChessPanel();   // 初始化五子棋服务面板（仅登录态可用）
   // 0.3 秒局部刷新：消息区增量刷新 + 群列表未读/预览同步，整页不重绘、输入框焦点不丢
-  setInterval(function(){ load(); loadGroups(false); syncMuteStatus(); },300);
-  // 五子棋状态单独低频轮询（5s），避免影响消息区 0.3s 刷新
-  setInterval(function(){ syncChessPanel(); },5000);
+  setInterval(function(){
+    // 发送进行中：浏览器每域名连接数有限，刷新的 fetch 会和发送抢连接，
+    // 造成"发送卡住时刷新也卡"。发送期间只做轻量动作，发送结束后立即恢复。
+    if(sending){ return; }
+    load(); loadGroups(false); syncMuteStatus();
+  },300);
+}
+// 供轮询/测试复用的单次刷新（sending 时让路，避免与发送抢浏览器连接）
+function pollTick(){
+  if(sending) return false;
+  load(); loadGroups(false); syncMuteStatus();
+  return true;
 }
 // ===== 五子棋服务面板（仅 web-admin 登录态可操作；群指令只能查询）=====
 var chessBusy=false;
@@ -1539,7 +1564,7 @@ async function doSend(){
       return;
     }
     // ---- 纯文字（没有待发送图片）沿用原有 /api/send 流程 ----
-    let r;
+    let r={ok:false,error:'发送失败'};
     sentDraftChanged=function(){if(inputHistory[goid]===text)delete inputHistory[goid];};
     try{
       r=await api('/api/send',{method:'POST',body:JSON.stringify({group_openid:goid,text:clean,at_openids:atOids})});
@@ -1553,23 +1578,38 @@ async function doSend(){
       drafts['o:'+goid]=draft;
       delete inputHistory[goid];
     }
-    msg.textContent=(imageError?imageError+'；':'')+(r&&r.ok?'已发送到当前群'+(r.timed_out?'（响应超时）':''):mapErrorToMessage(r&&r.error));
-    msg.style.color=r.ok&&!imageError?'var(--green)':'var(--red)';
-    if(r.ok){
+    // 结果未知（超时/请求超时）：后端可能已经把消息发出去了。
+    // 绝不能一直显示"发送中"，也不能假装失败 —— 标记为"结果未知"并立即刷新对账。
+    const _unknown=!!(r&&r.timed_out);
+    if(_unknown){
+      msg.textContent='发送结果未知（已提交，可能已发出），正在核对…';
+      msg.style.color='var(--muted)';
+      forceScrollNext=Date.now();
+      if(currentDraftKey()==='o:'+goid)load();
+      // 稍后再核对一次，让实际已发出的消息显示出来
+      setTimeout(function(){ if(currentDraftKey()==='o:'+goid) load(); },2500);
+    }else{
+      msg.textContent=(imageError?imageError+'；':'')+(r&&r.ok?'已发送到当前群':mapErrorToMessage(r&&r.error));
+      msg.style.color=r.ok&&!imageError?'var(--green)':'var(--red)';
+    }
+    if(r&&r.ok){
       restoreDraftStorageText(draft.text);
       forceScrollNext=Date.now();
       if(currentDraftKey()==='o:'+goid)load();
-    }else if(r&&r.timed_out){
-      alert(mapErrorToMessage(r.error)+'，请刷新后确认是否已发送');
     }
   }catch(e){
+    // 发送过程异常：结果同样可能未知（请求可能已到达后端），不能只报失败也不刷新
     console.error('[中控台] doSend 发送失败详细日志:', e&&e.stack?e.stack:e, {group_openid:goid,imageCount:items.length,textLength:text.length});
-    msg.textContent='发送失败，请稍后重试；如不确定是否已发出，请刷新查看消息记录';
-    msg.style.color='var(--red)';
+    msg.textContent='发送请求异常，结果未知；正在核对是否已发出…';
+    msg.style.color='var(--muted)';
+    forceScrollNext=Date.now();
+    setTimeout(function(){ if(currentDraftKey()==='o:'+goid) load(); },2500);
   }finally{
     sentDraftChanged=null;
     sending=false;
     if(btn){btn.disabled=false;btn.textContent=origBtn;}
+    // 发送结束后立刻刷新一次，保证"已发出但网页还显示发送中"的情况立即对账
+    try{ if(currentDraftKey()==='o:'+goid) load(); loadGroups(false); }catch(e){}
   }
 }
 /* SEND_FINAL_REVIEW */
