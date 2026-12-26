@@ -211,6 +211,16 @@ pending.then(async()=>{
   assert.match(run("mapRecallErrorToMessage('err_code=40064010')"),/已撤回/);
   assert.match(run("mapRecallErrorToMessage('err_code=40062003')"),/无权限/);
   assert.match(run("mapErrorToMessage('HTTP 403 err_code=40034105')"),/群未开启机器人主动发言权限/);
+  // 3l) Only-@ (no other text) is allowed to send; the frontend must not block it before /api/send.
+  run(`__atOnlyInput=document.getElementById('sendText'); __atOnlyInput.value='@小红'; atList=[]; pendingImages=[]; renderImgPreviews();
+    atList=[{oid:${JSON.stringify(OID)},placeholder:'@小红',start:0,end:3}]; lastInputValue='@小红'; saveDraft();`);
+  run("var __atOnlyCalls=[]; api=async function(url,opt){ __atOnlyCalls.push({url:url.split('?')[0],body:opt&&opt.body?JSON.parse(opt.body):null}); if(url.indexOf('/api/send')===0) return {ok:true}; return {ok:false,error:'unexpected'}; };");
+  await run('doSend()');
+  assert.equal(jget('__atOnlyCalls.length'),1,'only-@ must reach /api/send, got '+jget('__atOnlyCalls.length'));
+  assert.equal(jget('__atOnlyCalls[0].url'),'/api/send','only-@ uses /api/send, not /api/send_image');
+  assert.equal(jget('__atOnlyCalls[0].body.text'),'','other words removed, @ placeholder stays out of text');
+  assert.equal(jget('__atOnlyCalls[0].body.at_openids.length'),1,'@ openid must be submitted');
+  assert.equal(input.value,'','success clears the @ draft');
   run(`var __recalled=false, __recMeta='', __tag=[], __fakeBtn={disabled:false,textContent:'撤回',dataset:{gid:'101',goid:'OPENID_A',mid:'M1'},
     closest:()=>({classList:{add:k=>{if(k==='recalled')__recalled=true;}},_msg:{recalled:false}}),
     parentElement:{querySelectorAll:()=>[],insertAdjacentHTML:(p,h)=>__tag.push(h)}};

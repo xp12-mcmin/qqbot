@@ -1267,7 +1267,8 @@ async function doSend(){
   const input=document.getElementById('sendText'), goid=currentGroupOpenid||currentGroup;
   if(!currentGroup||!goid){msg.textContent='请先在左侧选择群';msg.style.color='var(--red)';return;}
   const text=input.value;
-  if(!text.trim()&&!pendingImages.length){msg.textContent='请输入发送内容或粘贴图片（可先@人再输入文字）';msg.style.color='var(--red)';return;}
+  // 允许「只 @ 人」：文本可空，但 atList 里有 @ 成员即可发送；既无文字又无图又无 @ 才拦截
+  if(!text.trim()&&!pendingImages.length&&!(atList&&atList.length)){msg.textContent='请输入发送内容、@ 成员或粘贴图片';msg.style.color='var(--red)';return;}
   const items=pendingImages.slice();
   let draft=loadDraft(currentGroup,currentGroupOpenid);
   const origin=atList.filter(function(a){return a.end<=text.length&&text.slice(a.start,a.end)===a.placeholder;});

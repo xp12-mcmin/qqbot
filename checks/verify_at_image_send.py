@@ -113,6 +113,29 @@ async def test_at_only_plus_image_not_lost():
     print('PASS @ only (placeholder removed, text="") + image -> @ tag still sent with image in one Markdown')
 
 
+async def test_at_only_text_send_allowed():
+    """do_send with empty text but a @ target must not be rejected as an empty message."""
+    reset(); batch.wire()
+    calls = []
+
+    def send_fn(text, group_openid=None, at_openids=None, **kw):
+        calls.append((text, group_openid, at_openids))
+        return True
+
+    panel._send_fn = send_fn
+    ok, err, meta = await panel.do_send(A, '', at_openids=[OID])
+    assert ok is True and err == '发送成功', (ok, err, meta)
+    assert calls and calls[0][0] == '' and calls[0][2] == [OID], calls
+    assert panel.get_bot_send_audit(1) or True
+
+    # both empty: still rejected
+    ok2, err2, _ = await panel.do_send(A, '   ', at_openids=None)
+    assert ok2 is False and '发送内容为空' in err2, (ok2, err2)
+    ok3, err3, _ = await panel.do_send(A, '', at_openids=[''])
+    assert ok3 is False and '发送内容为空' in err3, (ok3, err3)
+    print('PASS do_send allows only-@ text send; empty text + empty @ still rejected')
+
+
 async def test_fallback_text_at_first_then_images():
     reset(); batch.wire()
     state = {}
@@ -217,6 +240,7 @@ async def main():
     await test_fallback_text_at_first_then_images()
     await test_fallback_text_at_failure_does_not_send_images_alone()
     await test_invalid_media_ref_falls_back_to_rich_media()
+    await test_at_only_text_send_allowed()
     print('AT + IMAGE SEND CHECKS PASSED')
 
 

@@ -1916,7 +1916,9 @@ def _msg_actually_sent(group_openid: str, text: str, within_sec: float = 30.0) -
 
 
 async def do_send(group_id_or_openid: str, text: str, at_openids=None):
-    if not text or not text.strip():
+    # at_openids 先规整：允许「只 @ 人」——文本可空，但只要有至少一个 @ 成员即可发送（@ 标签本身即消息内容）
+    _ats_in = [str(_a or "").strip() for _a in (at_openids if isinstance(at_openids, (list, tuple)) else []) if str(_a or "").strip()]
+    if not str(text or "").strip() and not _ats_in:
         return False, "发送内容为空", {}
     # group_id_or_openid 可为数字假群号 或 真实 group_openid
     _g = str(group_id_or_openid or "")
@@ -1930,13 +1932,7 @@ async def do_send(group_id_or_openid: str, text: str, at_openids=None):
         return False, "无法解析群 OpenID", {}
     if _send_fn is None:
         return False, "发送回调未注册", {}
-    # at_openids：额外 @ 的成员 openid 列表（配合文本中的 @昵称）
-    _ats = []
-    if isinstance(at_openids, (list, tuple)):
-        for _a in at_openids:
-            _ao = str(_a or "").strip()
-            if _ao:
-                _ats.append(_ao)
+    _ats = _ats_in
     from inspect import signature, Parameter
     _supports_ats = "at_openids" in signature(_send_fn).parameters
     _r = _send_fn(text, group_openid=goid, **({"at_openids": _ats} if _supports_ats else {}))
@@ -4617,7 +4613,8 @@ async function doSend(){
   const input=document.getElementById('sendText'), goid=currentGroupOpenid||currentGroup;
   if(!currentGroup||!goid){msg.textContent='请先在左侧选择群';msg.style.color='var(--red)';return;}
   const text=input.value;
-  if(!text.trim()&&!pendingImages.length){msg.textContent='请输入发送内容或粘贴图片（可先@人再输入文字）';msg.style.color='var(--red)';return;}
+  // 允许「只 @ 人」：文本可空，但 atList 里有 @ 成员即可发送；既无文字又无图又无 @ 才拦截
+  if(!text.trim()&&!pendingImages.length&&!(atList&&atList.length)){msg.textContent='请输入发送内容、@ 成员或粘贴图片';msg.style.color='var(--red)';return;}
   const items=pendingImages.slice();
   let draft=loadDraft(currentGroup,currentGroupOpenid);
   const origin=atList.filter(function(a){return a.end<=text.length&&text.slice(a.start,a.end)===a.placeholder;});
