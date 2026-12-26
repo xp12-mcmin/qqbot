@@ -18833,7 +18833,9 @@ def _提取官方错误(resp_body: str, resp_status: int = 0) -> str:
 
 async def _send_message_official_impl(message: str, user_openid=None, group_openid=None, official_msg_id=None,
                                 channel_id=None, markdown=None, bypass_check: bool = False,
-                                at_openids=None, official_msg_seq=None, no_retry: bool = False):
+                                at_openids=None, official_msg_seq=None, no_retry: bool = False,
+                                media_file_info=None, media_kind=None, media_name=None,
+                                media_size=None, media_duration=None):
     """发送官方消息 - 支持纯文本、图片、语音
     channel_id: 可选，频道（Guild）场景传入，用于路由到频道发送接口
     markdown: 可选，频道场景传入 Markdown 内容（msg_type:2），优先于纯文本
@@ -18875,6 +18877,49 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
     import random
     import time
     
+    # ============================================================
+    # 0. 网页中控台文件/语音：上传已拿到 file_info，直接用 msg_type=7 发文件卡片/语音条
+    #    只有官方 HTTP 200 且返回真实 msgid 才算成功；失败带上腾讯错误码/原因，不写缓存。
+    # ============================================================
+    if group_openid and media_file_info:
+        _mf_kind = str(media_kind or "file")
+        _mf_label = "语音" if _mf_kind == "voice" else "文件"
+        _mf_url = f"https://api.bot.qq.com/v2/groups/{group_openid}/messages"
+        _mf_payload = {"msg_type": 7, "media": {"file_info": str(media_file_info)}}
+        if official_msg_id:
+            _mf_payload["msg_id"] = official_msg_id
+        if official_msg_seq is not None:
+            _mf_payload["msg_seq"] = int(official_msg_seq)
+        print(f"[官方适配] 📤 发送{_mf_label}消息: name={media_name!r} size={media_size} "
+              f"duration={media_duration} group={str(group_openid)[:12]}... msg_seq={official_msg_seq}")
+        try:
+            async with aiohttp.ClientSession() as _mf_session:
+                async with _mf_session.post(_mf_url, json=_mf_payload, headers=headers,
+                                            timeout=aiohttp.ClientTimeout(total=30, connect=10)) as _mf_resp:
+                    _mf_body = await _mf_resp.text()
+                    if _mf_resp.status == 200:
+                        _mf_mid = _提取官方消息id(_mf_body)
+                        if not _mf_mid:
+                            _mf_err = f"官方返回 HTTP 200 但缺真实 msgid，未确认发送成功: {_mf_body[:200]}"
+                            print(f"[官方适配] ❌ {_mf_err} url={_mf_url}")
+                            return (False, _mf_err, _最终发送文本, _气囊拦截)
+                        print(f"[官方适配] ✅ {_mf_label}消息发送成功 msgid={_mf_mid[:40]} msg_seq={official_msg_seq}")
+                        return (True, _mf_mid, _最终发送文本, _气囊拦截)
+                    _mf_err = _提取官方错误(_mf_body, _mf_resp.status)
+                    print(f"[官方适配] ❌ 发送{_mf_label}消息失败: {_mf_err} url={_mf_url} "
+                          f"status={_mf_resp.status} 响应体={_mf_body[:500]!r}")
+                    return (False, _mf_err, _最终发送文本, _气囊拦截)
+        except asyncio.TimeoutError as _mf_te:
+            print(f"[官方适配] ⏱️ 发送{_mf_label}消息超时(30s) url={_mf_url} msg_seq={official_msg_seq}: "
+                  f"{type(_mf_te).__name__}: {_mf_te!r}")
+            return (False, "发送超时，结果未知", _最终发送文本, _气囊拦截)
+        except aiohttp.ClientError as _mf_ce:
+            print(f"[官方适配] ❌ 发送{_mf_label}消息网络错误 url={_mf_url}: {type(_mf_ce).__name__}: {_mf_ce}")
+            return (False, f"{type(_mf_ce).__name__}: {_mf_ce}", _最终发送文本, _气囊拦截)
+        except Exception as _mf_e:
+            print(f"[官方适配] ❌ 发送{_mf_label}消息异常: {type(_mf_e).__name__}: {_mf_e}")
+            return (False, f"{type(_mf_e).__name__}: {_mf_e}", _最终发送文本, _气囊拦截)
+
     # ============================================================
     # 1. 检测图片 CQ 码 (file:/// 路径 或 裸路径)
     # ============================================================
@@ -19356,7 +19401,9 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
 
 async def send_message_official(message: str, user_openid=None, group_openid=None, official_msg_id=None,
                                 channel_id=None, markdown=None, bypass_check: bool = False,
-                                at_openids=None, official_msg_seq=None, no_retry: bool = False):
+                                at_openids=None, official_msg_seq=None, no_retry: bool = False,
+                                media_file_info=None, media_kind=None, media_name=None,
+                                media_size=None, media_duration=None):
     """统一发送入口（兼容所有历史调用）：发送成功后把机器人自己发的群消息写入网页缓存。
     群消息发送成功 → web_panel.push_bot_message(...)；失败不记录。
     失败原因随任务返回；任务局部变量避免并发请求相互串错。模块级 LAST_SEND_ERROR 仅供旧调用读取。"""
@@ -19366,7 +19413,8 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
         message, user_openid=user_openid, group_openid=group_openid,
         official_msg_id=official_msg_id, channel_id=channel_id, markdown=markdown,
         bypass_check=bypass_check, at_openids=at_openids, official_msg_seq=official_msg_seq,
-        no_retry=no_retry)
+        no_retry=no_retry, media_file_info=media_file_info, media_kind=media_kind,
+        media_name=media_name, media_size=media_size, media_duration=media_duration)
     _error = ""
     _re_bot = __import__("re")
     _caption_sent = False
@@ -19424,24 +19472,33 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
             _media_url = ""
             _media_type = ""
             _media_file = ""
-            _mbi = _re_bot.search(r'\[CQ:image,file=([^\]]+)\]', _最终发送文本)
-            _mbv = _re_bot.search(r'\[CQ:video,file=([^\]]+)\]', _最终发送文本)
-            _mbr = _re_bot.search(r'\[CQ:record,file=([^\]]+)\]', _最终发送文本)
-            if _mbi:
-                _media_type = "image"
-                _media_file = _mbi.group(1).strip()
-            elif _mbv:
-                _media_type = "video"
-                _media_file = _mbv.group(1).strip()
-            elif _mbr:
-                _media_type = "voice"
-                _media_file = _mbr.group(1).strip()
-            if _media_file:
-                _f = _media_file.replace("file:///", "").replace("file://", "")
-                if os.path.exists(_f):
-                    _media_url = _f
-                else:
-                    _media_url = _media_file
+            _media_name = str(media_name or "")
+            _media_size = int(media_size or 0)
+            _media_duration = int(media_duration or 0)
+            if media_kind in ("file", "voice"):
+                # 网页中控台文件/语音：上传后拿 file_info 发的消息，元数据由调用方传入（不走 CQ 码解析）
+                _media_type = "file" if media_kind == "file" else "voice"
+                _media_file = _media_name or ("文件" if media_kind == "file" else "语音")
+                _media_url = ""
+            else:
+                _mbi = _re_bot.search(r'\[CQ:image,file=([^\]]+)\]', _最终发送文本)
+                _mbv = _re_bot.search(r'\[CQ:video,file=([^\]]+)\]', _最终发送文本)
+                _mbr = _re_bot.search(r'\[CQ:record,file=([^\]]+)\]', _最终发送文本)
+                if _mbi:
+                    _media_type = "image"
+                    _media_file = _mbi.group(1).strip()
+                elif _mbv:
+                    _media_type = "video"
+                    _media_file = _mbv.group(1).strip()
+                elif _mbr:
+                    _media_type = "voice"
+                    _media_file = _mbr.group(1).strip()
+                if _media_file:
+                    _f = _media_file.replace("file:///", "").replace("file://", "")
+                    if os.path.exists(_f):
+                        _media_url = _f
+                    else:
+                        _media_url = _media_file
             # 一条 Markdown 图文消息里可能有多张图片（全部 CQ 码都在这条消息的 history 文本里）
             _media_urls_all = []
             for _mim in _re_bot.finditer(r'\[CQ:image,file=([^\]]+)\]', _最终发送文本):
@@ -19454,7 +19511,8 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
                                        media_url=_media_url, media_type=_media_type, media_file=_media_file,
                                        msg_id=_sent_msg_id, intercepted=_气囊拦截, batch_commit=True,
                                        text_override=_caption_text, caption_once=True,
-                                       media_urls=_media_urls_all)
+                                       media_urls=_media_urls_all, media_name=_media_name,
+                                       media_size=_media_size, media_duration=_media_duration)
             _caption_sent = bool(_media_file and _caption_text)
             _stored_extra_caption = bool(_caption_text and _caption_sent)
             # 异步持久化机器人自己发送的消息（带 asyncio.Lock，不阻塞主线程）
@@ -20290,9 +20348,11 @@ async def official_bot_main(handler):
         web_panel.start(
             _wp_loop,
             recall_fn=_wp_recall_fn,
-            send_fn=lambda text, group_openid=None, at_openids=None, official_msg_seq=None, markdown=None: send_message_official(
+            send_fn=lambda text, group_openid=None, at_openids=None, official_msg_seq=None, markdown=None, media_file_info=None, media_kind=None, media_name=None, media_size=None, media_duration=None: send_message_official(
                 text, group_openid=group_openid, at_openids=at_openids, bypass_check=True, no_retry=True,
-                official_msg_seq=official_msg_seq, markdown=markdown),
+                official_msg_seq=official_msg_seq, markdown=markdown, media_file_info=media_file_info,
+                media_kind=media_kind, media_name=media_name, media_size=media_size,
+                media_duration=media_duration),
             group_openid_resolver=_wp_group_openid,
             mute_fn=_wp_mute_fn,
         )

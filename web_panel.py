@@ -65,6 +65,11 @@ LOG_HISTORY_LINES = 500     # 启动时从 group_messages.log 恢复的历史条
 MAX_JSON_BODY_BYTES = 1 << 20          # 普通接口请求体上限 1MB
 MAX_IMAGE_BODY_BYTES = 96 << 20        # 图片接口请求体上限 96MB（一次多图；3 张 20MB 原图 base64 后约 80MB）
 QQ_IMAGE_MAX_BYTES = 20 * 1024 * 1024  # QQ 官方富媒体图片(file_type=1)软限制 20MB
+MAX_FILE_BODY_BYTES = 96 << 20         # 文件接口 JSON(base64) 请求体上限 96MB
+MAX_VOICE_BODY_BYTES = 48 << 20        # 语音接口 JSON(base64) 请求体上限 48MB
+QQ_FILE_MAX_BYTES = 200 * 1024 * 1024  # QQ 官方文件(file_type=4)硬限制 200MB
+QQ_VOICE_MAX_BYTES = 20 * 1024 * 1024  # 语音条软限制 20MB，超过转文件发送
+QQ_VOICE_MAX_SECONDS = 300             # 语音条时长上限 5 分钟，超过转文件发送
 SALT_BYTES = 16
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "logs", "group_messages.log")
@@ -711,7 +716,8 @@ def push_message(onebot: dict):
 def push_bot_message(text: str, group_id: str, group_openid: str = "", nickname: str = "云朵",
                      media_url: str = "", media_type: str = "", media_file: str = "", msg_id: str = "",
                      intercepted: bool = False, text_override: str = None, caption_once: bool = False,
-                     batch_commit: bool = False, media_urls=None):
+                     batch_commit: bool = False, media_urls=None, media_name: str = "",
+                     media_size: int = 0, media_duration: int = 0):
     """机器人发送成功回调：把机器人自己发出的消息写入网页消息缓存。
     供主程序统一发送函数发送成功后调用，标记 sender 为机器人/云朵，前端显示 Bot 标签。
     media_url/media_type/media_file：若有媒体(图片/视频/语音)，传 URL 或本地文件路径及类型。
@@ -771,6 +777,9 @@ def push_bot_message(text: str, group_id: str, group_openid: str = "", nickname:
             "_bot_media_type": _media_type,
             "_bot_media_file": _media_file,
             "_bot_media_urls": _media_urls,
+            "_bot_media_name": str(media_name or ""),
+            "_bot_media_size": int(media_size or 0),
+            "_bot_media_duration": int(media_duration or 0),
             "_bot_text": _re.sub(r'\[CQ:[^\]]+\]', '', text_override).strip() if text_override is not None else _clean,
             "_caption_once": caption_once,
             "_batch_commit": batch_commit,
@@ -979,9 +988,23 @@ def _store_message(onebot: dict, pending_only: bool = False):
                             images.append(_bmf)
                 msg_type = "image"
             elif _bmt == "voice":
-                voices.append({"url": _bmu, "duration": 0})
+                try:
+                    _vdur = int(onebot.get("_bot_media_duration") or 0)
+                except Exception:
+                    _vdur = 0
+                voices.append({"url": _bmu, "duration": _vdur,
+                               "file": str(onebot.get("_bot_media_name") or _bmf or "")})
                 msg_type = "voice"
-            elif _bmt in ("video", "file"):
+            elif _bmt == "file":
+                # 网页中控台发送的文件卡片：记录文件类型、文件名、大小、msgid（下载链接留空，不指向已清理的临时文件）
+                try:
+                    _fsize = int(onebot.get("_bot_media_size") or 0)
+                except Exception:
+                    _fsize = 0
+                _fname = str(onebot.get("_bot_media_name") or _bmf or "文件")
+                files.append({"name": _fname, "size": _fsize, "url": _bmu or ""})
+                msg_type = "file"
+            elif _bmt == "video":
                 videos.append({"url": _bmu or _bmf, "duration": 0, "size": 0, "file": _bmf})
                 msg_type = "video"
         # 机器人发送的消息优先用 _bot_text（纯文本，去 CQ 码）；否则 raw_message；再否则拼接段文本
@@ -1217,7 +1240,7 @@ def _build_bot_log_line(text, group_id, group_openid, nickname, media_url, media
     _seg = []
     # 所有媒体路径均保留路径完整内容；路径不含 "|" 或换行，文本最后由独立字段还原。
     if media_type in ("image", "voice", "video", "file"):
-        _seg.append(f"[{ {'image':'图片','voice':'语音','video':'视频','file':'视频'}[media_type] }] {media_url or media_file}")
+        _seg.append(f"[{ {'image':'图片','voice':'语音','video':'视频','file':'文件'}[media_type] }] {media_url or media_file}")
     if _clean:
         _seg.insert(0, _clean)
     if not _seg:
@@ -1778,7 +1801,9 @@ def _unpack_web_send_result(_r) -> tuple:
     return bool(_r), "", {}
 
 
-async def _invoke_web_send(text_payload: str, goid: str, official_msg_seq=None, markdown=None, at_openids=None):
+async def _invoke_web_send(text_payload: str, goid: str, official_msg_seq=None, markdown=None, at_openids=None,
+                           media_file_info=None, media_kind=None, media_name=None, media_size=None,
+                           media_duration=None):
     """按回调支持的参数调用统一发送出口，返回 (ok, err, meta)。"""
     from inspect import signature
     _params = signature(_send_fn).parameters
@@ -1791,6 +1816,18 @@ async def _invoke_web_send(text_payload: str, goid: str, official_msg_seq=None, 
         if "markdown" not in _params:
             return False, "发送回调不支持 markdown 参数（无法走 msg_type=2 单条 Markdown 发送）", {}
         _kw["markdown"] = markdown
+    if media_file_info is not None:
+        if "media_file_info" not in _params:
+            return False, "发送回调不支持 media_file_info 参数（无法发送文件/语音消息）", {}
+        _kw["media_file_info"] = str(media_file_info)
+        if "media_kind" in _params:
+            _kw["media_kind"] = media_kind
+        if "media_name" in _params:
+            _kw["media_name"] = media_name
+        if "media_size" in _params:
+            _kw["media_size"] = int(media_size or 0)
+        if "media_duration" in _params:
+            _kw["media_duration"] = int(media_duration or 0)
     _r = _send_fn(text_payload, group_openid=goid, **_kw)
     if inspect.isawaitable(_r):
         _r = await _r
@@ -1987,6 +2024,455 @@ async def do_send_images(group_id_or_openid: str, images, at_openids=None, text:
     return (_failed == 0 and _text_sent), _err, {
         "results": _results, "sent": _sent, "total": _total,
         "timed_out": _timed_out, "text_sent": bool(_text_sent), "mode": _mode}
+
+
+# ==================== 网页文件 / 语音发送 ====================
+def _qq_error_detail(status, body):
+    """把 QQ 官方错误响应整理成可读文本（优先保留 err_code/code + message）。"""
+    try:
+        _j = json.loads(body or "{}")
+        if isinstance(_j, dict):
+            _code = _j.get("err_code")
+            if _code is None:
+                _code = _j.get("code")
+            _msg = _j.get("message") or _j.get("msg") or ""
+            if _code is not None or _msg:
+                return f"HTTP {status} [{_code}] {_msg}".strip()
+    except Exception:
+        pass
+    return f"HTTP {status} {str(body or '')[:300]}"
+
+
+def _decode_web_dataurl(dataurl):
+    """网页上传的 dataURL / 纯 base64 -> bytes。失败抛 ValueError。"""
+    _s = str(dataurl or "")
+    if not _s:
+        raise ValueError("缺少文件数据")
+    _b64 = _s.split(",", 1)[1] if "," in _s else _s
+    try:
+        return base64.b64decode(_b64)
+    except Exception as _de:
+        raise ValueError(f"文件 base64 解码失败：{type(_de).__name__}: {_de}")
+
+
+async def _group_upload_chunked(goid, data, filename, file_type):
+    """QQ 官方群富媒体分片上传（网页文件/语音用）：
+    upload_prepare → 每片 PUT → upload_part_finish → /files 合并，返回 (file_info, err)。
+    任何失败都返回可读错误（带 HTTP 状态码与官方响应体），绝不抛出。"""
+    import aiohttp
+    import hashlib as _hl
+    try:
+        import official_bot_adapter as _oba
+        _token = _oba.ensure_token()
+    except Exception as _te:
+        return "", f"获取 access_token 异常：{type(_te).__name__}: {_te}"
+    if not _token:
+        return "", "获取 QQ 官方 access_token 失败"
+    if not data:
+        return "", "文件数据为空"
+    _size = len(data)
+    _name = str(filename or "file.bin")
+    _hdr = {"Authorization": f"QQBot {_token}", "Content-Type": "application/json"}
+    _base = f"https://api.bot.qq.com/v2/groups/{goid}"
+    _to = aiohttp.ClientTimeout(total=60, connect=15)
+    _md5 = _hl.md5(data).hexdigest()
+    _sha1 = _hl.sha1(data).hexdigest()
+    _md5_10m = _hl.md5(data[:10002432]).hexdigest()
+    try:
+        async with aiohttp.ClientSession() as _sess:
+            _prep_url = _base + "/upload_prepare"
+            _prep = {"file_type": int(file_type), "file_size": str(_size), "file_name": _name,
+                     "md5": _md5, "sha1": _sha1, "md5_10m": _md5_10m}
+            print(f"[中控台] 📤 分片上传准备(file_type={file_type}): {_name} {_size} bytes -> POST {_prep_url}")
+            async with _sess.post(_prep_url, json=_prep, headers=_hdr, timeout=_to) as _resp:
+                _body = await _resp.text()
+                if _resp.status != 200:
+                    return "", f"upload_prepare 失败: {_qq_error_detail(_resp.status, _body)}"
+            try:
+                _pd = json.loads(_body or "{}")
+            except Exception:
+                return "", f"upload_prepare 响应无法解析: {_body[:200]}"
+            _uid = str(_pd.get("upload_id") or "")
+            _parts = _pd.get("parts") or []
+            _default_bs = int(_pd.get("block_size") or 0)
+            if not _uid or not _parts:
+                return "", f"upload_prepare 未返回 upload_id/parts: {_body[:200]}"
+            for _pi, _part in enumerate(_parts):
+                if not isinstance(_part, dict):
+                    continue
+                try:
+                    _idx = int(_part.get("index", _pi + 1) or (_pi + 1))
+                except Exception:
+                    _idx = _pi + 1
+                _purl = str(_part.get("presigned_url") or "")
+                if not _purl:
+                    return "", f"分片 {_idx} 缺少 presigned_url"
+                try:
+                    _bs = int(_part.get("block_size") or _default_bs or 0)
+                except Exception:
+                    _bs = _default_bs
+                if _bs > 0:
+                    _start = (_idx - 1) * _bs
+                    _chunk = data[_start:_start + _bs]
+                else:
+                    _chunk = data
+                if not _chunk:
+                    continue
+                print(f"[中控台] 📤 分片 {_idx}/{len(_parts)} PUT {len(_chunk)} bytes (file_type={file_type})")
+                async with _sess.put(_purl, data=_chunk,
+                                     headers={"Content-Type": "application/octet-stream"},
+                                     timeout=aiohttp.ClientTimeout(total=120, connect=20)) as _pr:
+                    _pb = await _pr.text()
+                    if _pr.status not in (200, 204):
+                        return "", f"分片 {_idx} PUT 失败: {_qq_error_detail(_pr.status, _pb)}"
+                _pf = {"upload_id": _uid, "part_index": _idx, "block_size": str(len(_chunk)),
+                       "md5": _hl.md5(_chunk).hexdigest()}
+                async with _sess.post(_base + "/upload_part_finish", json=_pf, headers=_hdr, timeout=_to) as _fr:
+                    _fb = await _fr.text()
+                    if _fr.status != 200:
+                        return "", f"分片 {_idx} 确认失败: {_qq_error_detail(_fr.status, _fb)}"
+            await asyncio.sleep(1)
+            _fin = {"file_type": int(file_type), "upload_id": _uid, "srv_send_msg": False, "file_name": _name}
+            async with _sess.post(_base + "/files", json=_fin, headers=_hdr, timeout=_to) as _rr:
+                _rb = await _rr.text()
+                if _rr.status != 200:
+                    return "", f"合并上传失败: {_qq_error_detail(_rr.status, _rb)}"
+            try:
+                _rd = json.loads(_rb or "{}")
+            except Exception:
+                return "", f"合并响应无法解析: {_rb[:200]}"
+            _fi = _rd.get("file_info")
+            if not _fi:
+                return "", f"合并响应未返回 file_info: {_rb[:200]}"
+            print(f"[中控台] ✅ 分片上传完成(file_type={file_type}): {_name} file_info={str(_fi)[:40]}...")
+            return str(_fi), ""
+    except asyncio.TimeoutError as _te2:
+        print(f"[中控台] ⏱️ 分片上传超时(file_type={file_type}): {type(_te2).__name__}: {_te2}")
+        return "", f"上传超时：{type(_te2).__name__}: {_te2}"
+    except Exception as _e:
+        import traceback as _tb
+        print(f"[中控台] ❌ 分片上传异常(file_type={file_type}): {type(_e).__name__}: {_e}\n{_tb.format_exc()}")
+        return "", f"上传异常：{type(_e).__name__}: {_e}"
+
+
+async def _group_file_upload_url(goid, url):
+    """URL 直传文件（file_type=4）：POST /files {url}，返回 (file_info, err)。"""
+    import aiohttp
+    try:
+        import official_bot_adapter as _oba
+        _token = _oba.ensure_token()
+    except Exception as _te:
+        return "", f"获取 access_token 异常：{type(_te).__name__}: {_te}"
+    if not _token:
+        return "", "获取 QQ 官方 access_token 失败"
+    _hdr = {"Authorization": f"QQBot {_token}", "Content-Type": "application/json"}
+    _endpoint = f"https://api.bot.qq.com/v2/groups/{goid}/files"
+    _payload = {"file_type": 4, "url": url, "srv_send_msg": False}
+    print(f"[中控台] 📤 URL 文件上传: POST {_endpoint} url={url[:160]}")
+    try:
+        async with aiohttp.ClientSession() as _sess:
+            async with _sess.post(_endpoint, json=_payload, headers=_hdr,
+                                  timeout=aiohttp.ClientTimeout(total=90, connect=15)) as _resp:
+                _body = await _resp.text()
+                if _resp.status != 200:
+                    return "", f"URL 文件上传失败: {_qq_error_detail(_resp.status, _body)}"
+        try:
+            _rd = json.loads(_body or "{}")
+        except Exception:
+            return "", f"URL 上传响应无法解析: {_body[:200]}"
+        _fi = _rd.get("file_info")
+        if not _fi:
+            return "", f"URL 上传未返回 file_info: {_body[:200]}"
+        print(f"[中控台] ✅ URL 文件上传成功 file_info={str(_fi)[:40]}...")
+        return str(_fi), ""
+    except asyncio.TimeoutError as _te2:
+        return "", f"URL 文件上传超时：{type(_te2).__name__}: {_te2}"
+    except Exception as _e:
+        import traceback as _tb
+        print(f"[中控台] ❌ URL 文件上传异常: {type(_e).__name__}: {_e}\n{_tb.format_exc()}")
+        return "", f"URL 文件上传异常：{type(_e).__name__}: {_e}"
+
+
+def _snapshot_bot_msg_ids():
+    try:
+        with _lock:
+            return {str(m.get("msg_id")) for m in _msgs if m.get("is_bot") and m.get("msg_id")}
+    except Exception:
+        return set()
+
+
+def _new_bot_msg_id(prev_ids):
+    """取本次发送后新增的机器人消息真实 msgid（用于回执给前端；记录失败返回空串）。"""
+    try:
+        with _lock:
+            for _m in reversed(_msgs):
+                if _m.get("is_bot") and _m.get("msg_id") and str(_m.get("msg_id")) not in (prev_ids or set()):
+                    return str(_m.get("msg_id"))
+    except Exception:
+        pass
+    return ""
+
+
+def _safe_upload_filename(filename, default_name=""):
+    try:
+        _n = os.path.basename(str(filename or "").replace("\\", "/")).strip().replace("\x00", "")
+    except Exception:
+        _n = ""
+    return _n or default_name
+
+
+def _new_upload_temp_path(filename, prefix="upload"):
+    _dir = os.path.join("data", "temp_uploads")
+    os.makedirs(_dir, exist_ok=True)
+    _base = _safe_upload_filename(filename, "file.bin")
+    return os.path.abspath(os.path.join(_dir, f"{prefix}_{int(time.time())}_{secrets.token_hex(4)}_{_base}"))
+
+
+def _probe_audio_duration(path):
+    """尽量获取音频时长（秒）。wav 直接解析；其余交给仓库自带 ffmpeg -i 解析 Duration；失败返回 0。"""
+    import re as _re
+    try:
+        if str(path).lower().endswith(".wav"):
+            import wave
+            with wave.open(path, "rb") as _wf:
+                _fr = _wf.getframerate()
+                _nf = _wf.getnframes()
+                if _fr > 0 and _nf > 0:
+                    return round(float(_nf) / float(_fr), 3)
+    except Exception:
+        pass
+    try:
+        import subprocess
+        import shutil
+        _exe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ffmpeg.exe")
+        if not os.path.exists(_exe):
+            _exe = shutil.which("ffmpeg") or ""
+        if _exe:
+            _cf = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            _cp = subprocess.run([_exe, "-hide_banner", "-i", path], stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, timeout=20, creationflags=_cf)
+            _txt = (_cp.stderr or b"").decode("utf-8", "ignore") + (_cp.stdout or b"").decode("utf-8", "ignore")
+            _m = _re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", _txt)
+            if _m:
+                return round(int(_m.group(1)) * 3600 + int(_m.group(2)) * 60 + float(_m.group(3)), 3)
+    except Exception as _pe:
+        print(f"[中控台] ⚠️ 音频时长探测失败: {type(_pe).__name__}: {_pe}")
+    return 0.0
+
+
+def _detect_audio_format(data):
+    """按文件头识别音频格式，返回 mp3/wav/ogg/silk 或空串。"""
+    try:
+        if data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+            return "wav"
+        if data[:4] == b"OggS":
+            return "ogg"
+        if data[:10] == b"\x02#!SILK_V3" or data[:9] == b"#!SILK_V3":
+            return "silk"
+        if data[:3] == b"ID3" or (len(data) > 1 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0):
+            return "mp3"
+    except Exception:
+        pass
+    return ""
+
+
+_AUDIO_FORMATS = ("mp3", "wav", "ogg", "silk")
+
+
+async def do_send_file(group_id_or_openid: str, file_dataurl: str = "", file_url: str = "", filename: str = ""):
+    """网页中控台发送文件：本地文件走 file_type=4 分片上传（upload_prepare→分片PUT→part_finish→合并）；
+    输入 URL 走官方 url 直传。拿到 file_info 后经统一发送出口用 msg_type=7 + media.file_info 发文件卡片。
+    返回 (ok, err, meta)。"""
+    _g = str(group_id_or_openid or "").strip()
+    if not _g:
+        return False, "缺少群 ID/OpenID", {}
+    _goid = _resolve_group_openid(_g) if _g.isdigit() else _g
+    if not _goid:
+        return False, "无法解析群 OpenID", {}
+    if _send_fn is None:
+        return False, "发送回调未注册", {}
+    _url = str(file_url or "").strip()
+    _name = _safe_upload_filename(filename, "")
+    _size = 0
+    _file_info = ""
+    _tmp = ""
+    if _url:
+        if not __import__("re").match(r"^https?://", _url, __import__("re").I):
+            return False, "文件 URL 需以 http:// 或 https:// 开头", {}
+        if not _name:
+            try:
+                from urllib.parse import unquote as _unq, urlparse as _up
+                _name = _unq(os.path.basename(_up(_url).path)) or "远程文件"
+            except Exception:
+                _name = "远程文件"
+        print(f"[中控台] 📤 发送 URL 文件: group_openid={_goid} url={_url[:160]} name={_name}")
+        _file_info, _uerr = await _group_file_upload_url(_goid, _url)
+        if not _file_info:
+            print(f"[中控台] ❌ URL 文件发送失败: {_uerr}")
+            return False, f"文件发送失败：{_uerr}", {}
+    else:
+        if not file_dataurl:
+            return False, "缺少文件数据或文件 URL", {}
+        try:
+            _data = _decode_web_dataurl(file_dataurl)
+        except ValueError as _de:
+            return False, str(_de), {}
+        _size = len(_data)
+        if _size > QQ_FILE_MAX_BYTES:
+            _msg = f"文件过大：{_size / 1024.0 / 1024.0:.1f} MB，QQ 官方文件上传上限为 {QQ_FILE_MAX_BYTES // (1024 * 1024)} MB"
+            print(f"[中控台] ❌ {_msg}")
+            return False, _msg, {}
+        if not _name:
+            _name = "file.bin"
+        _tmp = _new_upload_temp_path(_name, "file")
+        try:
+            def _write_file():
+                with open(_tmp, "wb") as _f:
+                    _f.write(_data)
+            await asyncio.to_thread(_write_file)
+        except Exception as _we:
+            print(f"[中控台] ❌ 文件临时文件写入失败: {type(_we).__name__}: {_we}")
+            return False, "文件临时文件写入失败", {}
+        print(f"[中控台] 📤 发送本地文件: group_openid={_goid} file={_name} size={_size} bytes (file_type=4 分片上传)")
+        _file_info, _uerr = await _group_upload_chunked(_goid, _data, _name, 4)
+        if not _file_info:
+            print(f"[中控台] ❌ 文件上传失败: {_uerr}")
+            try:
+                os.remove(_tmp)
+            except Exception:
+                pass
+            return False, f"文件发送失败：{_uerr}", {}
+    _seq = _next_image_msg_seq(1)
+    _prev_ids = _snapshot_bot_msg_ids()
+    try:
+        _ok, _err, _meta = await _invoke_web_send("", _goid, official_msg_seq=_seq,
+                                                   media_file_info=_file_info, media_kind="file",
+                                                   media_name=_name, media_size=_size)
+    except Exception as _se:
+        import traceback as _tb
+        print(f"[中控台] ❌ 文件消息发送异常: {type(_se).__name__}: {_se}\n{_tb.format_exc()}")
+        _ok, _err, _meta = False, f"{type(_se).__name__}: {_se}", {}
+    if _ok:
+        _mid = _new_bot_msg_id(_prev_ids)
+        print(f"[中控台] ✅ 文件发送成功: group_openid={_goid} file={_name} size={_size} msg_seq={_seq} msgid={_mid}")
+        _out = {"msg_id": _mid, "file_name": _name, "file_size": _size, "official_msg_seq": _seq}
+    else:
+        _err = str(_err or "发送失败")
+        print(f"[中控台] ❌ 文件消息发送失败: group_openid={_goid} file={_name} msg_seq={_seq} 原因={_err}")
+        _out = {"msg_id": "", "file_name": _name, "file_size": _size}
+    if _tmp:
+        try:
+            os.remove(_tmp)
+        except Exception:
+            pass
+    return _ok, (_err or "发送成功"), _out
+
+
+async def do_send_voice(group_id_or_openid: str, voice_dataurl: str, filename: str = "voice.mp3"):
+    """网页中控台发送语音：file_type=3 上传 → msg_type=7 语音条。
+    先探测时长/大小；超过语音条限制（>300s / >20MB）或上传/发送失败（如 40093013）时，
+    自动改用 file_type=4 重传并作为文件卡片发送，提示“语音超限，已转文件发送”。
+    返回 (ok, err, meta)。"""
+    _g = str(group_id_or_openid or "").strip()
+    if not _g:
+        return False, "缺少群 ID/OpenID", {}
+    _goid = _resolve_group_openid(_g) if _g.isdigit() else _g
+    if not _goid:
+        return False, "无法解析群 OpenID", {}
+    if _send_fn is None:
+        return False, "发送回调未注册", {}
+    if not voice_dataurl:
+        return False, "缺少语音数据", {}
+    try:
+        _data = _decode_web_dataurl(voice_dataurl)
+    except ValueError as _de:
+        return False, str(_de), {}
+    if not _data:
+        return False, "语音数据为空", {}
+    _fmt = _detect_audio_format(_data)
+    if _fmt not in _AUDIO_FORMATS:
+        _msg = "不支持的语音格式，仅支持 mp3/wav/ogg/silk"
+        print(f"[中控台] ❌ {_msg} file={filename}")
+        return False, _msg, {}
+    _name = _safe_upload_filename(filename, "voice." + _fmt)
+    _stem = os.path.splitext(_name)[0] or "voice"
+    _name = _stem + "." + _fmt   # 扩展名按真实格式对齐（QQ 按扩展名校验）
+    _size = len(_data)
+    _tmp = _new_upload_temp_path(_name, "voice")
+    try:
+        def _write_voice():
+            with open(_tmp, "wb") as _f:
+                _f.write(_data)
+        await asyncio.to_thread(_write_voice)
+    except Exception as _we:
+        print(f"[中控台] ❌ 语音临时文件写入失败: {type(_we).__name__}: {_we}")
+        return False, "语音临时文件写入失败", {}
+    _duration = 0.0
+    try:
+        _duration = await asyncio.to_thread(_probe_audio_duration, _tmp)
+    except Exception as _pe:
+        print(f"[中控台] ⚠️ 语音时长探测异常: {type(_pe).__name__}: {_pe}")
+    print(f"[中控台] 🎤 发送语音: group_openid={_goid} file={_name} format={_fmt} size={_size} bytes "
+          f"duration={_duration:.2f}s 上限={QQ_VOICE_MAX_SECONDS}s/{QQ_VOICE_MAX_BYTES // (1024 * 1024)}MB")
+    _err = ""
+    _why = ""
+    _ok = False
+    _fallback = False
+    _seq = 0
+    _notice = ""
+    _prev_ids = _snapshot_bot_msg_ids()
+    _over = (_duration > QQ_VOICE_MAX_SECONDS) or (_size > QQ_VOICE_MAX_BYTES)
+    if _over:
+        _why = (f"语音超过语音条限制（时长 {_duration:.1f}s / 上限 {QQ_VOICE_MAX_SECONDS}s，"
+                f"大小 {_size / 1024.0 / 1024.0:.1f} MB / 上限 {QQ_VOICE_MAX_BYTES // (1024 * 1024)} MB）")
+        print(f"[中控台] ⚠️ {_why}，直接转 file_type=4 文件发送")
+    else:
+        _fi, _uerr = await _group_upload_chunked(_goid, _data, _name, 3)
+        if not _fi:
+            _why = f"file_type=3 语音上传失败：{_uerr}"
+            print(f"[中控台] ⚠️ {_why}")
+        else:
+            _seq = _next_image_msg_seq(1)
+            _ok, _err, _meta = await _invoke_web_send("", _goid, official_msg_seq=_seq,
+                                                       media_file_info=_fi, media_kind="voice",
+                                                       media_name=_name, media_size=_size,
+                                                       media_duration=int(round(_duration)))
+            if not _ok:
+                _why = f"语音条发送失败：{_err}"
+                print(f"[中控台] ⚠️ {_why}")
+    if not _ok:
+        _fallback = True
+        _seq = _next_image_msg_seq(1)
+        print(f"[中控台] ⚠️ 语音超限/失败，降级 file_type=4 文件发送（原因：{_why}） msg_seq={_seq}")
+        _fi2, _uerr2 = await _group_upload_chunked(_goid, _data, _name, 4)
+        if _fi2:
+            _ok2, _err2, _meta2 = await _invoke_web_send("", _goid, official_msg_seq=_seq,
+                                                         media_file_info=_fi2, media_kind="file",
+                                                         media_name=_name, media_size=_size)
+            if _ok2:
+                _ok = True
+                _notice = "语音超限，已转文件发送"
+                print(f"[中控台] ✅ 语音超限已转文件发送成功: file={_name} msg_seq={_seq}")
+            else:
+                _err = f"{_why}；降级文件发送失败：{_err2}"
+        else:
+            _err = f"{_why}；降级文件上传失败：{_uerr2}"
+    try:
+        os.remove(_tmp)
+    except Exception:
+        pass
+    if _ok:
+        _mid = _new_bot_msg_id(_prev_ids)
+        print(f"[中控台] ✅ 语音发送成功: group_openid={_goid} file={_name} "
+              f"方式={'文件(降级)' if _fallback else '语音条'} msg_seq={_seq} msgid={_mid}"
+              f"{' 提示=' + _notice if _notice else ''}")
+        return True, "发送成功", {"msg_id": _mid, "file_name": _name, "file_size": _size,
+                                  "duration": _duration, "notice": _notice, "fallback": _fallback,
+                                  "official_msg_seq": _seq, "mode": "file" if _fallback else "voice"}
+    _err = str(_err or "语音发送失败")
+    print(f"[中控台] ❌ 语音发送失败: group_openid={_goid} file={_name} 原因={_err}")
+    return False, _err, {"msg_id": "", "file_name": _name, "file_size": _size, "duration": _duration,
+                         "notice": "", "fallback": _fallback}
 
 
 # ==================== HTTP Handler ====================
@@ -2306,12 +2792,24 @@ class Handler(BaseHTTPRequestHandler):
         query = parse_qs(parsed.query)
         path = parsed.path
         self._body_too_large = 0
-        _body_limit = MAX_IMAGE_BODY_BYTES if path == "/api/send_image" else MAX_JSON_BODY_BYTES
+        if path in ("/api/send_image", "/api/send_file"):
+            _body_limit = MAX_IMAGE_BODY_BYTES
+        elif path == "/api/send_voice":
+            _body_limit = MAX_VOICE_BODY_BYTES
+        else:
+            _body_limit = MAX_JSON_BODY_BYTES
         body = self._read_body(_body_limit)
         if body is None:
             _got_mb = self._body_too_large / 1024.0 / 1024.0
-            _msg = (f"请求体过大（{_got_mb:.1f} MB），该接口上限 {_body_limit / 1024.0 / 1024.0:.0f} MB；"
-                    + ("图片本身不能超过 20 MB，请压缩后重试" if path == "/api/send_image" else "请精简请求内容"))
+            if path == "/api/send_image":
+                _hint = "图片本身不能超过 20 MB，请压缩后重试"
+            elif path == "/api/send_file":
+                _hint = "请换用较小的文件后重试"
+            elif path == "/api/send_voice":
+                _hint = "语音文件过大，请压缩后重试"
+            else:
+                _hint = "请精简请求内容"
+            _msg = (f"请求体过大（{_got_mb:.1f} MB），该接口上限 {_body_limit / 1024.0 / 1024.0:.0f} MB；" + _hint)
             print(f"[中控台] ⚠️ 拒绝过大的 POST {path}: Content-Length={self._body_too_large} ({_got_mb:.1f} MB)，上限 {_body_limit} bytes")
             self._send_json({"ok": False, "error": _msg}, 413)
             return
@@ -2409,6 +2907,44 @@ class Handler(BaseHTTPRequestHandler):
                 _resp["text_sent"] = bool(_meta.get("text_sent", False))
                 _resp["mode"] = str(_meta.get("mode") or "")
             self._send_json(_resp)
+        elif path == "/api/send_file":
+            _gt = str(body.get("group_openid", "") or body.get("group_id", "") or "")
+            _r = do_send_file(_gt,
+                              file_dataurl=str(body.get("file_data") or body.get("data") or ""),
+                              file_url=str(body.get("url") or body.get("file_url") or ""),
+                              filename=str(body.get("filename") or ""))
+            if inspect.isawaitable(_r):
+                _r = asyncio.run(_r)
+            if isinstance(_r, tuple):
+                _ok = bool(_r[0])
+                _err = _r[1] if len(_r) >= 2 else ""
+                _meta = _r[2] if len(_r) >= 3 and isinstance(_r[2], dict) else {}
+            else:
+                _ok, _err, _meta = bool(_r), "", {}
+            self._send_json({"ok": _ok, "error": _err, "msg_id": str(_meta.get("msg_id") or ""),
+                             "file_name": str(_meta.get("file_name") or ""),
+                             "file_size": int(_meta.get("file_size", 0) or 0),
+                             "notice": str(_meta.get("notice") or "")})
+        elif path == "/api/send_voice":
+            _gt = str(body.get("group_openid", "") or body.get("group_id", "") or "")
+            _r = do_send_voice(_gt,
+                               str(body.get("voice_data") or body.get("audio_data") or body.get("data") or ""),
+                               filename=str(body.get("filename") or "voice.mp3"))
+            if inspect.isawaitable(_r):
+                _r = asyncio.run(_r)
+            if isinstance(_r, tuple):
+                _ok = bool(_r[0])
+                _err = _r[1] if len(_r) >= 2 else ""
+                _meta = _r[2] if len(_r) >= 3 and isinstance(_r[2], dict) else {}
+            else:
+                _ok, _err, _meta = bool(_r), "", {}
+            self._send_json({"ok": _ok, "error": _err, "msg_id": str(_meta.get("msg_id") or ""),
+                             "file_name": str(_meta.get("file_name") or ""),
+                             "file_size": int(_meta.get("file_size", 0) or 0),
+                             "notice": str(_meta.get("notice") or ""),
+                             "fallback": bool(_meta.get("fallback")),
+                             "duration": _meta.get("duration", 0),
+                             "mode": str(_meta.get("mode") or "")})
         else:
             self._send_json({"ok": False, "error": "not found"}, 404)
 
@@ -2584,6 +3120,11 @@ body{background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,Segoe UI,M
 .sendbar{display:flex;gap:10px;align-items:center;padding:12px 16px;border-top:1px solid var(--border);background:var(--card)}
 .sendbar input[type=text]{flex:1;min-width:160px;background:var(--bg);border:1px solid var(--border);color:var(--fg);padding:10px 12px;border-radius:8px;font-size:14px}
 .sendbar input[type=text]:focus{outline:none;border-color:var(--accent)}
+.attachbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 16px 0;border-top:1px solid var(--border);background:var(--card)}
+.attachbar input[type=text]{flex:1;min-width:160px;background:var(--bg);border:1px solid var(--border);color:var(--fg);padding:7px 10px;border-radius:8px;font-size:13px}
+.attachbar input[type=text]:focus{outline:none;border-color:var(--accent)}
+.attachbar + .sendbar{border-top:none;padding-top:8px}
+.attachbar button[disabled],.sendbar button[disabled]{opacity:.55;cursor:not-allowed}
 .img-preview-item{position:relative;display:inline-block;margin-right:4px}
 .img-preview-item img{display:block;height:40px;border-radius:6px;border:1px solid var(--border);background:var(--card2)}
 .img-preview-del{position:absolute;top:-6px;right:-6px;width:18px;height:18px;border-radius:50%;border:1px solid var(--red);background:var(--bg);color:var(--red);font-size:11px;line-height:14px;padding:0;cursor:pointer}
@@ -2671,6 +3212,14 @@ input,select{font-family:inherit}
       <div class="c-right" id="curStats"></div>
     </header>
     <div id="msgs"><div class="empty">请选择左侧群会话</div></div>
+    <div class="attachbar" id="attachBar">
+      <button class="btn" id="btnSendFile" title="选择本地文件，分片上传后以文件卡片发送" onclick="pickFile()">📎 发送文件</button>
+      <input type="file" id="filePick" style="display:none" onchange="fileToSendFile(this)">
+      <input type="text" id="fileUrlInput" placeholder="或输入文件 URL（https://...）" onkeydown="if(event.key==='Enter'){event.preventDefault();sendFileUrlFromInput();}">
+      <button class="btn" id="btnSendFileUrl" title="URL 交给 QQ 官方下载转存后以文件卡片发送" onclick="sendFileUrlFromInput()">🔗 发送URL文件</button>
+      <button class="btn" id="btnSendVoice" title="选择本地音频发送语音条（超限自动转文件发送）" onclick="pickVoice()">🎤 发送语音</button>
+      <input type="file" id="voicePick" accept=".mp3,.wav,.ogg,.silk,audio/mpeg,audio/wav,audio/ogg" style="display:none" onchange="fileToSendVoice(this)">
+    </div>
     <div class="sendbar">
       <button class="btn" id="btnPasteImg" title="粘贴图片发送（Ctrl+V）" onclick="pickImage()">🖼️ 粘贴</button>
       <input type="file" id="fileImg" accept="image/*" style="display:none" onchange="fileToSendImage(this)">
@@ -2810,6 +3359,106 @@ function fileToSendImage(input){
     })(files[f]);
   }
   input.value='';
+}
+// ===== 发送文件 / 语音（复用统一发送出口；本地文件分片上传，URL 直传）=====
+function _mediaBusyStart(){
+  if(sending) return false;
+  sending=true;
+  var sb=document.querySelector('.sendbar .btn-green'); if(sb){sb.disabled=true;sb.textContent='发送中...';}
+  ['btnSendFile','btnSendFileUrl','btnSendVoice'].forEach(function(id){var b=document.getElementById(id);if(b)b.disabled=true;});
+  return true;
+}
+function _mediaBusyEnd(){
+  sending=false;
+  var sb=document.querySelector('.sendbar .btn-green'); if(sb){sb.disabled=false;sb.textContent='发送';}
+  ['btnSendFile','btnSendFileUrl','btnSendVoice'].forEach(function(id){var b=document.getElementById(id);if(b)b.disabled=false;});
+}
+function _setSendStatus(text,color){ var m=document.getElementById('sendMsg'); if(m){m.textContent=text;m.style.color=color||'var(--muted)';} }
+function pickFile(){ if(sending) return; var el=document.getElementById('filePick'); if(el) el.click(); }
+function pickVoice(){ if(sending) return; var el=document.getElementById('voicePick'); if(el) el.click(); }
+function readFileDataUrl(file){
+  return new Promise(function(resolve){
+    try{ var r=new FileReader(); r.onload=function(){resolve(r.result);}; r.onerror=function(){resolve('');}; r.readAsDataURL(file); }
+    catch(e){ resolve(''); }
+  });
+}
+async function sendFileObject(file){
+  var goid=currentGroupOpenid||currentGroup;
+  if(!currentGroup||!goid){_setSendStatus('请先在左侧选择群','var(--red)');return false;}
+  if(!_mediaBusyStart()) return false;
+  _setSendStatus('正在上传文件 '+file.name+' ...','var(--muted)');
+  try{
+    var dataUrl=await readFileDataUrl(file);
+    if(!dataUrl){_setSendStatus('读取文件失败','var(--red)');return false;}
+    var r=await api('/api/send_file',{method:'POST',body:JSON.stringify({group_openid:goid,filename:file.name,file_data:dataUrl})});
+    if(r&&r.ok){
+      _setSendStatus('文件已发送：'+(r.file_name||file.name)+(r.file_size?('（'+fmtSize(r.file_size)+'）'):'')+(r.msg_id?(' msgid='+r.msg_id):''),'var(--green)');
+      forceScrollNext=Date.now(); if(typeof load==='function'&&currentDraftKey()==='o:'+goid)load();
+      return true;
+    }
+    _setSendStatus('文件发送失败：'+mapErrorToMessage(r&&r.error),'var(--red)');
+    return false;
+  }catch(e){
+    console.error('[中控台] 文件发送异常:',e&&e.stack?e.stack:e);
+    _setSendStatus('文件发送失败，请稍后重试','var(--red)'); return false;
+  }finally{ _mediaBusyEnd(); }
+}
+function fileToSendFile(input){
+  var file=input.files&&input.files[0]; try{input.value='';}catch(e){}
+  if(file) sendFileObject(file);
+}
+async function sendFileUrlRequest(url){
+  var goid=currentGroupOpenid||currentGroup;
+  if(!currentGroup||!goid){_setSendStatus('请先在左侧选择群','var(--red)');return false;}
+  url=String(url||'').trim();
+  if(!(url.indexOf('http://')===0||url.indexOf('https://')===0)){_setSendStatus('文件 URL 需以 http:// 或 https:// 开头','var(--red)');return false;}
+  if(!_mediaBusyStart()) return false;
+  _setSendStatus('正在发送 URL 文件...','var(--muted)');
+  try{
+    var r=await api('/api/send_file',{method:'POST',body:JSON.stringify({group_openid:goid,url:url})});
+    if(r&&r.ok){
+      var inp=document.getElementById('fileUrlInput'); if(inp) inp.value='';   // 成功后清空 URL 输入区
+      _setSendStatus('文件已发送：'+(r.file_name||'远程文件')+(r.file_size?('（'+fmtSize(r.file_size)+'）'):'')+(r.msg_id?(' msgid='+r.msg_id):''),'var(--green)');
+      forceScrollNext=Date.now(); if(typeof load==='function'&&currentDraftKey()==='o:'+goid)load();
+      return true;
+    }
+    _setSendStatus('文件发送失败：'+mapErrorToMessage(r&&r.error),'var(--red)');
+    return false;
+  }catch(e){
+    console.error('[中控台] URL 文件发送异常:',e&&e.stack?e.stack:e);
+    _setSendStatus('文件发送失败，请稍后重试','var(--red)'); return false;
+  }finally{ _mediaBusyEnd(); }
+}
+function sendFileUrlFromInput(){
+  var inp=document.getElementById('fileUrlInput'); var u=inp?inp.value:'';
+  if(!String(u||'').trim()){_setSendStatus('请输入文件 URL','var(--red)');return;}
+  sendFileUrlRequest(u);
+}
+async function sendVoiceObject(file){
+  var goid=currentGroupOpenid||currentGroup;
+  if(!currentGroup||!goid){_setSendStatus('请先在左侧选择群','var(--red)');return false;}
+  if(!_mediaBusyStart()) return false;
+  _setSendStatus('正在上传语音 '+file.name+' ...','var(--muted)');
+  try{
+    var dataUrl=await readFileDataUrl(file);
+    if(!dataUrl){_setSendStatus('读取语音失败','var(--red)');return false;}
+    var r=await api('/api/send_voice',{method:'POST',body:JSON.stringify({group_openid:goid,filename:file.name,voice_data:dataUrl})});
+    if(r&&r.ok){
+      var okText=(r.notice?r.notice+'；':'')+'语音已发送'+(r.file_name?('（'+r.file_name+'）'):'')+(r.msg_id?(' msgid='+r.msg_id):'');
+      _setSendStatus(okText, r.notice?'var(--yellow,#d29922)':'var(--green)');
+      forceScrollNext=Date.now(); if(typeof load==='function'&&currentDraftKey()==='o:'+goid)load();
+      return true;
+    }
+    _setSendStatus('语音发送失败：'+mapErrorToMessage(r&&r.error),'var(--red)');
+    return false;
+  }catch(e){
+    console.error('[中控台] 语音发送异常:',e&&e.stack?e.stack:e);
+    _setSendStatus('语音发送失败，请稍后重试','var(--red)'); return false;
+  }finally{ _mediaBusyEnd(); }
+}
+function fileToSendVoice(input){
+  var file=input.files&&input.files[0]; try{input.value='';}catch(e){}
+  if(file) sendVoiceObject(file);
 }
 var currentGroup='';          // 当前查看的群 group_id（数字假群号）
 var currentGroupOpenid='';    // 当前群的真实 group_openid

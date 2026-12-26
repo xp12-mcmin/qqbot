@@ -113,6 +113,11 @@ body{background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,Segoe UI,M
 .sendbar{display:flex;gap:10px;align-items:center;padding:12px 16px;border-top:1px solid var(--border);background:var(--card)}
 .sendbar input[type=text]{flex:1;min-width:160px;background:var(--bg);border:1px solid var(--border);color:var(--fg);padding:10px 12px;border-radius:8px;font-size:14px}
 .sendbar input[type=text]:focus{outline:none;border-color:var(--accent)}
+.attachbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 16px 0;border-top:1px solid var(--border);background:var(--card)}
+.attachbar input[type=text]{flex:1;min-width:160px;background:var(--bg);border:1px solid var(--border);color:var(--fg);padding:7px 10px;border-radius:8px;font-size:13px}
+.attachbar input[type=text]:focus{outline:none;border-color:var(--accent)}
+.attachbar + .sendbar{border-top:none;padding-top:8px}
+.attachbar button[disabled],.sendbar button[disabled]{opacity:.55;cursor:not-allowed}
 .img-preview-item{position:relative;display:inline-block;margin-right:4px}
 .img-preview-item img{display:block;height:40px;border-radius:6px;border:1px solid var(--border);background:var(--card2)}
 .img-preview-del{position:absolute;top:-6px;right:-6px;width:18px;height:18px;border-radius:50%;border:1px solid var(--red);background:var(--bg);color:var(--red);font-size:11px;line-height:14px;padding:0;cursor:pointer}
@@ -200,6 +205,14 @@ input,select{font-family:inherit}
       <div class="c-right" id="curStats"></div>
     </header>
     <div id="msgs"><div class="empty">请选择左侧群会话</div></div>
+    <div class="attachbar" id="attachBar">
+      <button class="btn" id="btnSendFile" title="选择本地文件，分片上传后以文件卡片发送" onclick="pickFile()">📎 发送文件</button>
+      <input type="file" id="filePick" style="display:none" onchange="fileToSendFile(this)">
+      <input type="text" id="fileUrlInput" placeholder="或输入文件 URL（https://...）" onkeydown="if(event.key==='Enter'){event.preventDefault();sendFileUrlFromInput();}">
+      <button class="btn" id="btnSendFileUrl" title="URL 交给 QQ 官方下载转存后以文件卡片发送" onclick="sendFileUrlFromInput()">🔗 发送URL文件</button>
+      <button class="btn" id="btnSendVoice" title="选择本地音频发送语音条（超限自动转文件发送）" onclick="pickVoice()">🎤 发送语音</button>
+      <input type="file" id="voicePick" accept=".mp3,.wav,.ogg,.silk,audio/mpeg,audio/wav,audio/ogg" style="display:none" onchange="fileToSendVoice(this)">
+    </div>
     <div class="sendbar">
       <button class="btn" id="btnPasteImg" title="粘贴图片发送（Ctrl+V）" onclick="pickImage()">🖼️ 粘贴</button>
       <input type="file" id="fileImg" accept="image/*" style="display:none" onchange="fileToSendImage(this)">
@@ -339,6 +352,106 @@ function fileToSendImage(input){
     })(files[f]);
   }
   input.value='';
+}
+// ===== 发送文件 / 语音（复用统一发送出口；本地文件分片上传，URL 直传）=====
+function _mediaBusyStart(){
+  if(sending) return false;
+  sending=true;
+  var sb=document.querySelector('.sendbar .btn-green'); if(sb){sb.disabled=true;sb.textContent='发送中...';}
+  ['btnSendFile','btnSendFileUrl','btnSendVoice'].forEach(function(id){var b=document.getElementById(id);if(b)b.disabled=true;});
+  return true;
+}
+function _mediaBusyEnd(){
+  sending=false;
+  var sb=document.querySelector('.sendbar .btn-green'); if(sb){sb.disabled=false;sb.textContent='发送';}
+  ['btnSendFile','btnSendFileUrl','btnSendVoice'].forEach(function(id){var b=document.getElementById(id);if(b)b.disabled=false;});
+}
+function _setSendStatus(text,color){ var m=document.getElementById('sendMsg'); if(m){m.textContent=text;m.style.color=color||'var(--muted)';} }
+function pickFile(){ if(sending) return; var el=document.getElementById('filePick'); if(el) el.click(); }
+function pickVoice(){ if(sending) return; var el=document.getElementById('voicePick'); if(el) el.click(); }
+function readFileDataUrl(file){
+  return new Promise(function(resolve){
+    try{ var r=new FileReader(); r.onload=function(){resolve(r.result);}; r.onerror=function(){resolve('');}; r.readAsDataURL(file); }
+    catch(e){ resolve(''); }
+  });
+}
+async function sendFileObject(file){
+  var goid=currentGroupOpenid||currentGroup;
+  if(!currentGroup||!goid){_setSendStatus('请先在左侧选择群','var(--red)');return false;}
+  if(!_mediaBusyStart()) return false;
+  _setSendStatus('正在上传文件 '+file.name+' ...','var(--muted)');
+  try{
+    var dataUrl=await readFileDataUrl(file);
+    if(!dataUrl){_setSendStatus('读取文件失败','var(--red)');return false;}
+    var r=await api('/api/send_file',{method:'POST',body:JSON.stringify({group_openid:goid,filename:file.name,file_data:dataUrl})});
+    if(r&&r.ok){
+      _setSendStatus('文件已发送：'+(r.file_name||file.name)+(r.file_size?('（'+fmtSize(r.file_size)+'）'):'')+(r.msg_id?(' msgid='+r.msg_id):''),'var(--green)');
+      forceScrollNext=Date.now(); if(typeof load==='function'&&currentDraftKey()==='o:'+goid)load();
+      return true;
+    }
+    _setSendStatus('文件发送失败：'+mapErrorToMessage(r&&r.error),'var(--red)');
+    return false;
+  }catch(e){
+    console.error('[中控台] 文件发送异常:',e&&e.stack?e.stack:e);
+    _setSendStatus('文件发送失败，请稍后重试','var(--red)'); return false;
+  }finally{ _mediaBusyEnd(); }
+}
+function fileToSendFile(input){
+  var file=input.files&&input.files[0]; try{input.value='';}catch(e){}
+  if(file) sendFileObject(file);
+}
+async function sendFileUrlRequest(url){
+  var goid=currentGroupOpenid||currentGroup;
+  if(!currentGroup||!goid){_setSendStatus('请先在左侧选择群','var(--red)');return false;}
+  url=String(url||'').trim();
+  if(!(url.indexOf('http://')===0||url.indexOf('https://')===0)){_setSendStatus('文件 URL 需以 http:// 或 https:// 开头','var(--red)');return false;}
+  if(!_mediaBusyStart()) return false;
+  _setSendStatus('正在发送 URL 文件...','var(--muted)');
+  try{
+    var r=await api('/api/send_file',{method:'POST',body:JSON.stringify({group_openid:goid,url:url})});
+    if(r&&r.ok){
+      var inp=document.getElementById('fileUrlInput'); if(inp) inp.value='';   // 成功后清空 URL 输入区
+      _setSendStatus('文件已发送：'+(r.file_name||'远程文件')+(r.file_size?('（'+fmtSize(r.file_size)+'）'):'')+(r.msg_id?(' msgid='+r.msg_id):''),'var(--green)');
+      forceScrollNext=Date.now(); if(typeof load==='function'&&currentDraftKey()==='o:'+goid)load();
+      return true;
+    }
+    _setSendStatus('文件发送失败：'+mapErrorToMessage(r&&r.error),'var(--red)');
+    return false;
+  }catch(e){
+    console.error('[中控台] URL 文件发送异常:',e&&e.stack?e.stack:e);
+    _setSendStatus('文件发送失败，请稍后重试','var(--red)'); return false;
+  }finally{ _mediaBusyEnd(); }
+}
+function sendFileUrlFromInput(){
+  var inp=document.getElementById('fileUrlInput'); var u=inp?inp.value:'';
+  if(!String(u||'').trim()){_setSendStatus('请输入文件 URL','var(--red)');return;}
+  sendFileUrlRequest(u);
+}
+async function sendVoiceObject(file){
+  var goid=currentGroupOpenid||currentGroup;
+  if(!currentGroup||!goid){_setSendStatus('请先在左侧选择群','var(--red)');return false;}
+  if(!_mediaBusyStart()) return false;
+  _setSendStatus('正在上传语音 '+file.name+' ...','var(--muted)');
+  try{
+    var dataUrl=await readFileDataUrl(file);
+    if(!dataUrl){_setSendStatus('读取语音失败','var(--red)');return false;}
+    var r=await api('/api/send_voice',{method:'POST',body:JSON.stringify({group_openid:goid,filename:file.name,voice_data:dataUrl})});
+    if(r&&r.ok){
+      var okText=(r.notice?r.notice+'；':'')+'语音已发送'+(r.file_name?('（'+r.file_name+'）'):'')+(r.msg_id?(' msgid='+r.msg_id):'');
+      _setSendStatus(okText, r.notice?'var(--yellow,#d29922)':'var(--green)');
+      forceScrollNext=Date.now(); if(typeof load==='function'&&currentDraftKey()==='o:'+goid)load();
+      return true;
+    }
+    _setSendStatus('语音发送失败：'+mapErrorToMessage(r&&r.error),'var(--red)');
+    return false;
+  }catch(e){
+    console.error('[中控台] 语音发送异常:',e&&e.stack?e.stack:e);
+    _setSendStatus('语音发送失败，请稍后重试','var(--red)'); return false;
+  }finally{ _mediaBusyEnd(); }
+}
+function fileToSendVoice(input){
+  var file=input.files&&input.files[0]; try{input.value='';}catch(e){}
+  if(file) sendVoiceObject(file);
 }
 var currentGroup='';          // 当前查看的群 group_id（数字假群号）
 var currentGroupOpenid='';    // 当前群的真实 group_openid

@@ -17,7 +17,7 @@ const ctxHosts={console,Math,JSON,Date,Promise,ArrayBuffer,String,Object,Number,
   localStorage:{getItem:k=>local[k]??null,setItem:(k,v)=>local[k]=String(v),removeItem:k=>delete local[k]},
   sessionStorage:{getItem:k=>sessions[k]??null,setItem:(k,v)=>sessions[k]=String(v),removeItem:k=>delete sessions[k]},
   alert:t=>events.alerts.push(String(t)),confirm:()=>true,setInterval:()=>1,clearInterval:()=>{},clearTimeout:()=>{},setTimeout:(f,t)=>{return 0;},
-  location:{reload:()=>{}},FileReader:class{},fetch:async()=>({json:async()=>({ok:true})}),document,window:null,self:null,globalThis:null,
+  location:{reload:()=>{}},FileReader:class{readAsDataURL(f){this.result=(f&&f.__dataUrl)||'data:application/octet-stream;base64,AA==';if(this.onload)this.onload();}},fetch:async()=>({json:async()=>({ok:true})}),document,window:null,self:null,globalThis:null,
   Event:class{constructor(type){this.type=type}},encodeURIComponent,decodeURIComponent,parseInt,isNaN,performance};
 ctxHosts.window=ctxHosts;ctxHosts.self=ctxHosts;ctxHosts.globalThis=ctxHosts;
 const ctx=vm.createContext(ctxHosts);
@@ -155,6 +155,42 @@ pending.then(async()=>{
   assert.equal(input.value,'保留的文字');
   assert.match(run("document.getElementById('sendMsg').textContent"),/^已发送 0 张，2 张失败：网络错误；文字未发送，已保留在输入框/);
   assert.equal(get('sending'),false);
+  // 3i) File URL send: success clears the URL input; failure keeps it with the Tencent reason.
+  run(`__fileUrlInput=document.getElementById('fileUrlInput'); __fileUrlInput.value='https://example.com/a.pdf';
+    window.__fileCalls=[];
+    api=async function(url,opt){ window.__fileCalls.push({url:url.split('?')[0],body:JSON.parse(opt.body)}); if(url.indexOf('/api/send_file')===0) return {ok:true,file_name:'a.pdf',file_size:1234,msg_id:'FILE_MSG_ID_1'}; return {ok:false,error:'unexpected'}; };`);
+  await run("sendFileUrlRequest('https://example.com/a.pdf')");
+  assert.equal(get('__fileUrlInput.value'),'','file URL input must be cleared on success');
+  assert.equal(jget('__fileCalls[0].body.url'),'https://example.com/a.pdf');
+  assert.equal(jget('__fileCalls[0].body.group_openid'),'OPENID_A');
+  assert.match(run("document.getElementById('sendMsg').textContent"),/文件已发送：a\.pdf/);
+  assert.equal(get('sending'),false);
+  run("__fileUrlInput.value='https://example.com/bad.pdf'; api=async function(url,opt){ if(url.indexOf('/api/send_file')===0) return {ok:false,error:'HTTP 400 [850026] 下载原始文件失败'}; return {ok:false,error:'unexpected'}; };");
+  await run("sendFileUrlRequest('https://example.com/bad.pdf')");
+  assert.equal(get('__fileUrlInput.value'),'https://example.com/bad.pdf','input kept on failure');
+  assert.match(run("document.getElementById('sendMsg').textContent"),/850026/);
+  run("__fileUrlInput.value='ftp://x'; api=async function(){ throw new Error('should not call'); };");
+  await run("sendFileUrlRequest('ftp://x')");
+  assert.match(run("document.getElementById('sendMsg').textContent"),/http/);
+  // 3j) Local file/voice object: all data submitted, status shown; success clears picker value.
+  run(`window.__objCalls=[]; __filePickEl=document.getElementById('filePick'); __filePickEl.value='a.pdf';
+    api=async function(url,opt){ window.__objCalls.push({url:url.split('?')[0],body:JSON.parse(opt.body)}); if(url.indexOf('/api/send_file')===0) return {ok:true,file_name:'a.pdf',file_size:5,msg_id:'FILE_MSG_ID_2'}; if(url.indexOf('/api/send_voice')===0) return {ok:true,notice:'语音超限，已转文件发送',file_name:'hello.mp3',file_size:42,msg_id:'VOICE_MSG_ID_1'}; return {ok:false,error:'unexpected'}; };`);
+  run("fileToSendFile({files:[{name:'a.pdf',__dataUrl:'data:application/pdf;base64,JVBERi0='}],value:'a.pdf'})");
+  await new Promise(r=>setImmediate(r));
+  assert.equal(get('__objCalls[0].url'),'/api/send_file');
+  assert.match(jget('__objCalls[0].body.file_data'),/^data:application\/pdf/);
+  assert.equal(jget('__objCalls[0].body.filename'),'a.pdf');
+  assert.match(run("document.getElementById('sendMsg').textContent"),/文件已发送/);
+  run("fileToSendVoice({files:[{name:'hello.mp3',__dataUrl:'data:audio/mpeg;base64,SUQz'}],value:'hello.mp3'})");
+  await new Promise(r=>setImmediate(r));
+  assert.equal(get('__objCalls[1].url'),'/api/send_voice');
+  assert.equal(jget('__objCalls[1].body.filename'),'hello.mp3');
+  assert.match(run("document.getElementById('sendMsg').textContent"),/语音超限，已转文件发送/);
+  // 3k) Busy lock: file/voice buttons cannot double-submit while a send is in flight.
+  run("window.__busyCalls=0; sending=true; api=async function(){ window.__busyCalls++; return {ok:true}; };");
+  const busyRes=await run("sendFileUrlRequest('https://example.com/z.pdf')");
+  assert.equal(busyRes,false); assert.equal(get('__busyCalls'),0);
+  run('sending=false');
   // 4) Error maps + recall failure/success update only on r.ok.
   assert.match(run("mapRecallErrorToMessage('err_code=40064004')"),/超/);
   assert.match(run("mapRecallErrorToMessage('err_code=40064010')"),/已撤回/);
