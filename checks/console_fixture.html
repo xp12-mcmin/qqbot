@@ -286,6 +286,11 @@ function openLightbox(srcList, idx, el){
     // 用 data-i 精确取点击的图片序号；无 data-i 再按 src 匹配
     if(el.dataset && el.dataset.i!=null){ idx=parseInt(el.dataset.i,10)||0; }
     else if(srcList && srcList.length){ idx=Math.max(0, srcList.indexOf(el.src)); }
+    // 兜底：没有 data-list 的图片（聊天记录/引用块里的图）也能放大自己
+    if((!srcList || !srcList.length) && el.src){
+      srcList=[el.dataset.full||el.src];
+      idx=0;
+    }
   }
   if(!srcList || !srcList.length) return;
   lightboxList=srcList; lightboxIdx=idx||0;
@@ -1011,7 +1016,8 @@ function renderForward(fwds){
       var meta=[a.file,a.dims,a.size].filter(Boolean).join(' ');
       if(meta) label+=' '+meta;
       if(a.url){
-        if(a.type==='图片') return '<span class="fwd-att">🖼️ '+esc(label)+' <img class="fwd-img" src="'+esc(a.url)+'" loading="lazy" onerror="imgFail(this)" data-fb="'+esc(a.url)+'"></span>';
+        // 聊天记录里的图片必须可点击放大：带上 data-list/data-i + onclick，与消息区图片一致
+        if(a.type==='图片') return '<span class="fwd-att">🖼️ '+esc(label)+' <img class="fwd-img" src="'+esc(a.url)+'" loading="lazy" onerror="imgFail(this)" data-fb="'+esc(a.url)+'" onclick="openLightbox(null,0,this)" style="cursor:zoom-in"></span>';
         if(a.type==='视频') return '<span class="fwd-att">🎬 '+esc(label)+' <a class="vid-link" href="'+esc(a.url)+'" target="_blank" rel="noopener">点击预览/下载</a></span>';
         if(a.type==='语音') return '<span class="fwd-att">🔊 '+esc(label)+' <a class="vid-link" href="'+esc(a.url)+'" target="_blank" rel="noopener">点击试听/下载</a></span>';
         return '<span class="fwd-att">📎 '+esc(label)+' <a class="vid-link" href="'+esc(a.url)+'" target="_blank" rel="noopener">下载</a></span>';
@@ -1079,7 +1085,7 @@ function renderQuoteBlock(m){
   // 引用图片：本地路径走 /api/image，远端直连；加载失败显示占位不裂图
   imgs.forEach(function(u,i){
     var sp=imgSrc(u,(q.local_paths||[])[i]);
-    attsHtml+='<img class="quote-img" src="'+esc(sp)+'" data-fb="'+esc(u)+'" loading="lazy" onerror="imgFail(this)">';
+    attsHtml+='<img class="quote-img" src="'+esc(sp)+'" data-fb="'+esc(u)+'" loading="lazy" onerror="imgFail(this)" onclick="openLightbox(null,0,this)" style="cursor:zoom-in">';
   });
   videos.forEach(function(v){
     var label='🎬 [视频]'+((v&&(v.title||v.file))?(' '+esc(String(v.title||v.file))):'');
@@ -1095,7 +1101,7 @@ function renderQuoteBlock(m){
   if((!imgs.length&&!files.length&&!voices.length&&!videos.length) && atts && atts.length){
     atts.forEach(function(a){
       var k=String(a.type||'');
-      if(k==='image'||k==='图片'){ attsHtml+='<img class="quote-img" src="'+esc(imgSrc(a.url||''))+'" data-fb="'+esc(a.url||'')+'" loading="lazy" onerror="imgFail(this)">'; }
+      if(k==='image'||k==='图片'){ attsHtml+='<img class="quote-img" src="'+esc(imgSrc(a.url||''))+'" data-fb="'+esc(a.url||'')+'" loading="lazy" onerror="imgFail(this)" onclick="openLightbox(null,0,this)" style="cursor:zoom-in">'; }
       else if(k==='voice'||k==='语音'){ attsHtml+='<span class="quote-chip">🔊 [语音]</span>'; }
       else if(k==='video'||k==='视频'){ attsHtml+='<span class="quote-chip">🎬 [视频]</span>'; }
       else { attsHtml+='<span class="quote-chip">📎 [文件] '+esc(String(a.file||a.name||''))+'</span>'; }
