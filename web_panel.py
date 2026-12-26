@@ -3954,13 +3954,13 @@ function fileToSendImage(input){
 // ===== 发送文件 / 语音（复用统一发送出口；本地文件分片上传，URL 直传）=====
 function _mediaBusyStart(){
   if(sending) return false;
-  sending=true;
+  sending=true; sendingSince=Date.now();
   var sb=document.querySelector('.sendbar .btn-green'); if(sb){sb.disabled=true;sb.textContent='发送中...';}
   ['btnSendFile','btnSendFileUrl','btnSendVoice'].forEach(function(id){var b=document.getElementById(id);if(b)b.disabled=true;});
   return true;
 }
 function _mediaBusyEnd(){
-  sending=false;
+  sending=false; sendingSince=0;
   var sb=document.querySelector('.sendbar .btn-green'); if(sb){sb.disabled=false;sb.textContent='发送';}
   ['btnSendFile','btnSendFileUrl','btnSendVoice'].forEach(function(id){var b=document.getElementById(id);if(b)b.disabled=false;});
 }
@@ -4068,6 +4068,8 @@ var forceScrollNext=false;    // 发送后强制滚到底的时间戳(ms)；在�
 var atList=[];                // 当前群已@成员 {oid, nick, placeholder, start, end}
 var lastInputValue='';        // 最近一次同步的当前群输入，供编辑时维护 @ 范围
 var sending=false;           // 发送在途锁：防止 Enter 自动重复/双击 重复发送同一条消息
+var sendingSince=0;          // sending 置位时间戳，用于防止发送标志卡死导致永久不刷新
+var pollInFlight=false;      // 轮询在途锁：后端变慢时避免"每个响应都被更新的请求判为过期"而永不渲染
 var recallingIds=new Set();  // 按消息 ID 避免重复撤回
 var sentDraftChanged=null;   // 仅提交当前异步发送请求的草稿
 var muteInfo={}, muteTicker=null, muteGroupOpenid='';
@@ -4210,8 +4212,28 @@ async function showApp(){
 }
 // 供轮询/测试复用的单次刷新（sending 时让路，避免与发送抢浏览器连接）
 function pollTick(){
-  if(sending) return false;
-  load(); loadGroups(false); syncMuteStatus();
+  // 发送在途时让路；但必须防"发送标志卡死导致永久不刷新"（例如此前遇到过按钮
+  // 一直停在"发送中..."、页面再也不更新的情况）。超过 120s 仍未结束就强制解除。
+  if(sending){
+    if(!sendingSince || (Date.now()-sendingSince) < 120000) return false;
+    try{ console.warn('[中控台] 发送标志超时未复位，强制恢复刷新'); }catch(e){}
+    sending=false; sendingSince=0;
+    var _sb=document.querySelector('.sendbar .btn-green');
+    if(_sb){ _sb.disabled=false; _sb.textContent='发送'; }
+  }
+  // ===== 轮询必须有"在途"保护，否则后端变慢时会活锁 =====
+  // load() 每次进来都 ++lastRenderSeq；若响应耗时 > 轮询间隔（300ms），
+  // 每个响应返回时 lastRenderSeq 已被下一次请求推进 → `renderSeq!==lastRenderSeq`
+  // 恒成立 → 所有响应被丢弃 → 页面永远不刷新（"收不到后端信息"）。
+  // 这里保证同一时刻只有一轮轮询在途：等消息请求真正结束再放行下一轮，
+  // 响应就一定是最新的，能正常渲染。
+  if(pollInFlight) return false;
+  pollInFlight=true;
+  Promise.resolve(load()).catch(function(){}).finally(function(){
+    pollInFlight=false;
+  });
+  try{ loadGroups(false); }catch(e){}
+  try{ syncMuteStatus(); }catch(e){}
   return true;
 }
 // ===== 五子棋服务面板（仅 web-admin 登录态可操作；群指令只能查询）=====
@@ -5054,7 +5076,7 @@ async function doSend(){
   const clean=origin.reduce(function(t,a){return t.split(a.placeholder).join('');},text).replace(/^\\s+|\\s+$/g,'');
   const atOids=origin.map(function(a){return a.oid;});
   const hasText=!!(String(clean||'').trim()||atOids.length);
-  sending=true;
+  sending=true; sendingSince=Date.now();
   if(btn){btn.disabled=true;btn.textContent='发送中...';}
   let results=[];   // 后端逐张返回的发送结果：[{index,ok,error,msg_seq,...}]
   try{
@@ -5159,7 +5181,7 @@ async function doSend(){
     setTimeout(function(){ if(currentDraftKey()==='o:'+goid) load(); },2500);
   }finally{
     sentDraftChanged=null;
-    sending=false;
+    sending=false; sendingSince=0;
     if(btn){btn.disabled=false;btn.textContent=origBtn;}
     // 发送结束后立刻刷新一次，保证"已发出但网页还显示发送中"的情况立即对账
     try{ if(currentDraftKey()==='o:'+goid) load(); loadGroups(false); }catch(e){}
