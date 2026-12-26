@@ -193,25 +193,28 @@ async def test_fallback_when_multi_markdown_rejected():
     payloads = state['message_payloads']
     md_payloads = [p for p in payloads if p.get('msg_type') == 2]
     rich_payloads = [p for p in payloads if p.get('msg_type') == 7]
-    # 第一次：3 图合并 Markdown（msg_seq=1）被拒 -> 降级一条单图 Markdown + 2 张逐条富媒体
-    assert len(payloads) == 4 and len(md_payloads) == 2 and len(rich_payloads) == 2, \
+    # 第一次：3 图合并 Markdown（msg_seq=1）被拒 -> 降级：先发文字+@ Markdown，再 3 张逐条富媒体图片
+    assert len(payloads) == 5 and len(md_payloads) == 2 and len(rich_payloads) == 3, \
         [(p.get('msg_type'), p.get('msg_seq')) for p in payloads]
     first_md = md_payloads[0]['markdown']['content']
     assert first_md.count('qqbot-media://') == 3 and payloads[0].get('msg_seq') == 1, first_md
     fb_md = md_payloads[1]['markdown']['content']
-    assert fb_md.count('qqbot-media://') == 1 and TEXT in fb_md, fb_md
-    assert md_payloads[1].get('msg_seq') != 1
-    assert len({p.get('msg_seq') for p in payloads}) == 4, [p.get('msg_seq') for p in payloads]
-    assert state.get('upload_prepare') == 2 and state.get('finalize') == 2, state
+    assert fb_md == TEXT and 'qqbot-media://' not in fb_md, fb_md
+    seqs = [p.get('msg_seq') for p in payloads]
+    assert seqs[0] == 1 and seqs[1:] == list(range(seqs[1], seqs[1] + 4)), seqs
+    assert len(set(seqs)) == 5, seqs
+    assert state.get('upload_prepare') == 3 and state.get('finalize') == 3, state
     msgs = bot_msgs()
-    assert len(msgs) == 3, [(m.get('msg_id'), m.get('type')) for m in msgs]
-    assert len({m.get('msg_id') for m in msgs}) == 3
+    assert len(msgs) == 4, [(m.get('msg_id'), m.get('type')) for m in msgs]
+    assert len({m.get('msg_id') for m in msgs}) == 4
+    assert msgs[0]['type'] == 'text' and TEXT in msgs[0]['text'], msgs[0]
+    assert [m['type'] for m in msgs[1:]] == ['image', 'image', 'image']
     log = buf.getvalue()
-    assert '降级为「一条 Markdown + 图片逐条发送」' in log, log[-1500:]
+    assert '降级为「先文字+@ Markdown，再逐张富媒体图片」' in log, log[-1500:]
     assert '原因=' in log and 'markdown supports only one image' in log, log[-1500:]
     assert '40035010' in log
     _temp_cleanup(before)
-    print('PASS multi-image Markdown rejected -> logs reason, degrades to 1 single-image Markdown + remaining rich-media images')
+    print('PASS multi-image Markdown rejected -> logs reason, degrades to text Markdown first then 3 rich-media images (increasing msg_seq)')
 
 
 async def test_partial_upload_fallback():

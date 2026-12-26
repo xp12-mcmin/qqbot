@@ -137,6 +137,21 @@ pending.then(async()=>{
   assert.equal(run("document.getElementById('imgPreviews').innerHTML"),'');
   assert.equal(input.value,'','input text must be cleared after combined Markdown success');
   assert.equal(run("document.getElementById('sendMsg').textContent"),'已发送到当前群');
+  // 3f-2) @ only + image: frontend strips placeholder -> text '' but must still send at_openids once; text_sent clears @/input.
+  run(`window.__atOnlyBody=null; window.__atOnlyOid='ROBOT1.0_FULL_MEMBER_OPENID_AT_ONLY==';
+    document.getElementById('sendText').value='@小红';
+    atList=[{oid:window.__atOnlyOid,placeholder:'@小红',start:0,end:3}]; lastInputValue='@小红';
+    saveDraft();
+    pendingImages=[{id:9451,dataUrl:'data:image/png;base64,AA==',filename:'at.png'}]; renderImgPreviews();
+    api=async function(url,opt){ if(url.indexOf('/api/send_image')===0){ window.__atOnlyBody=JSON.parse(opt.body); return {ok:true,mode:'markdown',text_sent:true,results:[{index:0,ok:true,msg_seq:1}]}; } return {ok:false,error:'unexpected /api/send call'}; };`);
+  await run('doSend()');
+  assert.equal(jget('__atOnlyBody.text'),'','@ placeholder stripped from display text');
+  assert.deepEqual(jget('__atOnlyBody.at_openids'),[get('__atOnlyOid')],'@ only + image must still submit at_openids');
+  assert.equal(jget('__atOnlyBody.images.length'),1);
+  assert.equal(input.value,'','@ only + image success must clear the @ placeholder text');
+  assert.equal(get('atList.length'),0,'@ mention entry must be cleared after text+@ was sent');
+  assert.equal(get('pendingImages.length'),0);
+  assert.equal(run("document.getElementById('sendMsg').textContent"),'已发送到当前群','@+image success must not be reported as image-only');
   // 3g) Partial failure with text_sent: sent images/text cleared, only failed image stays.
   typeInput('部分失败文字');
   run(`pendingImages=[{id:9501,dataUrl:'data:image/png;base64,AA==',filename:'a.png'},{id:9502,dataUrl:'data:image/png;base64,AA==',filename:'b.png'},{id:9503,dataUrl:'data:image/png;base64,AA==',filename:'c.png'}]; renderImgPreviews();

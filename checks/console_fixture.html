@@ -1231,6 +1231,7 @@ async function doSend(){
   const origin=atList.filter(function(a){return a.end<=text.length&&text.slice(a.start,a.end)===a.placeholder;});
   const clean=origin.reduce(function(t,a){return t.split(a.placeholder).join('');},text).replace(/^\s+|\s+$/g,'');
   const atOids=origin.map(function(a){return a.oid;});
+  const hasText=!!(String(clean||'').trim()||atOids.length);
   sending=true;
   if(btn){btn.disabled=true;btn.textContent='发送中...';}
   let results=[];   // 后端逐张返回的发送结果：[{index,ok,error,msg_seq,...}]
@@ -1264,7 +1265,7 @@ async function doSend(){
       }
       // 文字已随同一条 Markdown 消息发出 -> 清空输入框文字、@ 和草稿；未发出则保留文字
       const textSent=!!(resp&&resp.text_sent);
-      if(clean&&textSent){
+      if(hasText&&textSent){
         if(currentDraftKey()==='o:'+goid){input.value='';atList=[];lastInputValue='';}
         draft={text:'',atList:[]};
         drafts['o:'+goid]=draft;
@@ -1277,9 +1278,9 @@ async function doSend(){
         imageError='已发送 '+ok+' 张，'+failed+' 张失败：'+((firstFail&&firstFail.error)||(resp&&resp.error)||'发送失败');
       }
       if(imageError){
-        msg.textContent=imageError+((clean&&!textSent)?'；文字未发送，已保留在输入框':'');
+        msg.textContent=imageError+((hasText&&!textSent)?'；文字未发送，已保留在输入框':'');
         msg.style.color='var(--red)';
-      }else if(clean){
+      }else if(hasText){
         if(textSent){msg.textContent='已发送到当前群';msg.style.color='var(--green)';}
         else{msg.textContent='图片已发送，但文字发送失败：'+((resp&&resp.error)||'请重试');msg.style.color='var(--red)';}
       }else{

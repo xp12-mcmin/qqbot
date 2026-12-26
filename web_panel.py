@@ -2090,8 +2090,8 @@ async def do_send_images(group_id_or_openid: str, images, at_openids=None, text:
     """网页一次粘贴多张图片（+文字）发送：
       1) 每张图校验并上传官方「素材管理」拿到 qqbot-media:// 引用；
       2) 全部引用 + Markdown 文本拼进同一个 markdown.content，用 msg_type=2、msg_seq=1 一条消息发送；
-      3) 只有这条单条多图 Markdown 发送失败时，才降级为「一条 Markdown（文字+第一张图）+ 其余图片逐条富媒体」，
-         日志会打印降级原因。
+      3) 只有这条单条多图 Markdown 发送失败时，才降级为「先发文字+@ Markdown，再逐张富媒体发图片」，
+         msg_seq 依次递增，日志会打印降级原因；文字+@ 未发出时不会只发图片吞掉 @。
     返回 (ok, err, meta)。meta['results'] 与 images 一一对应（前端据此只清理成功项），
     meta['text_sent'] 表示文字是否已随消息发出（前端据此决定是否清空输入框文字）。"""
     _raw_items = []
@@ -2121,9 +2121,10 @@ async def do_send_images(group_id_or_openid: str, images, at_openids=None, text:
             if _ao and _ao not in _at_list:
                 _at_list.append(_ao)
     # 前端已把 @ 占位符从文字里去掉；这里补官方新 @ 标签，跟图片引用一起放进同一个 Markdown。
-    _md_text = _text
-    if _md_text and _at_list:
-        _md_text = "".join(f'<qqbot-at-user id="{_x}" />' for _x in _at_list) + " " + _md_text
+    # 注意：只 @ 人不带其他文字时 _text 为空，但 @ 标签本身就是要发送的文字，不能因为 _text 为空就丢掉。
+    _at_tags = "".join(f'<qqbot-at-user id="{_x}" />' for _x in _at_list)
+    _md_text = ((_at_tags + " " + _text) if _at_tags else _text).strip()
+    _need_text = bool(_md_text)
 
     _results = [None] * _total
     _prepared = []
@@ -2138,12 +2139,12 @@ async def do_send_images(group_id_or_openid: str, images, at_openids=None, text:
         _prepared.append({"index": _idx, "filename": _fname, "tmp": _tmp, "fmt": _fmt, "size": _size})
 
     _modes = []
-    _text_sent = not bool(_text)
+    _text_sent = not _need_text
     _text_err = ""
 
     if _prepared:
         print(f"[中控台] 📤 批量图片发送开始: group_openid={_goid} 共{_total}张（有效{len(_prepared)}张）"
-              f" 文字={'有' if _text else '无'}")
+              f" 文字={'有' if _need_text else '无'} @人数={len(_at_list)}")
         # ---------- 2) 每张图上传素材管理 -> qqbot-media:// 引用 ----------
         _refs = {}
         for _p in _prepared:
@@ -2158,10 +2159,13 @@ async def do_send_images(group_id_or_openid: str, images, at_openids=None, text:
             except Exception as _ue:
                 _ref = None
                 print(f"[中控台] ❌ 素材管理上传异常[{_idx}]: {type(_ue).__name__}: {_ue}")
-            if _ref:
+            if _ref and str(_ref).startswith("qqbot-media://"):
                 _refs[_idx] = str(_ref)
                 print(f"[中控台] ✅ 图片[{_idx}] 已上传素材管理: file={_p['filename']} size={_p['size']} "
                       f"ref={str(_ref)[:48]}...")
+            elif _ref:
+                print(f"[中控台] ⚠️ 图片[{_idx}] 素材引用无效（不是 qqbot-media:// 开头）: {str(_ref)[:80]}；"
+                      f"该图将走富媒体降级")
             else:
                 print(f"[中控台] ⚠️ 图片[{_idx}] 素材管理上传失败: file={_p['filename']} size={_p['size']} bytes；"
                       f"该接口单张限 10MB、仅支持 png/jpeg/gif/webp；该图将走富媒体降级")
@@ -2196,58 +2200,47 @@ async def do_send_images(group_id_or_openid: str, images, at_openids=None, text:
             else:
                 if _meta.get("timed_out"):
                     _timed_out = True
-                print(f"[中控台] ⚠️ 单条多图 Markdown 发送失败，降级为「一条 Markdown + 图片逐条发送」: "
+                print(f"[中控台] ⚠️ 单条多图 Markdown 发送失败，降级为「先文字+@ Markdown，再逐张富媒体图片」: "
                       f"原因={_err or '未知错误'}（group_openid={_goid}，图片={len(_md_items)}张）")
 
-        # ---------- 4) 降级：一条 Markdown（文字+第一张有引用的图）+ 其余图片逐条富媒体 ----------
+        # ---------- 4) 降级拆条：先发「文字+@」Markdown，再逐张发图片，msg_seq 依次递增 ----------
         if _pending:
-            _lead = next((p for p in _pending if p["index"] in _refs), None)
-            if _lead is not None:
+            _allow_images = True
+            if _need_text and not _text_sent:
                 _seq = _next_image_msg_seq(1)
-                _fb_md = f"![图片]({_refs[_lead['index']]})"
-                if _md_text:
-                    _fb_md += "\n\n" + _md_text
-                _fb_history = f"[CQ:image,file=file:///{_lead['tmp']}]"
-                if _md_text:
-                    _fb_history += " " + _md_text
-                print(f"[中控台] 📤 降级发送 Markdown（文字+图片[{_lead['index']}]）: msg_seq={_seq}")
-                _ok, _err, _meta = await _invoke_web_send(_fb_history, _goid, official_msg_seq=_seq, markdown=_fb_md)
-                if _ok:
-                    _modes.append("fallback_markdown")
-                    _results[_lead["index"]] = {"index": _lead["index"], "ok": True,
-                                                "filename": _lead["filename"], "msg_seq": _seq, "error": ""}
-                    _pending = [p for p in _pending if p is not _lead]
-                    _text_sent = True
-                    print(f"[中控台] ✅ 降级 Markdown 发送成功: 图片[{_lead['index']}] + 文字")
-                else:
-                    print(f"[中控台] ❌ 降级 Markdown 发送失败: 原因={_err or '未知错误'}；继续尝试文字/逐图富媒体")
-            # 文字还没发出 -> 单独发一条文字 Markdown（msg_type=2）
-            if _text and not _text_sent:
-                _seq = _next_image_msg_seq(1)
+                print(f"[中控台] 📤 降级发送文字+@ Markdown: msg_seq={_seq} @人数={len(_at_list)}")
                 _ok, _err, _meta = await _invoke_web_send(_md_text, _goid, official_msg_seq=_seq, markdown=_md_text)
                 if _ok:
                     _text_sent = True
                     _modes.append("fallback_text_markdown")
-                    print(f"[中控台] ✅ 降级文字 Markdown 发送成功: msg_seq={_seq}")
+                    print(f"[中控台] ✅ 降级文字+@ Markdown 发送成功: msg_seq={_seq}")
                 else:
-                    _text_err = _err or "文字发送失败"
-                    print(f"[中控台] ❌ 降级文字 Markdown 发送失败: 原因={_text_err}")
-            # 其余图片逐张走官方富媒体接口（msg_type=7）
-            for _p in _pending:
-                _seq = _next_image_msg_seq(1)
-                _dataurl, _fn = _raw_items[_p["index"]]
-                _ok, _err, _meta = await do_send_image(_goid, _dataurl, _fn, official_msg_seq=_seq)
-                _results[_p["index"]] = {"index": _p["index"], "ok": bool(_ok), "filename": _p["filename"],
-                                         "msg_seq": _seq, "error": ("" if _ok else str(_err or "发送失败"))}
-                if not _ok:
-                    if _meta.get("timed_out"):
-                        _results[_p["index"]]["timed_out"] = True
-                        _timed_out = True
-                    _modes.append("fallback_image")
-                else:
-                    _modes.append("fallback_image_ok")
-                print(f"[中控台] {'✅' if _ok else '❌'} 降级富媒体图片[{_p['index']}]: msg_seq={_seq} "
-                      f"原因={'' if _ok else (_err or '发送失败')}")
+                    _text_err = _err or "文字+@发送失败"
+                    _allow_images = False
+                    _modes.append("fallback_text_failed")
+                    print(f"[中控台] ❌ 降级文字+@ Markdown 发送失败，不单独发图片（避免吞掉@）: 原因={_text_err}")
+            if _allow_images:
+                # 图片逐张走官方富媒体接口（msg_type=7），msg_seq 继续递增
+                for _p in _pending:
+                    _seq = _next_image_msg_seq(1)
+                    _dataurl, _fn = _raw_items[_p["index"]]
+                    _ok, _err, _meta = await do_send_image(_goid, _dataurl, _fn, official_msg_seq=_seq)
+                    _results[_p["index"]] = {"index": _p["index"], "ok": bool(_ok), "filename": _p["filename"],
+                                             "msg_seq": _seq, "error": ("" if _ok else str(_err or "发送失败"))}
+                    if not _ok:
+                        if _meta.get("timed_out"):
+                            _results[_p["index"]]["timed_out"] = True
+                            _timed_out = True
+                        _modes.append("fallback_image")
+                    else:
+                        _modes.append("fallback_image_ok")
+                    print(f"[中控台] {'✅' if _ok else '❌'} 降级富媒体图片[{_p['index']}]: msg_seq={_seq} "
+                          f"原因={'' if _ok else (_err or '发送失败')}")
+            else:
+                # 文字+@ 没发出时不能只发图片把 @ 吞掉：这些图片标记失败并带出真实原因
+                for _p in _pending:
+                    _results[_p["index"]] = {"index": _p["index"], "ok": False, "filename": _p["filename"],
+                                             "error": str(_text_err or "文字+@发送失败，图片未发送")}
     # 保护：极端情况下 results 仍有 None（不应出现）
     for _i, _r in enumerate(_results):
         if not isinstance(_r, dict):
@@ -2260,7 +2253,7 @@ async def do_send_images(group_id_or_openid: str, images, at_openids=None, text:
     elif _failed:
         _first = next((r["error"] for r in _results if not r.get("ok")), "发送失败")
         _err = f"已发送 {_sent} 张，{_failed} 张失败：{_first}"
-        if _text and not _text_sent:
+        if _need_text and not _text_sent and _text_err and _text_err not in _first:
             _err += f"；文字发送失败：{_text_err or '未知原因'}"
     else:
         _err = f"图片已发送，文字发送失败：{_text_err or '未知原因'}"
@@ -4506,6 +4499,7 @@ async function doSend(){
   const origin=atList.filter(function(a){return a.end<=text.length&&text.slice(a.start,a.end)===a.placeholder;});
   const clean=origin.reduce(function(t,a){return t.split(a.placeholder).join('');},text).replace(/^\\s+|\\s+$/g,'');
   const atOids=origin.map(function(a){return a.oid;});
+  const hasText=!!(String(clean||'').trim()||atOids.length);
   sending=true;
   if(btn){btn.disabled=true;btn.textContent='发送中...';}
   let results=[];   // 后端逐张返回的发送结果：[{index,ok,error,msg_seq,...}]
@@ -4539,7 +4533,7 @@ async function doSend(){
       }
       // 文字已随同一条 Markdown 消息发出 -> 清空输入框文字、@ 和草稿；未发出则保留文字
       const textSent=!!(resp&&resp.text_sent);
-      if(clean&&textSent){
+      if(hasText&&textSent){
         if(currentDraftKey()==='o:'+goid){input.value='';atList=[];lastInputValue='';}
         draft={text:'',atList:[]};
         drafts['o:'+goid]=draft;
@@ -4552,9 +4546,9 @@ async function doSend(){
         imageError='已发送 '+ok+' 张，'+failed+' 张失败：'+((firstFail&&firstFail.error)||(resp&&resp.error)||'发送失败');
       }
       if(imageError){
-        msg.textContent=imageError+((clean&&!textSent)?'；文字未发送，已保留在输入框':'');
+        msg.textContent=imageError+((hasText&&!textSent)?'；文字未发送，已保留在输入框':'');
         msg.style.color='var(--red)';
-      }else if(clean){
+      }else if(hasText){
         if(textSent){msg.textContent='已发送到当前群';msg.style.color='var(--green)';}
         else{msg.textContent='图片已发送，但文字发送失败：'+((resp&&resp.error)||'请重试');msg.style.color='var(--red)';}
       }else{
