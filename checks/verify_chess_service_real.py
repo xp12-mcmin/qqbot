@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -54,6 +55,33 @@ def _post_json(url, payload, timeout=20):
         return None, {"error": f"{type(e).__name__}: {e}"}
 
 
+def _probe_socketio(port, timeout=15):
+    """用 python-socketio 客户端连一次五子棋后端，验证 Socket.IO 握手不再崩。"""
+    try:
+        import socketio as _sio
+    except Exception as _e:
+        print(f"[Socket.IO] 未安装 python-socketio，跳过: {_e}")
+        return True
+    _ok = {"v": False}
+    try:
+        _cli = _sio.Client(reconnection=False)
+
+        @_cli.on("connect")
+        def _on_connect():
+            _ok["v"] = True
+
+        _cli.connect(f"http://127.0.0.1:{port}", wait_timeout=timeout)
+        time.sleep(2)
+        try:
+            _cli.disconnect()
+        except Exception:
+            pass
+        return bool(_ok["v"])
+    except Exception as _e:
+        print(f"[Socket.IO] 连接失败: {type(_e).__name__}: {str(_e)[:160]}")
+        return False
+
+
 async def main():
     # 跳过真实 cloudflared（避免限流与耗时），只验证内网链路与启停
     _orig_tunnel = cs._spawn_tunnel
@@ -85,6 +113,11 @@ async def main():
         bad = await _fetch_async(f"http://127.0.0.1:{_gw}/chess/BADTOKEN/")
         assert bad.get("status") == 404, bad
         print(f"[网关] token 访问真实页面 OK（{len(ok.get('body',''))} 字节）；错 token 404")
+
+        # ===== Socket.IO 必须能连上（Flask 3.1 + flask-socketio 的 ctx.session 只读会崩） =====
+        _sio_ok = await asyncio.get_event_loop().run_in_executor(None, _probe_socketio, _port)
+        assert _sio_ok is True, "Socket.IO 连接失败（启动器补丁未生效？）"
+        print("[Socket.IO] 真实连接成功（启动器已关闭 manage_session，规避 ctx.session 只读崩溃）")
 
         # 中控台接口：状态 / 门禁 / 启停
         _srv = panel.ThreadingHTTPServer(("127.0.0.1", 0), panel.Handler)

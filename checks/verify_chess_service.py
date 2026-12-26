@@ -345,6 +345,35 @@ async def test_website_command_reply():
     print('PASS /网站 指令：未开启回“此功能未开启”，开启返回内网+公网链接并附 DNS 提示，不能启停/重置 token')
 
 
+# ==================== 启动器补丁 / Socket.IO 兼容 ====================
+def test_launcher_applies_socketio_patch():
+    """启动器必须关闭 flask-socketio 的 session 托管，规避 Flask 3.1 的
+    `property 'session' of 'RequestContext' object has no setter` 崩溃。
+    该崩溃会让每次 Socket.IO 连接/断开都报 "message handler error"。"""
+    import ast
+    _src = (ROOT / 'chess_launcher.py').read_text(encoding='utf-8')
+    assert 'manage_session' in _src, "启动器应关闭 manage_session"
+    assert '_disable_manage_session' in _src, _src[:200]
+    # 确认启动流程里真的调用了该补丁
+    _tree = ast.parse(_src)
+    _main = next(n for n in _tree.body if isinstance(n, ast.FunctionDef) and n.name == 'main')
+    _calls = [n for n in ast.walk(_main) if isinstance(n, ast.Call)
+              and getattr(n.func, 'id', '') == '_disable_manage_session']
+    assert _calls, "main() 中必须调用 _disable_manage_session"
+    # 运行时验证：属性确实可被置为 False
+    sys.path.insert(0, str(ROOT))
+    import chess_launcher as _cl
+    class _S:
+        def __init__(self):
+            self.manage_session = True
+    _s = _S()
+    _msg = _cl._disable_manage_session(_s)
+    assert _s.manage_session is False and 'manage_session=False' in _msg, (_s.manage_session, _msg)
+    # 不能再引入会递归的属性补丁
+    assert 'RequestContext.session = property' not in _src, "不得使用会导致递归的 property 补丁"
+    print('PASS 启动器关闭 flask-socketio session 托管（修复 ctx.session 只读导致的 Socket.IO 崩溃）')
+
+
 async def main():
     global PAGE_SHA_AT_START
     PAGE_SHA_AT_START = _page_sha()
@@ -355,6 +384,7 @@ async def main():
     test_status_payload_and_public_links()
     test_cleanup_kills_recorded_processes()
     await test_website_command_reply()
+    test_launcher_applies_socketio_patch()
     # 未改动五子棋页面文件
     assert _page_sha() == PAGE_SHA_AT_START, "五子棋页面文件被改动（禁止修改页面逻辑）"
     print('PASS 五子棋页面文件 server无自主训练.py 未被改动（哈希一致）')
