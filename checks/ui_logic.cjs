@@ -92,6 +92,26 @@ pending.then(async()=>{
   run(`__recallReply={ok:true};`);
   await run('recall(__fakeBtn)');
   assert.equal(get('__recalled'),true); assert.equal(get('__fakeBtn.disabled'),true); assert.equal(get('__fakeBtn.textContent'),'已撤回');
+  // 5) Full message ID is collapsed behind a tiny "详情" control; copy only after expansion.
+  const MID='ROBOT1.0_VERY_LONG_FULL_MESSAGE_ID_0123456789abcdefghijklmnopqrstuvwxyz';
+  const rendered=run(`renderMsg({msg_id:${JSON.stringify(MID)},group_id:'101',group_openid:'OPENID_A',nickname:'小红',time:new Date().toTimeString().slice(0,8),type:'text',text:'你好',is_bot:false,recalled:false,member_openid:${JSON.stringify(OID)},user_id:'1'})`);
+  assert(!rendered.includes('ID: '+MID),'full ID must not be displayed in metadata');
+  const {document:rd}=parseHTML('<div>'+rendered+'</div>');
+  const details=rd.querySelector('details.msg-id-details');
+  assert(details && !details.hasAttribute('open'));
+  assert.equal(details.querySelector('summary').textContent,'详情');
+  assert.equal(details.querySelector('code.msg-id-full').textContent,MID);
+  assert(details.querySelector('button.copy-id-btn'));
+  const msgEl=rd.querySelector('.msg');
+  assert.equal(msgEl.getAttribute('data-msgid'),MID);
+  assert(rendered.includes('data-mid="'+MID+'"'),'recall must still use the full backend message id');
+  let copied='';
+  ctxHosts.__copied=v=>{copied=v;};
+  run(`navigator={clipboard:{writeText:function(v){window.__copied(v);return Promise.resolve();}}};window.isSecureContext=true;`);
+  run(`var __copyBtn={textContent:'复制ID',closest:()=>({querySelector:()=>({textContent:${JSON.stringify(MID)}})})};`);
+  await run('copyMsgId(__copyBtn)');
+  await new Promise(r=>setImmediate(r));
+  assert.equal(copied,MID); assert.equal(get('__copyBtn.textContent'),'已复制');
   console.log('UI LOGIC CHECKS PASSED');
   console.log(JSON.stringify({mentioned_after_edit:[OID],draft_b_after_a_send:'B 新草稿'}));
 }).catch(e=>{console.error(e.stack);process.exitCode=1});

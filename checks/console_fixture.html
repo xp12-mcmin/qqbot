@@ -74,6 +74,16 @@ body{background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,Segoe UI,M
 .msg .m-meta{margin-top:6px;font-size:11px;color:var(--muted);display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 .msg.bot .m-meta{justify-content:flex-end}
 .msg .m-id{opacity:.6}
+.msg .m-bubble{min-width:0}
+/* 完整消息 ID 默认折叠，避免长 ROBOT1.0... 在手机上撑爆卡片 */
+.msg-id-details{margin:0;min-width:0;max-width:100%;font-size:11px;color:var(--muted)}
+.msg-id-details>summary{display:inline-block;list-style:none;cursor:pointer;padding:2px 7px;border:1px solid var(--border);border-radius:6px;font-size:11px;line-height:1.4;color:var(--muted);user-select:none}
+.msg-id-details>summary::-webkit-details-marker{display:none}
+.msg-id-details>summary:hover{border-color:var(--accent);color:var(--accent)}
+.msg-id-details[open]{flex-basis:100%;width:100%}
+.msg-id-body{margin-top:4px;display:flex;align-items:flex-start;gap:5px;flex-wrap:wrap;max-width:100%;min-width:0}
+.msg-id-full{display:block;flex:1 1 160px;min-width:0;max-width:100%;padding:4px 6px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--fg);font:11px/1.4 ui-monospace,Consolas,monospace;white-space:normal;word-break:break-all;overflow-wrap:anywhere;user-select:all}
+.copy-id-btn{flex:0 0 auto;padding:2px 7px;border-radius:6px;font-size:11px;line-height:1.4}
 .msg.recalled{opacity:.5}
 .bot-tag{display:inline-block;color:var(--green);font-size:11px;padding:0 6px;border:1px solid var(--green);border-radius:6px;margin-right:4px}
 .rec-tag{color:var(--muted);font-size:11px}
@@ -135,6 +145,8 @@ input,select{font-family:inherit}
   #main{width:100%}
   #sideToggle{display:flex}
   #sideToggle.open{left:280px;border-left:1px solid var(--border);border-right:none;border-radius:8px 0 0 8px}
+  .msg-id-details[open],.msg-id-body{width:100%;max-width:100%}
+  .msg-id-full{flex-basis:100%;width:100%}
 }
 </style>
 </head>
@@ -692,6 +704,47 @@ function renderForward(fwds){
   }).join('');
   return '<div class="forward-block"><div class="forward-title" onclick="fwdToggle(this)">📑 群聊的聊天记录 ('+fwds.length+' 条) ▸ 点击展开/收起</div><div class="fwd-msgs">'+items+'</div></div>';
 }
+// 消息 ID 默认只显示“详情”小按钮；展开后才显示并允许复制完整 ID。
+function msgIdDetails(m){
+  if(!m || !m.msg_id) return '';
+  return '<details class="msg-id-details">'+
+    '<summary title="查看完整消息ID">详情</summary>'+
+    '<div class="msg-id-body">'+
+      '<code class="msg-id-full">'+esc(m.msg_id)+'</code>'+
+      '<button type="button" class="copy-id-btn" onclick="copyMsgId(this)">复制ID</button>'+
+    '</div></details>';
+}
+function copyMsgIdFallback(value){
+  try{
+    const ta=document.createElement('textarea');
+    ta.value=value;
+    ta.setAttribute('readonly','');
+    ta.style.position='fixed';
+    ta.style.left='-9999px';
+    ta.style.top='0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok=!!(document.execCommand && document.execCommand('copy'));
+    ta.remove();
+    return ok;
+  }catch(e){ return false; }
+}
+function copyMsgId(btn){
+  const holder=btn&&btn.closest?btn.closest('.msg-id-body'):null;
+  const idEl=holder?holder.querySelector('.msg-id-full'):null;
+  const value=idEl?idEl.textContent.trim():'';
+  if(!value) return;
+  const done=ok=>{
+    btn.textContent=ok?'已复制':'复制失败';
+    setTimeout(function(){btn.textContent='复制ID';},1200);
+  };
+  if(typeof navigator!=='undefined' && navigator.clipboard && navigator.clipboard.writeText && window.isSecureContext){
+    navigator.clipboard.writeText(value).then(()=>done(true)).catch(()=>done(copyMsgIdFallback(value)));
+  }else{
+    done(copyMsgIdFallback(value));
+  }
+}
 // 渲染单条消息（气泡：群友在左，机器人在右）
 function renderMsg(m){
   renderedMessageSig[m.msg_id]=JSON.stringify([m.recalled, m.mentioned_openids||[], m.text||'', m.images||[]]);
@@ -778,7 +831,7 @@ function renderMsg(m){
         '<span class="m-type">'+esc(m.type||'text')+'</span>'+
         '<span class="m-time">'+esc(m.time)+'</span></div>'+
       body+
-      '<div class="m-meta">'+recMetal+icTag+initMuteBadge+'<span class="m-id">ID: '+esc(m.msg_id)+'</span>'+
+      '<div class="m-meta">'+recTag+icTag+initMuteBadge+msgIdDetails(m)+
         atBtn+recallBtn+muteDurControl(m)+muteBtn+'</div>'+
     '</div></div>';
 }
