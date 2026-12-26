@@ -79,10 +79,51 @@ pending.then(async()=>{
   run(`selectGroup('101','OPENID_A')`); assert.equal(input.value,''); assert.equal(get('atList.length'),0);
   // 3b) Image-only send also resolves `results` outside the image branch (the old ReferenceError).
   run(`pendingImages=[{id:9001,dataUrl:'data:image/png;base64,AA==',filename:'test.png'}];
-    api=async function(url,opt){ if(url.indexOf('/api/send_image')===0) return {ok:true}; return {ok:false,error:'unexpected'}; };`);
+    api=async function(url,opt){ if(url.indexOf('/api/send_image')===0) return {ok:true,results:[{index:0,ok:true,msg_seq:1}]}; return {ok:false,error:'unexpected'}; };`);
   await run('doSend()');
   assert.equal(run("document.getElementById('sendMsg').textContent"),'已发送图片到原群');
   assert.equal(get('pendingImages.length'),0); assert.equal(get('sending'),false);
+  // 3c) Multi-image batch: all 3 images go to backend in ONE request; all-success clears array + preview DOM.
+  run(`pendingImages=[{id:9101,dataUrl:'data:image/png;base64,AA==',filename:'a.png'},{id:9102,dataUrl:'data:image/png;base64,AA==',filename:'b.png'},{id:9103,dataUrl:'data:image/png;base64,AA==',filename:'c.png'}]; renderImgPreviews();
+    window.__batchBodies=[]; window.__batchCalls=0;
+    api=async function(url,opt){ if(url.indexOf('/api/send_image')===0){ window.__batchCalls++; window.__batchBodies.push(JSON.parse(opt.body)); return {ok:true,results:[{index:0,ok:true,msg_seq:11},{index:1,ok:true,msg_seq:12},{index:2,ok:true,msg_seq:13}]}; } return {ok:false,error:'unexpected'}; };`);
+  await run('doSend()');
+  assert.equal(get('__batchCalls'),1,'one batch request carries the whole image array');
+  assert.equal(jget('__batchBodies[0].images.length'),3);
+  assert.deepEqual(jget('__batchBodies[0].images.map(function(i){return i.filename;})'),['a.png','b.png','c.png']);
+  assert.equal(get('pendingImages.length'),0);
+  assert.equal(run("document.getElementById('imgPreviews').innerHTML"),'');
+  assert.equal(run("document.querySelector('.sendbar .btn-green').disabled"),false);
+  assert.equal(run("document.getElementById('sendMsg').textContent"),'已发送图片到原群');
+  // 3d) Partial failure: only failed image stays in pendingImages + preview DOM, message shows counts.
+  run(`pendingImages=[{id:9201,dataUrl:'data:image/png;base64,AA==',filename:'a.png'},{id:9202,dataUrl:'data:image/png;base64,AA==',filename:'b.png'},{id:9203,dataUrl:'data:image/png;base64,AA==',filename:'c.png'}]; renderImgPreviews();
+    api=async function(url,opt){ if(url.indexOf('/api/send_image')===0) return {ok:false,error:'x',results:[{index:0,ok:true,msg_seq:21},{index:1,ok:false,error:'图片过大：21.0 MB，QQ 官方图片上传上限为 20 MB',msg_seq:22},{index:2,ok:true,msg_seq:23}]}; return {ok:false,error:'unexpected'}; };`);
+  await run('doSend()');
+  assert.deepEqual(jget('pendingImages.map(function(i){return i.id;})'),[9202]);
+  assert.match(run("document.getElementById('sendMsg').textContent"),/^已发送 2 张，1 张失败：图片过大/);
+  const previewHtml=run("document.getElementById('imgPreviews').innerHTML");
+  assert(previewHtml.includes('data-id="9202"'));
+  assert(!previewHtml.includes('data-id="9201"') && !previewHtml.includes('data-id="9203"'));
+  assert.equal(get('sending'),false);
+  // 3e) While a batch is in flight, the send button is disabled and a second doSend is ignored.
+  let releaseBatch; const batchWait=new Promise(r=>releaseBatch=r);
+  ctxHosts.__batchWait=()=>batchWait;
+  run(`pendingImages=[{id:9301,dataUrl:'data:image/png;base64,AA==',filename:'a.png'},{id:9302,dataUrl:'data:image/png;base64,AA==',filename:'b.png'}]; renderImgPreviews();
+    window.__inflightCalls=0;
+    api=async function(url,opt){ if(url.indexOf('/api/send_image')===0){ window.__inflightCalls++; return await window.__batchWait(); } return {ok:false,error:'unexpected'}; };`);
+  const inflight=run('doSend()');
+  const sendBtn=run("document.querySelector('.sendbar .btn-green')");
+  assert.equal(sendBtn.disabled,true);
+  assert.equal(sendBtn.textContent,'发送中...');
+  await run('doSend()');
+  assert.equal(get('__inflightCalls'),1,'duplicate submit while sending must be ignored');
+  assert.equal(get('sending'),true);
+  releaseBatch({ok:true,results:[{index:0,ok:true,msg_seq:31},{index:1,ok:true,msg_seq:32}]});
+  await inflight;
+  assert.equal(get('sending'),false);
+  assert.equal(sendBtn.disabled,false);
+  assert.equal(get('pendingImages.length'),0);
+  assert.equal(run("document.getElementById('imgPreviews').innerHTML"),'');
   // 4) Error maps + recall failure/success update only on r.ok.
   assert.match(run("mapRecallErrorToMessage('err_code=40064004')"),/超/);
   assert.match(run("mapRecallErrorToMessage('err_code=40064010')"),/已撤回/);

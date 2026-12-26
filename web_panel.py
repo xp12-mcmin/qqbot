@@ -63,7 +63,7 @@ PORT = _get_web_port()
 MAX_MESSAGES = 2000         # 缓存上限（内存+日志历史，最多约 2000 条）
 LOG_HISTORY_LINES = 500     # 启动时从 group_messages.log 恢复的历史条数
 MAX_JSON_BODY_BYTES = 1 << 20          # 普通接口请求体上限 1MB
-MAX_IMAGE_BODY_BYTES = 40 << 20        # 图片接口请求体上限 40MB（20MB 原图 base64 后约 27MB）
+MAX_IMAGE_BODY_BYTES = 96 << 20        # 图片接口请求体上限 96MB（一次多图；3 张 20MB 原图 base64 后约 80MB）
 QQ_IMAGE_MAX_BYTES = 20 * 1024 * 1024  # QQ 官方富媒体图片(file_type=1)软限制 20MB
 SALT_BYTES = 16
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
@@ -500,7 +500,13 @@ def _append_bot_entry(entry):
             _same_bot = bool(_last.get("is_bot")) == entry["is_bot"]
             _same_txt = _last.get("text") == entry["text"]
             _same_mid = bool(entry["msg_id"]) and str(_last.get("msg_id")) == str(entry["msg_id"])
-            if _same_time and _same_grp and _same_bot and _same_txt and (_same_mid or _same_bot):
+            # 同一秒内连续发送的纯图片机器人消息 text 都是空：必须同时比较官方 msgid 和图片，
+            # 不能因时间/群/文本相同就把后两张图当重复丢弃（网页会只记录到第一张的 msgid）。
+            _both_have_mid = bool(entry.get("msg_id")) and bool(_last.get("msg_id"))
+            _mid_conflict = _both_have_mid and not _same_mid
+            _same_media = (_last.get("images") or []) == (entry.get("images") or [])
+            if (_same_time and _same_grp and _same_bot and _same_txt and _same_media
+                    and not _mid_conflict and (_same_mid or _same_bot)):
                 return
         _msgs.append(entry)
         if len(_msgs) > MAX_MESSAGES:
@@ -1617,8 +1623,9 @@ _QQ_IMAGE_FORMATS = ("PNG", "JPEG", "GIF", "WEBP", "BMP")
 
 
 async def do_send_image(group_id_or_openid: str, image_dataurl: str, filename: str = "image.png",
-                  at_openids=None):
+                  at_openids=None, official_msg_seq=None):
     """发送粘贴/选择的图片：把 base64 图存为临时文件，走统一出口发送，成功后在网页中控台记录 type=image。
+    official_msg_seq: 主动图片消息的 msg_seq（同一批多图必须逐张递增，否则 QQ 官方会按去重拒绝）。
     返回 (ok, err, meta)。"""
     if not image_dataurl:
         return False, "缺少图片数据", {}
@@ -1633,6 +1640,9 @@ async def do_send_image(group_id_or_openid: str, image_dataurl: str, filename: s
         return False, "无法解析群 OpenID", {}
     if _send_fn is None:
         return False, "发送回调未注册", {}
+    if official_msg_seq is None:
+        # 旧版前端/单图入口也分配唯一递增 msg_seq，避免连续图片被 QQ 按重复消息(40054005)去重
+        official_msg_seq = _next_image_msg_seq(1)
     import base64 as _b64
     import os as _os
     _fname = str(filename or "image.png").strip() or "image.png"
@@ -1659,7 +1669,7 @@ async def do_send_image(group_id_or_openid: str, image_dataurl: str, filename: s
         return False, _size_msg, {}
     _dir = "data/temp_images"
     _os.makedirs(_dir, exist_ok=True)
-    _tmp = _os.path.join(_dir, f"webpaste_{int(time.time())}_{len(_data)}_{_fname.replace(' ', '_')}")
+    _tmp = _os.path.join(_dir, f"webpaste_{int(time.time())}_{secrets.token_hex(4)}_{len(_data)}_{_fname.replace(' ', '_')}")
     _tmp = os.path.abspath(_tmp)
     try:
         def _write_paste():
@@ -1675,11 +1685,16 @@ async def do_send_image(group_id_or_openid: str, image_dataurl: str, filename: s
             _ao = str(_a or "").strip()
             if _ao:
                 _ats.append(_ao)
-    print(f"[中控台] 📤 发送图片: group_openid={goid} file={_fname} size={len(_data)} bytes format={_fmt} path={_tmp}")
+    print(f"[中控台] 📤 发送图片: group_openid={goid} file={_fname} size={len(_data)} bytes format={_fmt} "
+          f"msg_seq={official_msg_seq} path={_tmp}")
     try:
         from inspect import signature
+        _sig_params = signature(_send_fn).parameters
+        _send_kwargs = {"at_openids": _ats} if "at_openids" in _sig_params else {}
+        if official_msg_seq is not None and "official_msg_seq" in _sig_params:
+            _send_kwargs["official_msg_seq"] = int(official_msg_seq)
         _r = _send_fn(f"[CQ:image,file=file:///{_tmp}]", group_openid=goid,
-                      **({"at_openids": _ats} if "at_openids" in signature(_send_fn).parameters else {}))
+                      **_send_kwargs)
         if inspect.isawaitable(_r):
             _r = await _r
     except Exception as _se:
@@ -1700,10 +1715,67 @@ async def do_send_image(group_id_or_openid: str, image_dataurl: str, filename: s
     if not _ok and ("发送超时" in _err or "Timed out" in _err):
         _meta = {"timed_out": True, "sent": False}
     if not _ok:
-        print(f"[中控台] ❌ 图片发送失败: group_openid={goid} file={_fname} size={len(_data)} 原因={_err or '发送失败'}")
+        print(f"[中控台] ❌ 图片发送失败: group_openid={goid} file={_fname} size={len(_data)} "
+              f"msg_seq={official_msg_seq} 原因={_err or '发送失败'}")
     else:
-        print(f"[中控台] ✅ 图片发送成功: group_openid={goid} file={_fname} size={len(_data)}")
+        print(f"[中控台] ✅ 图片发送成功: group_openid={goid} file={_fname} size={len(_data)} "
+              f"msg_seq={official_msg_seq}")
     return _ok, (_err or ("发送成功" if _ok else "发送失败")), _meta
+
+
+_image_msg_seq = [secrets.randbelow(9000) + 1]   # 网页主动图片消息 msg_seq 起点（随机起点，重启后不与旧值撞号）
+_image_msg_seq_lock = threading.Lock()
+
+
+def _next_image_msg_seq(count=1):
+    """连续分配 count 个递增的 msg_seq。主动消息没有 msg_id，也必须唯一，否则 QQ 会返回 40054005 去重。"""
+    with _image_msg_seq_lock:
+        _start = _image_msg_seq[0]
+        _image_msg_seq[0] = _start + max(1, int(count or 1))
+        return _start
+
+
+async def do_send_images(group_id_or_openid: str, images, at_openids=None):
+    """批量发送图片（网页中控台一次粘贴多张）：前端一次提交整个图片数组，后端逐张校验、上传，
+    逐张用官方富媒体接口发送，msg_seq 依次递增（同一批连续分配，避免官方把后续图片当重复消息丢掉）。
+    返回 (ok, err, meta)；meta['results'] 与入参 images 一一对应，前端据此只移除成功的图片。"""
+    _items = []
+    if isinstance(images, (list, tuple)):
+        for _im in images:
+            if isinstance(_im, dict):
+                _items.append((str(_im.get("image") or ""), str(_im.get("filename") or "image.png")))
+            elif isinstance(_im, str):
+                _items.append((_im, "image.png"))
+    _total = len(_items)
+    if not _total:
+        return False, "缺少图片数据", {"results": [], "sent": 0, "total": 0}
+    _results = []
+    _sent = 0
+    _timed_out = False
+    _base_seq = _next_image_msg_seq(_total)
+    print(f"[中控台] 📤 批量图片发送开始: group_openid={group_id_or_openid} 共{_total}张 "
+          f"msg_seq={_base_seq}..{_base_seq + _total - 1}")
+    for _idx, (_dataurl, _fname) in enumerate(_items):
+        _seq = _base_seq + _idx
+        _ok, _err, _meta = await do_send_image(group_id_or_openid, _dataurl, _fname,
+                                               at_openids=at_openids, official_msg_seq=_seq)
+        _item = {"index": _idx, "ok": bool(_ok), "filename": _fname, "msg_seq": _seq,
+                 "error": ("" if _ok else str(_err or "发送失败"))}
+        if _ok:
+            _sent += 1
+        if _meta.get("timed_out"):
+            _item["timed_out"] = True
+            _timed_out = True
+        _results.append(_item)
+    _failed = _total - _sent
+    if _failed == 0:
+        _err = "发送成功"
+    else:
+        _first = next((r["error"] for r in _results if not r["ok"]), "发送失败")
+        _err = f"已发送 {_sent} 张，{_failed} 张失败：{_first}"
+    print(f"[中控台] 📤 批量图片发送完成: group_openid={group_id_or_openid} 共{_total}张 "
+          f"成功{_sent}张 失败{_failed}张")
+    return _failed == 0, _err, {"results": _results, "sent": _sent, "total": _total, "timed_out": _timed_out}
 
 
 # ==================== HTTP Handler ====================
@@ -1895,6 +1967,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            # 手机浏览器会缓存页面：禁止缓存，确保前端多图发送脚本更新后能立即生效
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("Pragma", "no-cache")
             self.end_headers()
             self.wfile.write(body)
             return
@@ -2099,9 +2174,14 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": _ok, "error": _err, "timed_out": bool(_meta.get("timed_out")), "sent": bool(_meta.get("sent", _ok))})
         elif path == "/api/send_image":
             # 粘贴/选择图片发送：base64 图 → 临时文件 → 统一出口发送 → 中控台记录 type=image
+            # 新版前端一次提交 images 数组；旧版单图 image 字段继续兼容。
             _gt = str(body.get("group_openid", "") or body.get("group_id", "") or "")
             _at = body.get("at_openids") or body.get("mentions") or []
-            _r = do_send_image(_gt, str(body.get("image", "")), str(body.get("filename", "image.png")), at_openids=_at)
+            _imgs = body.get("images")
+            if isinstance(_imgs, list):
+                _r = do_send_images(_gt, _imgs, at_openids=_at)
+            else:
+                _r = do_send_image(_gt, str(body.get("image", "")), str(body.get("filename", "image.png")), at_openids=_at)
             if inspect.isawaitable(_r):
                 _r = asyncio.run(_r)
             if isinstance(_r, tuple):
@@ -2110,7 +2190,12 @@ class Handler(BaseHTTPRequestHandler):
                 _meta = _r[2] if len(_r) >= 3 and isinstance(_r[2], dict) else {}
             else:
                 _ok, _err, _meta = bool(_r), "", {}
-            self._send_json({"ok": _ok, "error": _err, "timed_out": bool(_meta.get("timed_out")), "sent": bool(_meta.get("sent", _ok))})
+            _resp = {"ok": _ok, "error": _err, "timed_out": bool(_meta.get("timed_out")),
+                     "sent": bool(_meta.get("sent", _ok))}
+            if isinstance(_imgs, list):
+                _resp["results"] = _meta.get("results", [])
+                _resp["total"] = int(_meta.get("total", 0) or 0)
+            self._send_json(_resp)
         else:
             self._send_json({"ok": False, "error": "not found"}, 404)
 
@@ -3239,21 +3324,41 @@ async function doSend(){
   const atOids=origin.map(function(a){return a.oid;});
   sending=true;
   if(btn){btn.disabled=true;btn.textContent='发送中...';}
-  let results=[];   // 图片发送结果供 imageError / 超时提示复用，不能只在 if(items.length) 块内声明
+  let results=[];   // 后端逐张返回的发送结果：[{index,ok,error,msg_seq,...}]
   try{
     let imageError='';
     if(items.length){
-      results=await Promise.all(items.map(async function(im){
-        try{return await api('/api/send_image',{method:'POST',body:JSON.stringify({group_openid:goid,image:im.dataUrl,filename:im.filename})});}
-        catch(e){return {ok:false,error:'网络错误'};}
-      }));
-      const ok=results.filter(function(r){return r.ok;}).length;
-      if(ok){pendingImages=pendingImages.filter(function(i){return !items.some(function(x){return x.id===i.id;});});renderImgPreviews();}
-      if(ok!==items.length) imageError='已发送 '+ok+' 张，'+(items.length-ok)+' 张失败：'+(results.find(function(r){return !r.ok;}).error||'发送失败');
+      // 整个图片数组一次提交给后端：由后端逐张上传并用官方富媒体接口发送、msg_seq 依次递增。
+      let resp={ok:false,error:'发送失败'};
+      try{
+        resp=await api('/api/send_image',{method:'POST',body:JSON.stringify({
+          group_openid:goid,
+          images:items.map(function(im){return {image:im.dataUrl,filename:im.filename};})
+        })});
+      }catch(e){resp={ok:false,error:'网络错误'};}
+      results=(resp&&Array.isArray(resp.results))?resp.results:[];
+      const okIds={}; let ok=0;
+      results.forEach(function(r,i){
+        if(r&&r.ok){
+          const at=(typeof r.index==='number'&&r.index>=0&&r.index<items.length)?r.index:i;
+          const it=items[at];
+          if(it&&!okIds[it.id]){okIds[it.id]=true;ok++;}
+        }
+      });
+      // 只移除发送成功的图片，失败的继续留在输入框；数组和预览 DOM 同步重绘（全部成功则为空）
+      if(ok){
+        pendingImages=pendingImages.filter(function(im){return !okIds[im.id];});
+        renderImgPreviews();
+      }
+      const failed=items.length-ok;
+      if(failed){
+        const firstFail=results.find(function(r){return r&&!r.ok;});
+        imageError='已发送 '+ok+' 张，'+failed+' 张失败：'+((firstFail&&firstFail.error)||(resp&&resp.error)||'发送失败');
+      }
     }
     if(!clean){
       msg.textContent=imageError||'已发送图片到原群';msg.style.color=imageError?'var(--red)':'var(--green)';
-      if(imageError&&items.length) { const e=results.find(function(r){return !r.ok;});if(e&&e.timed_out){msg.textContent+='（响应超时，请刷新确认）';alert(msg.textContent);} }
+      if(imageError&&items.length&&results.some(function(r){return r&&!r.ok&&r.timed_out;})){msg.textContent+='（响应超时，请刷新确认）';alert(msg.textContent);}
       return;
     }
     let r;

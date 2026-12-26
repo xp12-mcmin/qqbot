@@ -131,8 +131,9 @@ def reset():
 
 def wire_panel_send():
     """Same callback wiring as official_bot_main: web_panel -> main send_message_official."""
-    panel._send_fn = lambda text, group_openid=None, at_openids=None: G['send_message_official'](
-        text, group_openid=group_openid, at_openids=at_openids, bypass_check=True, no_retry=True)
+    panel._send_fn = lambda text, group_openid=None, at_openids=None, official_msg_seq=None: G['send_message_official'](
+        text, group_openid=group_openid, at_openids=at_openids, bypass_check=True, no_retry=True,
+        official_msg_seq=official_msg_seq)
 
 
 def _new_temp_files(before):

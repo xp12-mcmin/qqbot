@@ -19445,7 +19445,9 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
         except Exception as _persist_error:
             print(f"[中控台] ⚠️ 记录机器人消息失败: {_persist_error}")
         web_panel.commit_bot_messages()
-        if _history_text != _caption_text and not _stored_extra_caption:
+        # 纯图片/纯媒体消息的 _caption_text 为空：上面已记录过这条图片消息，
+        # 不能再用空文本和整段 CQ 码补推（同一 msgid 会重复记录，网页多图只看到第一条）。
+        if _caption_text and _history_text != _caption_text and not _stored_extra_caption:
             for _stored_text in (_caption_text, _history_text):
                 web_panel.push_bot_message(
                     _stored_text, _gid, group_openid=group_openid, nickname="云朵",
@@ -20264,8 +20266,9 @@ async def official_bot_main(handler):
         web_panel.start(
             _wp_loop,
             recall_fn=_wp_recall_fn,
-            send_fn=lambda text, group_openid=None, at_openids=None: send_message_official(
-                text, group_openid=group_openid, at_openids=at_openids, bypass_check=True, no_retry=True),
+            send_fn=lambda text, group_openid=None, at_openids=None, official_msg_seq=None: send_message_official(
+                text, group_openid=group_openid, at_openids=at_openids, bypass_check=True, no_retry=True,
+                official_msg_seq=official_msg_seq),
             group_openid_resolver=_wp_group_openid,
             mute_fn=_wp_mute_fn,
         )

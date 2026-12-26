@@ -1066,21 +1066,41 @@ async function doSend(){
   const atOids=origin.map(function(a){return a.oid;});
   sending=true;
   if(btn){btn.disabled=true;btn.textContent='发送中...';}
-  let results=[];   // 图片发送结果供 imageError / 超时提示复用，不能只在 if(items.length) 块内声明
+  let results=[];   // 后端逐张返回的发送结果：[{index,ok,error,msg_seq,...}]
   try{
     let imageError='';
     if(items.length){
-      results=await Promise.all(items.map(async function(im){
-        try{return await api('/api/send_image',{method:'POST',body:JSON.stringify({group_openid:goid,image:im.dataUrl,filename:im.filename})});}
-        catch(e){return {ok:false,error:'网络错误'};}
-      }));
-      const ok=results.filter(function(r){return r.ok;}).length;
-      if(ok){pendingImages=pendingImages.filter(function(i){return !items.some(function(x){return x.id===i.id;});});renderImgPreviews();}
-      if(ok!==items.length) imageError='已发送 '+ok+' 张，'+(items.length-ok)+' 张失败：'+(results.find(function(r){return !r.ok;}).error||'发送失败');
+      // 整个图片数组一次提交给后端：由后端逐张上传并用官方富媒体接口发送、msg_seq 依次递增。
+      let resp={ok:false,error:'发送失败'};
+      try{
+        resp=await api('/api/send_image',{method:'POST',body:JSON.stringify({
+          group_openid:goid,
+          images:items.map(function(im){return {image:im.dataUrl,filename:im.filename};})
+        })});
+      }catch(e){resp={ok:false,error:'网络错误'};}
+      results=(resp&&Array.isArray(resp.results))?resp.results:[];
+      const okIds={}; let ok=0;
+      results.forEach(function(r,i){
+        if(r&&r.ok){
+          const at=(typeof r.index==='number'&&r.index>=0&&r.index<items.length)?r.index:i;
+          const it=items[at];
+          if(it&&!okIds[it.id]){okIds[it.id]=true;ok++;}
+        }
+      });
+      // 只移除发送成功的图片，失败的继续留在输入框；数组和预览 DOM 同步重绘（全部成功则为空）
+      if(ok){
+        pendingImages=pendingImages.filter(function(im){return !okIds[im.id];});
+        renderImgPreviews();
+      }
+      const failed=items.length-ok;
+      if(failed){
+        const firstFail=results.find(function(r){return r&&!r.ok;});
+        imageError='已发送 '+ok+' 张，'+failed+' 张失败：'+((firstFail&&firstFail.error)||(resp&&resp.error)||'发送失败');
+      }
     }
     if(!clean){
       msg.textContent=imageError||'已发送图片到原群';msg.style.color=imageError?'var(--red)':'var(--green)';
-      if(imageError&&items.length) { const e=results.find(function(r){return !r.ok;});if(e&&e.timed_out){msg.textContent+='（响应超时，请刷新确认）';alert(msg.textContent);} }
+      if(imageError&&items.length&&results.some(function(r){return r&&!r.ok&&r.timed_out;})){msg.textContent+='（响应超时，请刷新确认）';alert(msg.textContent);}
       return;
     }
     let r;
