@@ -3384,8 +3384,8 @@ def _chess_status_payload() -> dict:
     """给中控台的状态结构（含访问链接、PID、端口、启动时间、日志）。永不抛异常。"""
     _empty = {"running": False, "pid": None, "port": None, "gateway_port": None,
               "path": "", "started_at": "", "lan_url": "", "tunnel_url": "",
-              "tunnel_error": "", "last_error": "", "logs": [],
-              "note": "Quick Tunnel 国内 DNS 可能不稳定，不保证群友都能打开。"}
+              "tunnel_kind": "", "tunnel_error": "", "last_error": "", "logs": [],
+              "note": "内网穿透（优先 localhost.run，其次 Cloudflare Quick Tunnel）国内 DNS 可能不稳定，不保证群友都能打开。"}
     _mod = _chess_module()
     if _mod is None:
         _empty["last_error"] = "未找到 chess_service.py"
@@ -3406,9 +3406,10 @@ def _chess_status_payload() -> dict:
             "lan_url": _urls.get("lan") or "",
             "tunnel_url": _urls.get("tunnel") or "",
             "tunnel_error": _st.get("tunnel_error") or "",
+            "tunnel_kind": _st.get("tunnel_kind") or "",
             "last_error": _st.get("last_error") or "",
             "logs": list(_st.get("logs") or [])[-12:],
-            "note": "Quick Tunnel 国内 DNS 可能不稳定，不保证群友都能打开。",
+            "note": "内网穿透（优先 localhost.run，其次 Cloudflare Quick Tunnel）国内 DNS 可能不稳定，不保证群友都能打开。",
         }
     except Exception as _e:
         _empty["last_error"] = f"{type(_e).__name__}: {_e}"
@@ -3729,7 +3730,7 @@ input,select{font-family:inherit}
         <button onclick="syncChessPanel()">刷新</button>
       </div>
       <div class="chess-msg" id="chessMsg"></div>
-      <div class="chess-note">⚠️ Quick Tunnel 国内 DNS 可能不稳定，不保证群友都能打开；仅穿透五子棋端口，不暴露中控台。</div>
+      <div class="chess-note">⚠️ 内网穿透（localhost.run / Quick Tunnel）国内 DNS 可能不稳定，不保证群友都能打开；仅穿透五子棋端口，不暴露中控台。</div>
     </div>
     <div id="grouplist"></div>
   </aside>
@@ -4159,7 +4160,7 @@ function renderChessPanel(d){
   meta.innerHTML=rows.join('<br>');
   var lh=[];
   if(running && d.lan_url) lh.push('🏠 内网: <a href="'+esc(d.lan_url)+'" target="_blank" rel="noopener">'+esc(d.lan_url)+'</a>');
-  if(running && d.tunnel_url) lh.push('🌐 公网(Quick Tunnel): <a href="'+esc(d.tunnel_url)+'" target="_blank" rel="noopener">'+esc(d.tunnel_url)+'</a>');
+  if(running && d.tunnel_url) lh.push('🌐 公网('+esc(d.tunnel_kind||'隧道')+'): <a href="'+esc(d.tunnel_url)+'" target="_blank" rel="noopener">'+esc(d.tunnel_url)+'</a>');
   if(running && !d.tunnel_url) lh.push('🌐 公网: 未取得隧道地址'+(d.tunnel_error?('（'+esc(d.tunnel_error)+'）'):''));
   if(!running && d.last_error) lh.push('⚠️ '+esc(d.last_error));
   links.innerHTML=lh.join('<br>');

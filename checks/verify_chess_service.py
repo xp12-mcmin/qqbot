@@ -148,24 +148,72 @@ def test_token_random_and_rotates():
 
 
 def test_tunnel_targets_gateway_not_console():
-    """穿透目标必须是五子棋网关端口，绝不能是中控台端口。"""
+    """穿透目标必须是五子棋网关端口，绝不能是中控台端口；优先 localhost.run。"""
     import inspect as _insp
-    _src = _insp.getsource(cs._spawn_tunnel)
-    assert "gateway_port" in _src, _src
-    assert "GATEWAY" not in _src or True
-    assert "console" not in _src.lower(), "穿透不能指向中控台端口"
+    for _f in (cs._spawn_tunnel, cs._spawn_localhost_run, cs._spawn_cloudflared):
+        _src = _insp.getsource(_f)
+        assert "gateway_port" in _src, (_f.__name__, _src[:200])
+        assert "console" not in _src.lower(), (_f.__name__, "穿透不能指向中控台端口")
+    # localhost.run 必须用 127.0.0.1（localhost 会解析到 IPv6 导致 502）
+    _lhr = _insp.getsource(cs._spawn_localhost_run)
+    assert "127.0.0.1:{int(gateway_port)}" in _lhr or "127.0.0.1" in _lhr, _lhr
+    assert "localhost.run" in _lhr, _lhr
+    # 优先 localhost.run，cloudflared 兜底
+    _top = _insp.getsource(cs._spawn_tunnel)
+    assert _top.index("_spawn_localhost_run") < _top.index("_spawn_cloudflared"), _top
     # 状态里记录的 tunnel pid 与 chess pid 分开管理
     assert "tunnel_started_by_us" in cs._STATE
+    assert "tunnel_kind" in cs._STATE
     # CONSOLE_PORT 不再存在于 chess_service（避免误指向中控台）
     assert not hasattr(cs, "CONSOLE_PORT"), "不应保存中控台端口用于穿透"
-    print('PASS 穿透只指向五子棋网关端口（gateway_port），不涉及中控台端口')
+    print('PASS 穿透只指向五子棋网关端口（优先 localhost.run/ssh -R 用 127.0.0.1，cloudflared 兜底），不涉及中控台')
+
+
+class _FakeStreamProc:
+    """把若干行文本伪装成子进程 stdout。"""
+    def __init__(self, lines):
+        self.stdout = io.StringIO("\n".join(lines) + "\n")
+        self.stderr = None
+
+
+def test_tunnel_url_parsers():
+    """localhost.run 与 cloudflared 的地址提取：含 ANSI 颜色码、干扰域名。"""
+    # localhost.run：真实输出带 ANSI 色码，主机名可能是 *.lhr.life 或 *.app.lhr.life
+    _lhr_lines = [
+        "\x1b[1m Welcome to localhost.run!\x1b[0m",
+        "\x1b[7m https://77037c13177018.app.lhr.life \x1b[0m",
+        " admin.localhost.run / docs / www / ignore these",
+    ]
+    with cs._LOCK:
+        cs._STATE.update({"tunnel_url": "", "tunnel_kind": "localhost.run"})
+    cs._read_localhost_run_url(_FakeStreamProc(_lhr_lines))
+    with cs._LOCK:
+        _u = cs._STATE.get("tunnel_url")
+    assert _u == "https://77037c13177018.app.lhr.life", _u
+
+    # cloudflared：必须排除 api.trycloudflare.com 等干扰，取真正的隧道域名
+    _cf_lines = [
+        "INF Requesting new quick Tunnel on trycloudflare.com...",
+        'failed to request quick Tunnel: Post "https://api.trycloudflare.com/tunnel": read tcp ...',
+        "INF |  https://broken-cell-funny-words.trycloudflare.com  |",
+    ]
+    with cs._LOCK:
+        cs._STATE.update({"tunnel_url": "", "tunnel_kind": "cloudflared"})
+    cs._read_cloudflared_url(_FakeStreamProc(_cf_lines))
+    with cs._LOCK:
+        _u2 = cs._STATE.get("tunnel_url")
+    assert _u2 == "https://broken-cell-funny-words.trycloudflare.com", _u2
+    assert "api.trycloudflare.com" not in _u2
+    with cs._LOCK:
+        cs._STATE.update({"tunnel_url": "", "tunnel_kind": ""})
+    print('PASS 隧道地址解析：localhost.run(*.app.lhr.life/ANSI) 与 cloudflared(排除 api.域名) 均正确')
 
 
 def test_status_payload_and_public_links():
     """状态结构完整；/网站 查询只读且未开启时 enabled=False。"""
     import web_panel as panel
     for _k in ("running", "pid", "port", "gateway_port", "path", "started_at",
-               "tunnel_pid", "tunnel_url", "tunnel_error", "last_error", "tunnel_started_by_us"):
+               "tunnel_pid", "tunnel_url", "tunnel_error", "tunnel_kind", "last_error", "tunnel_started_by_us"):
         assert _k in cs._STATE, _k
     with cs._LOCK:
         cs._STATE.update({"running": False, "pid": None, "port": None, "gateway_port": None,
@@ -175,7 +223,7 @@ def test_status_payload_and_public_links():
                "lan_url", "tunnel_url", "tunnel_error", "last_error", "note"):
         assert _k in p, _k
     assert p["running"] is False
-    assert "Quick Tunnel" in p["note"], p["note"]
+    assert ("localhost.run" in p["note"] or "Quick Tunnel" in p["note"]), p["note"]
     links = panel.chess_public_links()
     assert links.get("enabled") is False, links
     # 未开启时状态接口也报 not running
@@ -303,6 +351,7 @@ async def main():
     await test_gateway_token_gate()
     test_token_random_and_rotates()
     test_tunnel_targets_gateway_not_console()
+    test_tunnel_url_parsers()
     test_status_payload_and_public_links()
     test_cleanup_kills_recorded_processes()
     await test_website_command_reply()

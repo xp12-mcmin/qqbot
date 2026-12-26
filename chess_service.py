@@ -42,6 +42,7 @@ _STATE = {
     "tunnel_url": "",
     "tunnel_started_by_us": False,
     "tunnel_error": "",
+    "tunnel_kind": "",
     "last_error": "",
     "logs": [],
 }
@@ -214,6 +215,42 @@ def _kill_launcher_leftovers() -> int:
 
 
 def _read_tunnel_url(proc):
+    """读取隧道输出，按当前 tunnel_kind 提取公网地址（cloudflared 或 localhost.run）。"""
+    with _LOCK:
+        _kind = _STATE.get("tunnel_kind") or "cloudflared"
+    if _kind == "localhost.run":
+        _read_localhost_run_url(proc)
+        return
+    _read_cloudflared_url(proc)
+
+
+def _read_localhost_run_url(proc):
+    """从 `ssh -R ... nokey@localhost.run` 输出里取 https://*.lhr.life（可能带 .app.）。
+    输出含 ANSI 颜色码，先剥掉再匹配；忽略官网/管理域名。"""
+    _pat = re.compile(r"https://([a-z0-9][a-z0-9-]*)\.(?:app\.)?lhr\.life", re.IGNORECASE)
+    _deny = {"admin", "localhost", "www", "docs", "blog"}
+    try:
+        _stream = proc.stdout or proc.stderr
+        if _stream is None:
+            return
+        for _line in iter(_stream.readline, ""):
+            _s = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", _line or "")
+            for _m in _pat.finditer(_s):
+                _host = _m.group(1).lower()
+                if _host in _deny:
+                    continue
+                _url = _m.group(0)
+                with _LOCK:
+                    if not _STATE.get("tunnel_url"):
+                        _STATE["tunnel_url"] = _url
+                        _log(f"🌐 localhost.run 地址: {_url}")
+                        _save_state()
+                return
+    except Exception:
+        pass
+
+
+def _read_cloudflared_url(proc):
     """从 cloudflared 输出里取真正的 Quick Tunnel 地址。
     注意排除 API/官网域名（api.trycloudflare.com、www.trycloudflare.com 等），
     只接受真正的临时隧道主机名（形如 https://xxx-yyy-zzz.trycloudflare.com）。"""
@@ -543,14 +580,86 @@ def _spawn_chess() -> dict:
 
 
 def _spawn_tunnel(gateway_port: int):
-    """Cloudflare Quick Tunnel，只指向五子棋网关端口（绝不指向中控台端口）。"""
+    """建立内网穿透，只指向五子棋网关端口（绝不指向中控台端口）。
+    优先 localhost.run（ssh -R，免登录、更稳），失败再退回 Cloudflare Quick Tunnel。"""
+    _ok, _msg = _spawn_localhost_run(gateway_port)
+    if _ok:
+        return True, _msg
+    _lhr_err = _msg
+    _ok2, _msg2 = _spawn_cloudflared(gateway_port)
+    if _ok2:
+        return True, _msg2
+    return False, f"localhost.run: {_lhr_err}；cloudflared: {_msg2}"
+
+
+def _spawn_localhost_run(gateway_port: int):
+    """localhost.run：`ssh -R 80:127.0.0.1:<网关端口> nokey@localhost.run`。
+    必须用 127.0.0.1（localhost 可能解析到 IPv6 导致 502）；只穿透五子棋网关。"""
+    _ssh = shutil.which("ssh")
+    if not _ssh:
+        with _LOCK:
+            _STATE["tunnel_error"] = "未安装 ssh（localhost.run 需要 OpenSSH 客户端）"
+        return False, "未安装 ssh"
+    _target = f"127.0.0.1:{int(gateway_port)}"
+    _log(f"🌐 启动 localhost.run 穿透 → {_target}（仅五子棋网关）")
+    _args = [_ssh,
+             "-o", "StrictHostKeyChecking=no",
+             "-o", "UserKnownHostsFile=" + os.devnull,
+             "-o", "ServerAliveInterval=30",
+             "-o", "ServerAliveCountMax=3",
+             "-o", "ExitOnForwardFailure=no",
+             "-T",
+             "-R", f"80:{_target}",
+             "nokey@localhost.run"]
+    try:
+        _proc = subprocess.Popen(
+            _args, cwd=_BASE,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace", bufsize=1,
+            creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0))
+    except Exception as e:
+        with _LOCK:
+            _STATE["tunnel_error"] = f"localhost.run {type(e).__name__}: {e}"
+        return False, f"{type(e).__name__}: {e}"
+    with _LOCK:
+        _PROCS["tunnel"] = _proc
+        _STATE["tunnel_pid"] = _proc.pid
+        _STATE["tunnel_started_by_us"] = True
+        _STATE["tunnel_kind"] = "localhost.run"
+        _STATE["tunnel_url"] = ""
+    _save_state()
+    threading.Thread(target=_read_localhost_run_url, args=(_proc,), daemon=True).start()
+    for _ in range(90):   # 最多 45s（SSH 握手 + 域名分配）
+        with _LOCK:
+            if _STATE.get("tunnel_url"):
+                return True, _STATE["tunnel_url"]
+        if _proc.poll() is not None:
+            break
+        time.sleep(0.5)
+    if _proc.poll() is not None:
+        _kill_tree(_proc.pid)
+        with _LOCK:
+            _PROCS["tunnel"] = None
+            _STATE.update({"tunnel_pid": None, "tunnel_started_by_us": False, "tunnel_kind": ""})
+        _save_state()
+        with _LOCK:
+            _STATE["tunnel_error"] = "localhost.run 连接退出（网络不通或被拒绝）"
+        return False, "localhost.run 连接退出"
+    with _LOCK:
+        _STATE["tunnel_error"] = "localhost.run 未在超时内返回地址"
+    return False, "localhost.run 未在超时内返回地址"
+
+
+def _spawn_cloudflared(gateway_port: int):
+    """Cloudflare Quick Tunnel 兜底，同样只指向五子棋网关端口。"""
     _cf = shutil.which("cloudflared")
     if not _cf:
         with _LOCK:
             _STATE["tunnel_error"] = "未安装 cloudflared"
         return False, "未安装 cloudflared"
     _target = f"http://localhost:{int(gateway_port)}"
-    _log(f"🌐 启动 Quick Tunnel → {_target}（仅五子棋网关）")
+    _log(f"🌐 启动 Cloudflare Quick Tunnel → {_target}（仅五子棋网关）")
     try:
         _proc = subprocess.Popen(
             [_cf, "tunnel", "--url", _target, "--no-autoupdate"], cwd=_BASE,
@@ -565,8 +674,10 @@ def _spawn_tunnel(gateway_port: int):
         _PROCS["tunnel"] = _proc
         _STATE["tunnel_pid"] = _proc.pid
         _STATE["tunnel_started_by_us"] = True
+        _STATE["tunnel_kind"] = "cloudflared"
+        _STATE["tunnel_url"] = ""
     _save_state()
-    threading.Thread(target=_read_tunnel_url, args=(_proc,), daemon=True).start()
+    threading.Thread(target=_read_cloudflared_url, args=(_proc,), daemon=True).start()
     for _ in range(44):   # 最多 22s
         with _LOCK:
             if _STATE.get("tunnel_url"):

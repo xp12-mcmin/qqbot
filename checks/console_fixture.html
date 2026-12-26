@@ -231,7 +231,7 @@ input,select{font-family:inherit}
         <button onclick="syncChessPanel()">刷新</button>
       </div>
       <div class="chess-msg" id="chessMsg"></div>
-      <div class="chess-note">⚠️ Quick Tunnel 国内 DNS 可能不稳定，不保证群友都能打开；仅穿透五子棋端口，不暴露中控台。</div>
+      <div class="chess-note">⚠️ 内网穿透（localhost.run / Quick Tunnel）国内 DNS 可能不稳定，不保证群友都能打开；仅穿透五子棋端口，不暴露中控台。</div>
     </div>
     <div id="grouplist"></div>
   </aside>
@@ -661,7 +661,7 @@ function renderChessPanel(d){
   meta.innerHTML=rows.join('<br>');
   var lh=[];
   if(running && d.lan_url) lh.push('🏠 内网: <a href="'+esc(d.lan_url)+'" target="_blank" rel="noopener">'+esc(d.lan_url)+'</a>');
-  if(running && d.tunnel_url) lh.push('🌐 公网(Quick Tunnel): <a href="'+esc(d.tunnel_url)+'" target="_blank" rel="noopener">'+esc(d.tunnel_url)+'</a>');
+  if(running && d.tunnel_url) lh.push('🌐 公网('+esc(d.tunnel_kind||'隧道')+'): <a href="'+esc(d.tunnel_url)+'" target="_blank" rel="noopener">'+esc(d.tunnel_url)+'</a>');
   if(running && !d.tunnel_url) lh.push('🌐 公网: 未取得隧道地址'+(d.tunnel_error?('（'+esc(d.tunnel_error)+'）'):''));
   if(!running && d.last_error) lh.push('⚠️ '+esc(d.last_error));
   links.innerHTML=lh.join('<br>');
