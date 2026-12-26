@@ -9509,6 +9509,36 @@ class MessageHandler:
                 print(f"[DEBUG] 不回复，跳过")
                 return None
             
+            # ===== @全体成员：直接跳过，不回复（无论是否 @ 了机器人）=====
+            # 群成员 @全体 时消息量大且无针对性，机器人不应参与；仅在群聊生效。
+            # 识别：CQ 码 [CQ:at,qq=all] / qq=0、<@all>、以及官方 markdown 的 @全体文本。
+            try:
+                if message_type == "group":
+                    import re as _re_all
+                    _at_all_raw = str(data.get("message") or "") + " " + str(raw_message_data or "")
+                    _at_all_text = str(text or "")
+                    _is_at_all = bool(
+                        _re_all.search(r'\[CQ:at,qq=(?:all|0)\b', _at_all_raw, _re_all.IGNORECASE)
+                        or _re_all.search(r'<@(?:all|everyone)\b', _at_all_raw, _re_all.IGNORECASE)
+                        or _re_all.search(r'<@!(?:all)\b', _at_all_raw, _re_all.IGNORECASE)
+                        or ("@全体成员" in _at_all_text)
+                        or ("@全体" in _at_all_text)
+                    )
+                    # 官方全量消息可能把 @全体 放在 mentions 里
+                    if not _is_at_all:
+                        for _m in (data.get("mentions") or []):
+                            if not isinstance(_m, dict):
+                                continue
+                            _mo = str(_m.get("member_openid") or _m.get("openid") or _m.get("id") or "").lower()
+                            if _mo in ("all", "everyone", "0"):
+                                _is_at_all = True
+                                break
+                    if _is_at_all:
+                        print(f"[@全体] ⏭️ 检测到 @全体成员，跳过回复（群={group_id}）")
+                        return None
+            except Exception as _e_at_all:
+                print(f"[@全体] ⚠️ 检测异常（按未命中处理）: {_e_at_all}")
+
             # 黑名单检查（全局 + 本群 双层）
             if user_id:
                 _被禁 = False

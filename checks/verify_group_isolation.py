@@ -155,10 +155,50 @@ def test_stored_records_always_have_group_openid():
         reset()
 
 
+def test_same_msgid_updates_in_place():
+    """同 msg_id 的消息（后续补充附件/更新内容）必须就地更新，不能追加成重复条目。
+    否则前端按 msg_id 增量定位时第二条永不渲染 —— 表现为"消息更新了但网页没收到"。"""
+    reset()
+
+    def um(text, mid, **kw):
+        d = {"post_type": "message", "message_type": "group", "user_id": "1", "group_id": "101",
+             "message": text, "raw_message": text, "message_id": mid,
+             "self_id": "4010985066", "sender": {"user_id": "1", "nickname": "小明"},
+             "_official_user_openid": "OID1", "_official_group_openid": "GO_A",
+             "_official_msg_id": mid, "_official_msg_type": "group_silent"}
+        d.update(kw)
+        return d
+
+    with redirect_stdout(StringIO()):
+        panel._store_message(um("图片来了", "MID_X"))
+        # 同一 msg_id 后续补充图片（例如附件下载/本地化完成后再次入库）
+        panel._store_message(um("图片来了", "MID_X", _attachment_image_urls=["/new.png"],
+                                _attachments=[{"content_type": "image/png", "url": "/new.png"}]))
+    msgs = panel.get_messages(50, group_openid_filter='GO_A')
+    assert len(msgs) == 1, [(m.get('msg_id'), m.get('images')) for m in msgs]
+    assert msgs[0]['msg_id'] == 'MID_X', msgs[0]
+    assert '/new.png' in (msgs[0].get('images') or []), msgs[0].get('images')
+    # 不同 msg_id 仍各自独立，不能互相覆盖
+    with redirect_stdout(StringIO()):
+        panel._store_message(um("另一条", "MID_Y"))
+    got = panel.get_messages(50, group_openid_filter='GO_A')
+    ids = [m['msg_id'] for m in got]
+    assert ids == ['MID_X', 'MID_Y'] and len(ids) == len(set(ids)), ids
+    # 同 msg_id 但不同群 → 不合并（群隔离）
+    with redirect_stdout(StringIO()):
+        panel._store_message(um("同id别群", "MID_X", _official_group_openid="GO_B"))
+    got_b = panel.get_messages(50, group_openid_filter='GO_B')
+    assert len(got_b) == 1 and got_b[0]['text'] == '同id别群', got_b
+    got_a = panel.get_messages(50, group_openid_filter='GO_A')
+    assert len(got_a) == 2, got_a
+    print('PASS 同 msg_id 就地更新（附件合并、不重复渲染），不同 msg_id 独立，跨群不误合并')
+
+
 def main():
     test_get_messages_strict_filter()
     test_http_messages_and_mute_filters()
     test_stored_records_always_have_group_openid()
+    test_same_msgid_updates_in_place()
     print('GROUP ISOLATION CHECKS PASSED')
 
 

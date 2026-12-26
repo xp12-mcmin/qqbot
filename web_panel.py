@@ -525,6 +525,60 @@ def _append_bot_entry(entry):
             entry.setdefault("recalled_at", str(_meta_r.get("at") or ""))
             entry.setdefault("recalled_by", str(_meta_r.get("by") or ""))
     with _lock:
+        # ===== 同一 msg_id 的消息必须"就地更新"，不能追加成重复条目 =====
+        # 官方同一条消息可能分多次到达/补充（先文本后附件、图片本地化完成、撤回状态等）；
+        # 前端按 msg_id 增量定位，重复 msg_id 的第二条永远不会渲染，表现为"消息更新了但网页没收到"。
+        if entry.get("msg_id"):
+            _dup_idx = None
+            for _i, _m in enumerate(_msgs):
+                if isinstance(_m, dict) and str(_m.get("msg_id") or "") == str(entry["msg_id"]) \
+                        and str(_m.get("group_openid") or "") == str(entry.get("group_openid") or ""):
+                    _dup_idx = _i
+                    break
+            if _dup_idx is not None:
+                _old = _msgs[_dup_idx]
+                # 非空字段覆盖旧值；空字段保留旧值（附件/昵称等后到或先到都能合并）
+                for _k, _v in entry.items():
+                    if _k in ("history_key", "msg_id", "group_openid", "time"):
+                        continue
+                    if _v in (None, "", [], {}, 0):
+                        continue
+                    if _k == "text":
+                        _old["text"] = _v
+                    elif _k == "images":
+                        _merged = list(_old.get("images") or [])
+                        for _u in (_v or []):
+                            if _u not in _merged:
+                                _merged.append(_u)
+                        _old["images"] = _merged[:6]
+                    elif _k == "local_paths":
+                        _merged = list(_old.get("local_paths") or [])
+                        for _u in (_v or []):
+                            if _u not in _merged:
+                                _merged.append(_u)
+                        _old["local_paths"] = _merged[:6]
+                    elif _k in ("files", "voices", "videos", "attachments", "forwards"):
+                        _merged = list(_old.get(_k) or [])
+                        for _it in (_v or []):
+                            if _it not in _merged:
+                                _merged.append(_it)
+                        _old[_k] = _merged
+                    elif _k == "mentions":
+                        _merged = list(_old.get("mentions") or [])
+                        for _it in (_v or []):
+                            if _it not in _merged:
+                                _merged.append(_it)
+                        _old["mentions"] = _merged
+                    else:
+                        _old[_k] = _v
+                # recalled/媒体类型等布尔与标量按"或/非空"合并
+                if entry.get("recalled"):
+                    _old["recalled"] = True
+                if entry.get("type") and str(entry["type"]) not in ("text",):
+                    _old["type"] = entry["type"]
+                print(f"[中控台] ♻️ 同 msg_id 就地更新（不重复渲染）: "
+                      f"msgid={str(entry['msg_id'])[:28]!r} type={_old.get('type')}")
+                return
         if _msgs:
             _last = _msgs[-1]
             _same_time = _last.get("time") == entry["time"]
