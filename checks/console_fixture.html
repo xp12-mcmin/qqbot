@@ -34,6 +34,22 @@ body{background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,Segoe UI,M
 .side-actions{display:flex;gap:8px;padding:0 12px 8px}
 .side-actions button{flex:1;background:var(--card2);border:1px solid var(--border);color:var(--muted);padding:7px;border-radius:8px;cursor:pointer;font-size:12px}
 .side-actions button:hover{color:var(--accent);border-color:var(--accent)}
+/* 五子棋服务面板（仅 web-admin 登录态可用） */
+.chess-panel{padding:8px 12px 10px;border-bottom:1px solid var(--border);background:var(--card2)}
+.chess-title{display:flex;align-items:center;justify-content:space-between;font-size:12px;color:var(--muted);margin-bottom:6px}
+.chess-state{font-size:12px;font-weight:600}
+.chess-state.on{color:var(--green)}
+.chess-state.off{color:var(--muted)}
+.chess-meta{font-size:11px;color:var(--muted);line-height:1.7;word-break:break-all}
+.chess-meta code{color:var(--fg);font:11px ui-monospace,Consolas,monospace;user-select:all}
+.chess-links a{color:var(--accent);word-break:break-all}
+.chess-actions{display:flex;gap:6px;margin-top:7px}
+.chess-actions button{flex:1;background:var(--card);border:1px solid var(--border);color:var(--fg);padding:6px;border-radius:8px;cursor:pointer;font-size:12px}
+.chess-actions button:hover{border-color:var(--accent);color:var(--accent)}
+.chess-actions button:disabled{opacity:.5;cursor:not-allowed}
+.chess-note{font-size:11px;color:#d29922;margin-top:6px;line-height:1.5}
+.chess-msg{font-size:11px;margin-top:6px;line-height:1.5}
+.chess-msg.ok{color:var(--green)}.chess-msg.err{color:var(--red)}
 #grouplist{flex:1;overflow-y:auto}
 #grouplist::-webkit-scrollbar{width:6px}#grouplist::-webkit-scrollbar-thumb{background:var(--border);border-radius:4px}
 .group-item{display:flex;align-items:center;gap:10px;padding:11px 12px;cursor:pointer;border-bottom:1px solid var(--border);position:relative}
@@ -201,6 +217,21 @@ input,select{font-family:inherit}
     <div class="side-actions">
       <button onclick="loadGroups(true)" title="刷新群列表">🔄 刷新</button>
       <button onclick="collapseAllFwd()" title="收起所有转发">📑 收转发</button>
+    </div>
+    <div class="chess-panel" id="chessPanel">
+      <div class="chess-title">
+        <span>♟️ 五子棋服务</span>
+        <span class="chess-state off" id="chessState">查询中...</span>
+      </div>
+      <div class="chess-meta" id="chessMeta"></div>
+      <div class="chess-links" id="chessLinks"></div>
+      <div class="chess-actions">
+        <button id="chessStartBtn" onclick="chessAction('start')">开启</button>
+        <button id="chessStopBtn" onclick="chessAction('stop')">关闭</button>
+        <button onclick="syncChessPanel()">刷新</button>
+      </div>
+      <div class="chess-msg" id="chessMsg"></div>
+      <div class="chess-note">⚠️ Quick Tunnel 国内 DNS 可能不稳定，不保证群友都能打开；仅穿透五子棋端口，不暴露中控台。</div>
     </div>
     <div id="grouplist"></div>
   </aside>
@@ -599,8 +630,75 @@ async function showApp(){
   const first=document.querySelector('#grouplist .group-item');
   if(first && first.dataset.gid && first.dataset.gid!==currentGroup){ selectGroup(first.dataset.gid, first.dataset.goid); }
   startMuteTicker();
+  syncChessPanel();   // 初始化五子棋服务面板（仅登录态可用）
   // 0.3 秒局部刷新：消息区增量刷新 + 群列表未读/预览同步，整页不重绘、输入框焦点不丢
   setInterval(function(){ load(); loadGroups(false); syncMuteStatus(); },300);
+  // 五子棋状态单独低频轮询（5s），避免影响消息区 0.3s 刷新
+  setInterval(function(){ syncChessPanel(); },5000);
+}
+// ===== 五子棋服务面板（仅 web-admin 登录态可操作；群指令只能查询）=====
+var chessBusy=false;
+function chessMsg(text,ok){
+  var el=document.getElementById('chessMsg');
+  if(!el) return;
+  el.textContent=text||'';
+  el.className='chess-msg '+((ok===true)?'ok':((ok===false)?'err':''));
+}
+function renderChessPanel(d){
+  var st=document.getElementById('chessState');
+  var meta=document.getElementById('chessMeta');
+  var links=document.getElementById('chessLinks');
+  var startBtn=document.getElementById('chessStartBtn');
+  var stopBtn=document.getElementById('chessStopBtn');
+  if(!st||!meta||!links) return;
+  var running=!!(d&&d.running);
+  st.textContent=running?'运行中':'已停止';
+  st.className='chess-state '+(running?'on':'off');
+  var rows=[];
+  rows.push('PID: '+((d&&d.pid)||'-'));
+  rows.push('五子棋端口: '+((d&&d.port)||'-')+' ｜ 网关端口: '+((d&&d.gateway_port)||'-'));
+  rows.push('启动时间: '+((d&&d.started_at)||'-'));
+  meta.innerHTML=rows.join('<br>');
+  var lh=[];
+  if(running && d.lan_url) lh.push('🏠 内网: <a href="'+esc(d.lan_url)+'" target="_blank" rel="noopener">'+esc(d.lan_url)+'</a>');
+  if(running && d.tunnel_url) lh.push('🌐 公网(Quick Tunnel): <a href="'+esc(d.tunnel_url)+'" target="_blank" rel="noopener">'+esc(d.tunnel_url)+'</a>');
+  if(running && !d.tunnel_url) lh.push('🌐 公网: 未取得隧道地址'+(d.tunnel_error?('（'+esc(d.tunnel_error)+'）'):''));
+  if(!running && d.last_error) lh.push('⚠️ '+esc(d.last_error));
+  links.innerHTML=lh.join('<br>');
+  if(startBtn) startBtn.disabled=chessBusy||running;
+  if(stopBtn) stopBtn.disabled=chessBusy||!running;
+}
+async function syncChessPanel(){
+  try{
+    if(chessBusy) return;
+    var r=await api('/api/chess/status');
+    if(!r||!r.ok) return;
+    renderChessPanel(r);
+  }catch(e){}
+}
+async function chessAction(kind){
+  if(chessBusy) return;
+  if(kind==='stop' && !confirm('确认关闭五子棋服务？关闭后当前访问链接立即失效。')) return;
+  chessBusy=true;
+  var startBtn=document.getElementById('chessStartBtn');
+  var stopBtn=document.getElementById('chessStopBtn');
+  if(startBtn) startBtn.disabled=true;
+  if(stopBtn) stopBtn.disabled=true;
+  chessMsg(kind==='start'?'正在开启五子棋服务…':'正在关闭五子棋服务…',null);
+  try{
+    var r=await api('/api/chess/'+kind,{method:'POST',body:JSON.stringify({admin:adminLabel()})});
+    renderChessPanel(r||{});
+    if(r&&r.ok){
+      chessMsg((r.message||'操作完成')+(kind==='start'&&r.lan_url?('；内网 '+r.lan_url):''),true);
+    }else{
+      chessMsg((r&&r.error)||'操作失败',false);
+    }
+  }catch(e){
+    chessMsg('请求异常：'+(e&&e.message?e.message:e),false);
+  }finally{
+    chessBusy=false;
+    await syncChessPanel();
+  }
 }
 function collapseAllFwd(){ document.querySelectorAll('.fwd-msgs').forEach(function(e){e.classList.add('collapsed');}); }
 function fwdToggle(el){ const box=el.nextElementSibling; if(box){ box.classList.toggle('collapsed'); } }

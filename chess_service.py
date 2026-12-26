@@ -1,0 +1,632 @@
+# -*- coding: utf-8 -*-
+"""五子棋服务控制（启停 / 随机访问 token / Cloudflare Quick Tunnel / 状态查询）。
+
+架构（关键点：**内网穿透只指向五子棋网关端口，绝不指向中控台端口**）：
+
+    浏览器 ──► 五子棋网关(0.0.0.0:GATEWAY_PORT)  ──► 五子棋后端(127.0.0.1:CHESS_PORT)
+                    │  只路由 /chess/<token>/...
+                    └── cloudflared tunnel --url http://localhost:GATEWAY_PORT
+
+  · 五子棋后端由 chess_launcher.py 子进程拉起，只监听 127.0.0.1，页面逻辑零改动。
+  · 网关校验随机 token；token 不匹配 / 服务已关闭 → 404。
+  · 中控台端口从不作为隧道目标，也不被代理。
+  · 全异步：子进程启停放线程池；HTTP/WS 代理用 aiohttp，不阻塞主程序消息收发。
+  · 状态写 data/chess_service.json；机器人启动时清理遗留进程/穿透。
+"""
+import asyncio
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+_BASE = os.path.dirname(os.path.abspath(__file__))
+_STATE_FILE = os.path.join(_BASE, "data", "chess_service.json")
+_LAUNCHER = os.path.join(_BASE, "chess_launcher.py")
+
+_LOCK = threading.RLock()
+_STATE = {
+    "running": False,
+    "pid": None,
+    "port": None,
+    "gateway_port": None,
+    "token": "",
+    "path": "",
+    "started_at": "",
+    "tunnel_pid": None,
+    "tunnel_url": "",
+    "tunnel_started_by_us": False,
+    "tunnel_error": "",
+    "last_error": "",
+    "logs": [],
+}
+_PROCS = {"chess": None, "tunnel": None}
+
+_HOP_HEADERS = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailers", "transfer-encoding", "upgrade",
+}
+
+
+def _log(msg: str):
+    try:
+        print(f"[五子棋服务] {msg}")
+    except Exception:
+        pass
+    with _LOCK:
+        _STATE.setdefault("logs", []).append(f"{time.strftime('%H:%M:%S')} {msg}")
+        _STATE["logs"] = _STATE["logs"][-60:]
+
+
+def _new_token(n: int = 28) -> str:
+    """生成定长随机 URL-safe token（去掉 -/_ 后按需补足，保证长度=n 且只含字母数字）。"""
+    _buf = ""
+    _alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    while len(_buf) < n:
+        _buf += "".join(c for c in secrets.token_urlsafe(32) if c in _alphabet)
+    return _buf[:n]
+
+
+def _free_port() -> int:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+    finally:
+        s.close()
+
+
+def _port_open(port: int, host: str = "127.0.0.1", timeout: float = 0.6) -> bool:
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+
+def _save_state():
+    try:
+        with _LOCK:
+            _data = {k: v for k, v in _STATE.items() if k != "logs"}
+        os.makedirs(os.path.dirname(_STATE_FILE), exist_ok=True)
+        with open(_STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(_data, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        _log(f"⚠️ 状态写入失败: {e}")
+
+
+def _load_state() -> dict:
+    try:
+        if os.path.exists(_STATE_FILE):
+            with open(_STATE_FILE, "r", encoding="utf-8") as f:
+                return json.load(f) or {}
+    except Exception:
+        pass
+    return {}
+
+
+def _pid_alive(pid) -> bool:
+    try:
+        pid = int(pid)
+    except Exception:
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        # 优先 ctypes：tasklist 在受限环境可能被拒绝
+        try:
+            import ctypes
+            from ctypes import wintypes
+            _k = ctypes.windll.kernel32
+            _h = _k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if _h:
+                try:
+                    _code = wintypes.DWORD()
+                    if _k.GetExitCodeProcess(_h, ctypes.byref(_code)):
+                        return _code.value == 259  # STILL_ACTIVE
+                    return True
+                finally:
+                    _k.CloseHandle(_h)
+            return False
+        except Exception:
+            pass
+    try:
+        if os.name == "nt":
+            _out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                                  capture_output=True, text=True, timeout=5)
+            return str(pid) in (_out.stdout or "")
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+
+def _kill_tree(pid) -> bool:
+    try:
+        pid = int(pid)
+    except Exception:
+        return False
+    if pid <= 0:
+        return False
+    _ok = False
+    # ① 优先 ctypes TerminateProcess（taskkill 在受限环境可能被拒绝）
+    if os.name == "nt":
+        try:
+            _ok = _terminate_pid_ctypes(pid) or _ok
+        except Exception:
+            pass
+    try:
+        if os.name == "nt":
+            _r = subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                                capture_output=True, text=True, timeout=15)
+            _ok = _ok or (_r.returncode == 0)
+        else:
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGKILL)
+            except Exception:
+                os.kill(pid, signal.SIGKILL)
+            _ok = True
+    except Exception as e:
+        _log(f"⚠️ 结束进程 {pid} 失败: {e}")
+    return _ok
+
+
+def _terminate_pid_ctypes(pid: int) -> bool:
+    """用 Win32 TerminateProcess 结束进程（含兜底；不依赖 taskkill 权限）。"""
+    try:
+        import ctypes
+        _k = ctypes.windll.kernel32
+        PROCESS_TERMINATE = 0x0001
+        _h = _k.OpenProcess(PROCESS_TERMINATE, False, int(pid))
+        if not _h:
+            return False
+        try:
+            return bool(_k.TerminateProcess(_h, 1))
+        finally:
+            _k.CloseHandle(_h)
+    except Exception:
+        return False
+
+
+def _kill_launcher_leftovers() -> int:
+    """兜底：结束命令行里带 chess_launcher.py 的遗留进程。"""
+    killed = 0
+    if os.name != "nt":
+        return 0
+    try:
+        _out = subprocess.run(["wmic", "process", "get", "ProcessId,CommandLine", "/FORMAT:csv"],
+                              capture_output=True, text=True, timeout=20)
+        for _line in (_out.stdout or "").splitlines():
+            if "chess_launcher.py" not in _line:
+                continue
+            _m = re.findall(r",(\d+)\s*$", _line.strip())
+            if _m:
+                _kill_tree(_m[-1])
+                killed += 1
+    except Exception:
+        pass
+    return killed
+
+
+def _read_tunnel_url(proc):
+    """从 cloudflared 输出里取真正的 Quick Tunnel 地址。
+    注意排除 API/官网域名（api.trycloudflare.com、www.trycloudflare.com 等），
+    只接受真正的临时隧道主机名（形如 https://xxx-yyy-zzz.trycloudflare.com）。"""
+    _pat = re.compile(r"https://([a-z0-9][a-z0-9-]{2,})\.trycloudflare\.com", re.IGNORECASE)
+    _deny = {"api", "www", "update", "cloudflare", "dash", "one", "developers", "blog"}
+    try:
+        _stream = proc.stdout or proc.stderr
+        if _stream is None:
+            return
+        for _line in iter(_stream.readline, ""):
+            _s = _line or ""
+            # 只跳过 API/官网类行；真正隧道 URL 也可能与 "Requesting" 同行之前出现，所以不整行跳过
+            for _m in _pat.finditer(_s):
+                _host = _m.group(1).lower()
+                if _host in _deny:
+                    continue
+                _url = "https://" + _host + ".trycloudflare.com"
+                with _LOCK:
+                    if not _STATE.get("tunnel_url"):
+                        _STATE["tunnel_url"] = _url
+                        _log(f"🌐 Quick Tunnel 地址: {_url}")
+                        _save_state()
+                return
+    except Exception:
+        pass
+
+
+# ==================== 状态 / 链接 ====================
+
+def service_state() -> dict:
+    with _LOCK:
+        _s = dict(_STATE)
+    _s["logs"] = list(_s.get("logs") or [])
+    if _s.get("running") and _s.get("pid") and not _pid_alive(_s["pid"]):
+        _s["running"] = False
+        _s["last_error"] = _s.get("last_error") or "五子棋进程已退出"
+    _s.setdefault("quoted_note", "")
+    return _s
+
+
+def _local_ips():
+    _ips = []
+    try:
+        _s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            _s.connect(("8.8.8.8", 80))
+            _ip = _s.getsockname()[0]
+            if _ip and not _ip.startswith("127."):
+                _ips.append(_ip)
+        finally:
+            _s.close()
+    except Exception:
+        pass
+    return _ips
+
+
+def access_urls() -> dict:
+    """当前访问链接：内网（网关端口 + token 路径）与 Quick Tunnel（若有）。"""
+    with _LOCK:
+        _gw = _STATE.get("gateway_port")
+        _path = _STATE.get("path") or ""
+        _running = bool(_STATE.get("running"))
+        _tun = _STATE.get("tunnel_url") or ""
+    _out = {"lan": "", "tunnel": "", "path": _path, "gateway_port": _gw, "running": _running}
+    if not _running or not _path or not _gw:
+        return _out
+    for _ip in _local_ips():
+        _out["lan"] = f"http://{_ip}:{_gw}{_path}"
+        break
+    if not _out["lan"]:
+        _out["lan"] = f"http://127.0.0.1:{_gw}{_path}"
+    if _tun:
+        _out["tunnel"] = _tun.rstrip("/") + _path
+    return _out
+
+
+def current_path() -> str:
+    with _LOCK:
+        return _STATE.get("path") or ""
+
+
+def token_valid(token: str) -> bool:
+    if not token:
+        return False
+    with _LOCK:
+        if not _STATE.get("running") or not _STATE.get("token"):
+            return False
+        return secrets.compare_digest(str(token), str(_STATE["token"]))
+
+
+def service_target() -> int:
+    with _LOCK:
+        if not _STATE.get("running"):
+            return 0
+        return int(_STATE.get("port") or 0)
+
+
+# ==================== 网关（aiohttp 反代，仅 /chess/<token>/） ====================
+
+_GATEWAY = {"runner": None, "port": None}
+_BG_LOOP = {"loop": None, "thread": None}
+
+
+def _background_loop():
+    """五子棋服务专用后台事件循环（网关必须长期存活，不能依附一次性的调用协程）。"""
+    _loop = _BG_LOOP.get("loop")
+    if _loop is not None and not _loop.is_closed():
+        return _loop
+    with _LOCK:
+        if _BG_LOOP.get("loop") is not None and not _BG_LOOP["loop"].is_closed():
+            return _BG_LOOP["loop"]
+        _new = asyncio.new_event_loop()
+
+        def _run():
+            asyncio.set_event_loop(_new)
+            _new.run_forever()
+
+        _t = threading.Thread(target=_run, daemon=True, name="chess-service-loop")
+        _t.start()
+        _BG_LOOP["loop"] = _new
+        _BG_LOOP["thread"] = _t
+        return _new
+
+
+def _submit(coro, timeout=120):
+    """把协程提交到后台循环执行并等待结果。"""
+    _loop = _background_loop()
+    return asyncio.run_coroutine_threadsafe(coro, _loop).result(timeout=timeout)
+
+
+async def start_service_async() -> dict:
+    """供中控台调用的异步入口：启动在后台循环上执行，网关随之长期存活。"""
+    return await asyncio.get_event_loop().run_in_executor(None, lambda: _submit(start_service(), 120))
+
+
+async def stop_service_async() -> dict:
+    return await asyncio.get_event_loop().run_in_executor(None, lambda: _submit(stop_service(), 120))
+
+
+async def _gw_proxy(request):
+    """HTTP 反代：/chess/<token>/<tail> → 127.0.0.1:<chess_port>/<tail>。"""
+    _token = request.match_info.get("token", "")
+    if not token_valid(_token):
+        return _gw_404()
+    _port = service_target()
+    if not _port:
+        return _gw_404()
+    _tail = request.match_info.get("tail", "") or ""
+    _qs = request.query_string
+    _url = f"http://127.0.0.1:{_port}/{_tail}" + (f"?{_qs}" if _qs else "")
+    import aiohttp
+    try:
+        _body = await request.read()
+        _headers = {k: v for k, v in request.headers.items() if k.lower() not in _HOP_HEADERS and k.lower() != "host"}
+        async with aiohttp.ClientSession() as _sess:
+            async with _sess.request(request.method, _url, data=_body, headers=_headers,
+                                     allow_redirects=False,
+                                     timeout=aiohttp.ClientTimeout(total=300, connect=20)) as _up:
+                _rb = await _up.read()
+                _resp = _gw_response(_up.status, _rb, dict(_up.headers))
+                return _resp
+    except Exception as _e:
+        _log(f"⚠️ 网关转发失败: {type(_e).__name__}: {_e}")
+        return _gw_response(502, b"chess gateway error", {"Content-Type": "text/plain; charset=utf-8"})
+
+
+async def _gw_ws(request):
+    """WebSocket 反代：/chess/<token>/socket.io/ 透传到五子棋后端。"""
+    if not token_valid(request.match_info.get("token", "")):
+        return _gw_404()
+    _port = service_target()
+    if not _port:
+        return _gw_404()
+    import aiohttp
+    from aiohttp import web as _web
+    _qs = request.query_string
+    _url = f"http://127.0.0.1:{_port}/socket.io/" + (f"?{_qs}" if _qs else "")
+    _ws_srv = _web.WebSocketResponse()
+    await _ws_srv.prepare(request)
+    try:
+        async with aiohttp.ClientSession() as _sess:
+            async with _sess.ws_connect(_url, timeout=aiohttp.ClientWSTimeout(ws_close=30)) as _up:
+                async def _pump_up():
+                    async for _msg in _up:
+                        if _msg.type == aiohttp.WSMsgType.TEXT:
+                            await _ws_srv.send_str(_msg.data)
+                        elif _msg.type == aiohttp.WSMsgType.BINARY:
+                            await _ws_srv.send_bytes(_msg.data)
+                        elif _msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED,
+                                           aiohttp.WSMsgType.ERROR):
+                            break
+                async def _pump_down():
+                    async for _msg in _ws_srv:
+                        if _msg.type == aiohttp.WSMsgType.TEXT:
+                            await _up.send_str(_msg.data)
+                        elif _msg.type == aiohttp.WSMsgType.BINARY:
+                            await _up.send_bytes(_msg.data)
+                        elif _msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED,
+                                           aiohttp.WSMsgType.ERROR):
+                            break
+                await asyncio.gather(_pump_up(), _pump_down(), return_exceptions=True)
+    except Exception as _e:
+        _log(f"⚠️ 网关 WebSocket 失败: {type(_e).__name__}: {_e}")
+    finally:
+        try:
+            await _ws_srv.close()
+        except Exception:
+            pass
+    return _ws_srv
+
+
+def _gw_404():
+    from aiohttp import web as _web
+    return _web.Response(status=404, text="404 Not Found（五子棋未开启或链接已失效）",
+                         content_type="text/plain")
+
+
+def _gw_response(status, body, headers):
+    from aiohttp import web as _web
+    _h = {k: v for k, v in (headers or {}).items() if k.lower() not in _HOP_HEADERS}
+    return _web.Response(status=status, body=body, headers=_h)
+
+
+def _build_gateway():
+    from aiohttp import web as _web
+    _app = _web.Application()
+    _app.router.add_route("GET", "/chess/{token}/socket.io/", _gw_ws)
+    _app.router.add_route("GET", "/chess/{token}/socket.io/{tail:.*}", _gw_ws)
+    _app.router.add_route("*", "/chess/{token}/", _gw_proxy)
+    _app.router.add_route("*", "/chess/{token}/{tail:.*}", _gw_proxy)
+    return _app
+
+
+async def _start_gateway(port: int):
+    from aiohttp import web as _web
+    _app = _build_gateway()
+    _runner = _web.AppRunner(_app, access_log=None)
+    await _runner.setup()
+    _site = _web.TCPSite(_runner, "0.0.0.0", int(port))
+    await _site.start()
+    _GATEWAY["runner"] = _runner
+    _GATEWAY["port"] = int(port)
+    _log(f"🚪 五子棋网关已监听 0.0.0.0:{port}（仅路由 /chess/<token>/）")
+
+
+async def _stop_gateway():
+    _runner = _GATEWAY.get("runner")
+    if _runner is not None:
+        try:
+            await _runner.cleanup()
+        except Exception:
+            pass
+    _GATEWAY["runner"] = None
+    _GATEWAY["port"] = None
+
+
+# ==================== 启停（供主程序事件循环 await） ====================
+
+async def start_service() -> dict:
+    """启动五子棋 + 网关 + Quick Tunnel。成功返回 {ok, message, state, urls}。"""
+    with _LOCK:
+        if _STATE.get("running") and _pid_alive(_STATE.get("pid") or 0):
+            _log("⏭️ 五子棋已在运行，返回当前链接")
+            return {"ok": True, "message": "五子棋服务已在运行", "state": service_state(), "urls": access_urls()}
+    if not os.path.exists(_LAUNCHER):
+        return {"ok": False, "message": f"未找到五子棋启动器（{_LAUNCHER}）", "state": service_state()}
+    _loop = asyncio.get_event_loop()
+    _started = await _loop.run_in_executor(None, _spawn_chess)
+    if not _started.get("ok"):
+        return _started
+    _gw_port = int(_started["gateway_port"])
+    try:
+        await _start_gateway(_gw_port)
+    except Exception as _e:
+        _log(f"❌ 网关启动失败: {type(_e).__name__}: {_e}")
+        await stop_service()
+        return {"ok": False, "message": f"五子棋网关启动失败: {_e}", "state": service_state()}
+    _tun_ok, _tun_msg = await _loop.run_in_executor(None, _spawn_tunnel, _gw_port)
+    _urls = access_urls()
+    _msg = "五子棋服务已开启"
+    if not _tun_ok:
+        _msg += f"（Quick Tunnel 未就绪：{_tun_msg}）"
+    _log(f"🔗 内网: {_urls.get('lan') or '-'} | Quick Tunnel: {_urls.get('tunnel') or '未获取到'}")
+    return {"ok": True, "message": _msg, "state": service_state(), "urls": _urls}
+
+
+def _spawn_chess() -> dict:
+    _port = _free_port()
+    _gw_port = _free_port()
+    _token = _new_token(28)
+    _path = f"/chess/{_token}/"
+    _env = dict(os.environ)
+    _env.update({"QAI_CHESS_PORT": str(_port), "QAI_CHESS_HOST": "127.0.0.1",
+                 "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"})
+    _log(f"🚀 启动五子棋: 127.0.0.1:{_port} | 网关:{_gw_port} | path={_path}")
+    try:
+        _proc = subprocess.Popen(
+            [sys.executable, _LAUNCHER], cwd=_BASE, env=_env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0))
+    except Exception as e:
+        _log(f"❌ 启动失败: {type(e).__name__}: {e}")
+        return {"ok": False, "message": f"启动失败: {type(e).__name__}: {e}", "state": service_state()}
+    with _LOCK:
+        _PROCS["chess"] = _proc
+        _STATE.update({"running": True, "pid": _proc.pid, "port": _port, "gateway_port": _gw_port,
+                       "token": _token, "path": _path,
+                       "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                       "tunnel_pid": None, "tunnel_url": "", "tunnel_started_by_us": False,
+                       "tunnel_error": "", "last_error": ""})
+    _save_state()
+    for _ in range(40):   # 最多 20s
+        if _proc.poll() is not None:
+            break
+        if _port_open(_port):
+            _log(f"✅ 五子棋已就绪: pid={_proc.pid} port={_port}")
+            return {"ok": True, "gateway_port": _gw_port}
+        time.sleep(0.5)
+    _pid = _proc.pid
+    _log("❌ 五子棋端口未就绪，回滚")
+    _kill_tree(_pid)
+    with _LOCK:
+        _STATE.update({"running": False, "pid": None, "port": None, "gateway_port": None,
+                       "token": "", "path": "", "last_error": "五子棋启动超时或进程退出"})
+    _save_state()
+    return {"ok": False, "message": "五子棋启动超时或进程退出（端口未就绪）", "state": service_state()}
+
+
+def _spawn_tunnel(gateway_port: int):
+    """Cloudflare Quick Tunnel，只指向五子棋网关端口（绝不指向中控台端口）。"""
+    _cf = shutil.which("cloudflared")
+    if not _cf:
+        with _LOCK:
+            _STATE["tunnel_error"] = "未安装 cloudflared"
+        return False, "未安装 cloudflared"
+    _target = f"http://localhost:{int(gateway_port)}"
+    _log(f"🌐 启动 Quick Tunnel → {_target}（仅五子棋网关）")
+    try:
+        _proc = subprocess.Popen(
+            [_cf, "tunnel", "--url", _target, "--no-autoupdate"], cwd=_BASE,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace", bufsize=1,
+            creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0))
+    except Exception as e:
+        with _LOCK:
+            _STATE["tunnel_error"] = f"{type(e).__name__}: {e}"
+        return False, f"{type(e).__name__}: {e}"
+    with _LOCK:
+        _PROCS["tunnel"] = _proc
+        _STATE["tunnel_pid"] = _proc.pid
+        _STATE["tunnel_started_by_us"] = True
+    _save_state()
+    threading.Thread(target=_read_tunnel_url, args=(_proc,), daemon=True).start()
+    for _ in range(44):   # 最多 22s
+        with _LOCK:
+            if _STATE.get("tunnel_url"):
+                return True, _STATE["tunnel_url"]
+        if _proc.poll() is not None:
+            break
+        time.sleep(0.5)
+    with _LOCK:
+        _STATE["tunnel_error"] = "未取得隧道地址（可能被限流或网络不通）"
+    return False, "未取得隧道地址（可能被限流或网络不通）"
+
+
+async def stop_service() -> dict:
+    with _LOCK:
+        _pid = _STATE.get("pid")
+        _tun_pid = _STATE.get("tunnel_pid")
+        _tun_by_us = bool(_STATE.get("tunnel_started_by_us"))
+        _was = bool(_STATE.get("running")) or bool(_tun_pid)
+    if not _was:
+        await _stop_gateway()
+        return {"ok": True, "message": "五子棋服务本就未运行", "state": service_state()}
+    _log("🛑 关闭五子棋服务…")
+    await _stop_gateway()
+    _loop = asyncio.get_event_loop()
+    if _pid:
+        await _loop.run_in_executor(None, _kill_tree, _pid)
+        _log(f"🧹 已结束五子棋进程树 pid={_pid}")
+    if _tun_pid and _tun_by_us:
+        await _loop.run_in_executor(None, _kill_tree, _tun_pid)
+        _log(f"🧹 已结束 Quick Tunnel pid={_tun_pid}")
+    elif _tun_pid:
+        _log(f"ℹ️ Quick Tunnel pid={_tun_pid} 非本次拉起，保留")
+    with _LOCK:
+        _PROCS["chess"] = None
+        _PROCS["tunnel"] = None
+        _STATE.update({"running": False, "pid": None, "port": None, "gateway_port": None,
+                       "token": "", "path": "", "tunnel_pid": None, "tunnel_url": "",
+                       "tunnel_started_by_us": False, "started_at": "", "last_error": "",
+                       "tunnel_error": ""})
+    _save_state()
+    _log("✅ 已关闭，旧 token 立即失效")
+    return {"ok": True, "message": "五子棋服务已关闭，旧链接已失效", "state": service_state()}
+
+
+def cleanup_on_startup() -> dict:
+    """机器人启动清理：结束状态文件里记录的遗留进程 + 兜底扫描，避免孤儿进程。"""
+    _st = _load_state()
+    _killed = []
+    for _key, _label in (("pid", "五子棋"), ("tunnel_pid", "Quick Tunnel")):
+        _p = _st.get(_key)
+        if _p and _pid_alive(_p):
+            _kill_tree(_p)
+            _killed.append(f"{_label}:{_p}")
+    _extra = _kill_launcher_leftovers()
+    with _LOCK:
+        _STATE.update({"running": False, "pid": None, "port": None, "gateway_port": None,
+                       "token": "", "path": "", "tunnel_pid": None, "tunnel_url": "",
+                       "tunnel_started_by_us": False, "started_at": "", "last_error": "",
+                       "tunnel_error": ""})
+    _save_state()
+    _log(f"🧹 启动清理：{('、'.join(_killed) if _killed else '无残留')}"
+         f"{('，额外' + str(_extra) + '个') if _extra else ''}")
+    return {"killed": _killed, "extra_killed": _extra}

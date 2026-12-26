@@ -3147,6 +3147,9 @@ class Handler(BaseHTTPRequestHandler):
             if _go_mute:
                 _mutes = [m for m in _mutes if str(m.get("group_openid") or "") == str(_go_mute)]
             self._send_json({"ok": True, "mutes": _mutes})
+        elif path == "/api/chess/status":
+            # 五子棋服务状态（登录态可查询；启停见 POST 且仅 web-admin）
+            self._send_json({"ok": True, **_chess_status_payload()})
         else:
             self._send_json({"ok": False, "error": "not found"}, 404)
 
@@ -3318,8 +3321,118 @@ class Handler(BaseHTTPRequestHandler):
                              "fallback": bool(_meta.get("fallback")),
                              "duration": _meta.get("duration", 0),
                              "mode": str(_meta.get("mode") or "")})
+        # ===== 五子棋服务（仅 web-admin 登录态可启停；群指令只能查询）=====
+        elif path == "/api/chess/start":
+            if not _chess_admin_ok(body):
+                self._send_json({"ok": False, "error": "仅 web-admin 登录态可启停五子棋服务"}, 403)
+                return
+            _r = _chess_action("start")
+            self._send_json({"ok": bool(_r.get("ok")),
+                             "error": ("" if _r.get("ok") else str(_r.get("message") or "启动失败")),
+                             "message": str(_r.get("message") or ""), **_chess_status_payload()})
+        elif path == "/api/chess/stop":
+            if not _chess_admin_ok(body):
+                self._send_json({"ok": False, "error": "仅 web-admin 登录态可启停五子棋服务"}, 403)
+                return
+            _r = _chess_action("stop")
+            self._send_json({"ok": bool(_r.get("ok")),
+                             "error": ("" if _r.get("ok") else str(_r.get("message") or "关闭失败")),
+                             "message": str(_r.get("message") or ""), **_chess_status_payload()})
         else:
             self._send_json({"ok": False, "error": "not found"}, 404)
+
+
+# ==================== 五子棋服务（中控台控制 + /网站 群指令查询） ====================
+def _chess_admin_ok(body) -> bool:
+    """启停只允许 web-admin 登录态：必须是已登记会话，且操作者标记为 web-admin。"""
+    try:
+        if _srv is None and not _sessions:
+            return False
+        _who = str((body or {}).get("admin", "") or "").strip()
+        return bool(_who) and _who.startswith("web-admin")
+    except Exception:
+        return False
+
+
+def _chess_module():
+    """惰性载入五子棋服务模块（缺失/异常时返回 None，不影响中控台其它功能）。"""
+    try:
+        import chess_service
+        return chess_service
+    except Exception as _e:
+        print(f"[中控台] ⚠️ 载入五子棋服务模块失败: {type(_e).__name__}: {_e}")
+        return None
+
+
+def _chess_action(kind: str) -> dict:
+    """启停五子棋（同步，HTTP 线程内调用）。任务提交到五子棋模块自己的后台事件循环，
+    网关随该循环长期存活；不依赖中控台主事件循环，也不阻塞消息收发。"""
+    _mod = _chess_module()
+    if _mod is None:
+        return {"ok": False, "message": "未找到 chess_service.py（五子棋服务模块缺失）"}
+    try:
+        _coro = _mod.start_service() if kind == "start" else _mod.stop_service()
+        _r = _mod._submit(_coro, 120)
+        return _r if isinstance(_r, dict) else {"ok": bool(_r), "message": ""}
+    except Exception as _e:
+        _label = "启动" if kind == "start" else "关闭"
+        print(f"[中控台] ❌ {_label}五子棋异常: {type(_e).__name__}: {_e}")
+        return {"ok": False, "message": f"{_label}异常: {type(_e).__name__}: {_e}"}
+
+
+def _chess_status_payload() -> dict:
+    """给中控台的状态结构（含访问链接、PID、端口、启动时间、日志）。永不抛异常。"""
+    _empty = {"running": False, "pid": None, "port": None, "gateway_port": None,
+              "path": "", "started_at": "", "lan_url": "", "tunnel_url": "",
+              "tunnel_error": "", "last_error": "", "logs": [],
+              "note": "Quick Tunnel 国内 DNS 可能不稳定，不保证群友都能打开。"}
+    _mod = _chess_module()
+    if _mod is None:
+        _empty["last_error"] = "未找到 chess_service.py"
+        return _empty
+    try:
+        _st = _mod.service_state() or {}
+        try:
+            _urls = _mod.access_urls() or {}
+        except Exception:
+            _urls = {}
+        return {
+            "running": bool(_st.get("running")),
+            "pid": _st.get("pid"),
+            "port": _st.get("port"),
+            "gateway_port": _st.get("gateway_port"),
+            "path": _st.get("path") or "",
+            "started_at": _st.get("started_at") or "",
+            "lan_url": _urls.get("lan") or "",
+            "tunnel_url": _urls.get("tunnel") or "",
+            "tunnel_error": _st.get("tunnel_error") or "",
+            "last_error": _st.get("last_error") or "",
+            "logs": list(_st.get("logs") or [])[-12:],
+            "note": "Quick Tunnel 国内 DNS 可能不稳定，不保证群友都能打开。",
+        }
+    except Exception as _e:
+        _empty["last_error"] = f"{type(_e).__name__}: {_e}"
+        return _empty
+
+
+def chess_public_links() -> dict:
+    """供群指令 /网站 查询：只返回链接信息，不提供启停/重置能力。"""
+    _p = _chess_status_payload()
+    if not _p.get("running"):
+        return {"enabled": False}
+    return {"enabled": True, "lan_url": _p.get("lan_url") or "", "tunnel_url": _p.get("tunnel_url") or "",
+            "note": _p.get("note") or ""}
+
+
+def cleanup_chess_on_startup():
+    """机器人启动时清理残留五子棋进程/穿透，避免孤儿进程。"""
+    _mod = _chess_module()
+    if _mod is None:
+        return
+    try:
+        _mod.cleanup_on_startup()
+    except Exception as _e:
+        print(f"[中控台] ⚠️ 五子棋启动清理失败: {type(_e).__name__}: {_e}")
 
 
 # ==================== 启动 ====================
@@ -3372,6 +3485,11 @@ def start(loop=None, recall_fn=None, send_fn=None, group_openid_resolver=None, m
             _load_history_from_log()
     except Exception:
         pass
+    # 启动时清理残留五子棋进程/穿透，避免孤儿进程（默认关闭，不自动恢复运行）
+    try:
+        cleanup_chess_on_startup()
+    except Exception:
+        pass
 
     threading.Thread(target=_consume_queue, daemon=True).start()
     threading.Thread(target=_run_server, daemon=True).start()
@@ -3414,6 +3532,22 @@ body{background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,Segoe UI,M
 .side-actions{display:flex;gap:8px;padding:0 12px 8px}
 .side-actions button{flex:1;background:var(--card2);border:1px solid var(--border);color:var(--muted);padding:7px;border-radius:8px;cursor:pointer;font-size:12px}
 .side-actions button:hover{color:var(--accent);border-color:var(--accent)}
+/* 五子棋服务面板（仅 web-admin 登录态可用） */
+.chess-panel{padding:8px 12px 10px;border-bottom:1px solid var(--border);background:var(--card2)}
+.chess-title{display:flex;align-items:center;justify-content:space-between;font-size:12px;color:var(--muted);margin-bottom:6px}
+.chess-state{font-size:12px;font-weight:600}
+.chess-state.on{color:var(--green)}
+.chess-state.off{color:var(--muted)}
+.chess-meta{font-size:11px;color:var(--muted);line-height:1.7;word-break:break-all}
+.chess-meta code{color:var(--fg);font:11px ui-monospace,Consolas,monospace;user-select:all}
+.chess-links a{color:var(--accent);word-break:break-all}
+.chess-actions{display:flex;gap:6px;margin-top:7px}
+.chess-actions button{flex:1;background:var(--card);border:1px solid var(--border);color:var(--fg);padding:6px;border-radius:8px;cursor:pointer;font-size:12px}
+.chess-actions button:hover{border-color:var(--accent);color:var(--accent)}
+.chess-actions button:disabled{opacity:.5;cursor:not-allowed}
+.chess-note{font-size:11px;color:#d29922;margin-top:6px;line-height:1.5}
+.chess-msg{font-size:11px;margin-top:6px;line-height:1.5}
+.chess-msg.ok{color:var(--green)}.chess-msg.err{color:var(--red)}
 #grouplist{flex:1;overflow-y:auto}
 #grouplist::-webkit-scrollbar{width:6px}#grouplist::-webkit-scrollbar-thumb{background:var(--border);border-radius:4px}
 .group-item{display:flex;align-items:center;gap:10px;padding:11px 12px;cursor:pointer;border-bottom:1px solid var(--border);position:relative}
@@ -3581,6 +3715,21 @@ input,select{font-family:inherit}
     <div class="side-actions">
       <button onclick="loadGroups(true)" title="刷新群列表">🔄 刷新</button>
       <button onclick="collapseAllFwd()" title="收起所有转发">📑 收转发</button>
+    </div>
+    <div class="chess-panel" id="chessPanel">
+      <div class="chess-title">
+        <span>♟️ 五子棋服务</span>
+        <span class="chess-state off" id="chessState">查询中...</span>
+      </div>
+      <div class="chess-meta" id="chessMeta"></div>
+      <div class="chess-links" id="chessLinks"></div>
+      <div class="chess-actions">
+        <button id="chessStartBtn" onclick="chessAction('start')">开启</button>
+        <button id="chessStopBtn" onclick="chessAction('stop')">关闭</button>
+        <button onclick="syncChessPanel()">刷新</button>
+      </div>
+      <div class="chess-msg" id="chessMsg"></div>
+      <div class="chess-note">⚠️ Quick Tunnel 国内 DNS 可能不稳定，不保证群友都能打开；仅穿透五子棋端口，不暴露中控台。</div>
     </div>
     <div id="grouplist"></div>
   </aside>
@@ -3979,8 +4128,75 @@ async function showApp(){
   const first=document.querySelector('#grouplist .group-item');
   if(first && first.dataset.gid && first.dataset.gid!==currentGroup){ selectGroup(first.dataset.gid, first.dataset.goid); }
   startMuteTicker();
+  syncChessPanel();   // 初始化五子棋服务面板（仅登录态可用）
   // 0.3 秒局部刷新：消息区增量刷新 + 群列表未读/预览同步，整页不重绘、输入框焦点不丢
   setInterval(function(){ load(); loadGroups(false); syncMuteStatus(); },300);
+  // 五子棋状态单独低频轮询（5s），避免影响消息区 0.3s 刷新
+  setInterval(function(){ syncChessPanel(); },5000);
+}
+// ===== 五子棋服务面板（仅 web-admin 登录态可操作；群指令只能查询）=====
+var chessBusy=false;
+function chessMsg(text,ok){
+  var el=document.getElementById('chessMsg');
+  if(!el) return;
+  el.textContent=text||'';
+  el.className='chess-msg '+((ok===true)?'ok':((ok===false)?'err':''));
+}
+function renderChessPanel(d){
+  var st=document.getElementById('chessState');
+  var meta=document.getElementById('chessMeta');
+  var links=document.getElementById('chessLinks');
+  var startBtn=document.getElementById('chessStartBtn');
+  var stopBtn=document.getElementById('chessStopBtn');
+  if(!st||!meta||!links) return;
+  var running=!!(d&&d.running);
+  st.textContent=running?'运行中':'已停止';
+  st.className='chess-state '+(running?'on':'off');
+  var rows=[];
+  rows.push('PID: '+((d&&d.pid)||'-'));
+  rows.push('五子棋端口: '+((d&&d.port)||'-')+' ｜ 网关端口: '+((d&&d.gateway_port)||'-'));
+  rows.push('启动时间: '+((d&&d.started_at)||'-'));
+  meta.innerHTML=rows.join('<br>');
+  var lh=[];
+  if(running && d.lan_url) lh.push('🏠 内网: <a href="'+esc(d.lan_url)+'" target="_blank" rel="noopener">'+esc(d.lan_url)+'</a>');
+  if(running && d.tunnel_url) lh.push('🌐 公网(Quick Tunnel): <a href="'+esc(d.tunnel_url)+'" target="_blank" rel="noopener">'+esc(d.tunnel_url)+'</a>');
+  if(running && !d.tunnel_url) lh.push('🌐 公网: 未取得隧道地址'+(d.tunnel_error?('（'+esc(d.tunnel_error)+'）'):''));
+  if(!running && d.last_error) lh.push('⚠️ '+esc(d.last_error));
+  links.innerHTML=lh.join('<br>');
+  if(startBtn) startBtn.disabled=chessBusy||running;
+  if(stopBtn) stopBtn.disabled=chessBusy||!running;
+}
+async function syncChessPanel(){
+  try{
+    if(chessBusy) return;
+    var r=await api('/api/chess/status');
+    if(!r||!r.ok) return;
+    renderChessPanel(r);
+  }catch(e){}
+}
+async function chessAction(kind){
+  if(chessBusy) return;
+  if(kind==='stop' && !confirm('确认关闭五子棋服务？关闭后当前访问链接立即失效。')) return;
+  chessBusy=true;
+  var startBtn=document.getElementById('chessStartBtn');
+  var stopBtn=document.getElementById('chessStopBtn');
+  if(startBtn) startBtn.disabled=true;
+  if(stopBtn) stopBtn.disabled=true;
+  chessMsg(kind==='start'?'正在开启五子棋服务…':'正在关闭五子棋服务…',null);
+  try{
+    var r=await api('/api/chess/'+kind,{method:'POST',body:JSON.stringify({admin:adminLabel()})});
+    renderChessPanel(r||{});
+    if(r&&r.ok){
+      chessMsg((r.message||'操作完成')+(kind==='start'&&r.lan_url?('；内网 '+r.lan_url):''),true);
+    }else{
+      chessMsg((r&&r.error)||'操作失败',false);
+    }
+  }catch(e){
+    chessMsg('请求异常：'+(e&&e.message?e.message:e),false);
+  }finally{
+    chessBusy=false;
+    await syncChessPanel();
+  }
 }
 function collapseAllFwd(){ document.querySelectorAll('.fwd-msgs').forEach(function(e){e.classList.add('collapsed');}); }
 function fwdToggle(el){ const box=el.nextElementSibling; if(box){ box.classList.toggle('collapsed'); } }

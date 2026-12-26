@@ -13018,6 +13018,27 @@ class MessageHandler:
                 return self._create_reply(message_type, user_id, group_id, "❌ 未知命令，发送「!视频解析 帮助」查看")
 
         # ========== !b站解析：二级菜单（自动解析开关 + 每群状态） ==========
+        # ========== /网站：查询五子棋网页链接（只读，不能启停/重置 token）==========
+        if text_lower.strip() in ("/网站", "!网站", "！网站"):
+            try:
+                import web_panel as _wp_site
+                _links = _wp_site.chess_public_links() or {}
+            except Exception as _e_site:
+                print(f"[网站] ⚠️ 读取五子棋状态失败: {_e_site}")
+                _links = {"enabled": False}
+            if not _links.get("enabled"):
+                return self._create_reply(message_type, user_id, group_id, "此功能未开启")
+            _lines = ["♟️ 五子棋在线对战"]
+            if _links.get("lan_url"):
+                _lines.append(f"🏠 内网：{_links['lan_url']}")
+            if _links.get("tunnel_url"):
+                _lines.append(f"🌐 公网：{_links['tunnel_url']}")
+            if not _links.get("tunnel_url"):
+                _lines.append("🌐 公网：暂未获取到隧道地址")
+            _lines.append("⚠️ Quick Tunnel 国内 DNS 可能不稳定，不保证都能打开。")
+            return self._create_reply(message_type, user_id, group_id, "\n".join(_lines))
+
+        # ========== !b站解析：二级菜单（自动解析开关 + 每群状态） ==========
         # 仅发送 "!b站解析" 时展示菜单；带子参数时执行开/关/状态
         if text_lower.startswith(("!b站解析", "！b站解析")):
             parts = text.split()
