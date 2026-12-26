@@ -1198,6 +1198,9 @@ async def send_video_official_group(group_openid: str, video_data: bytes, filena
         return False, "无有效 Token"
     file_info = await upload_video_official_group(group_openid, video_data, filename)
     if not file_info:
+        await _adapter_record_bot_sent(success=False, source="send_video_official_group",
+                                       group_openid=group_openid, msg_type="video", media_name=filename,
+                                       media_size=len(video_data or b""), error="视频上传失败（upload_video_official_group 返回空）")
         return False, "视频上传失败（upload_video_official_group 返回空）"
     url = f"https://api.bot.qq.com/v2/groups/{group_openid}/messages"
     payload = {"msg_type": 7, "media": {"file_info": file_info}}
@@ -1219,13 +1222,25 @@ async def send_video_official_group(group_openid: str, video_data: bytes, filena
                 resp_body = await resp.text()
                 if resp.status == 200:
                     print("[官方适配] ✅ 群聊视频发送成功")
+                    await _adapter_record_bot_sent(
+                        success=True, source="send_video_official_group", group_openid=group_openid,
+                        msg_type="video", msg_id=_提取发送回执msgid(resp_body),
+                        media_name=filename, media_size=len(video_data or b""), media_type="video")
                     return True, None
                 else:
                     print(f"[官方适配] ❌ 群聊视频发送失败(完整): HTTP {resp.status} - {resp_body}")
-                    return False, f"HTTP {resp.status} {resp_body[:300]}"
+                    _sv_err = f"HTTP {resp.status} {resp_body[:300]}"
+                    await _adapter_record_bot_sent(success=False, source="send_video_official_group",
+                                                   group_openid=group_openid, msg_type="video",
+                                                   media_name=filename, media_size=len(video_data or b""),
+                                                   error=_sv_err)
+                    return False, _sv_err
     except Exception as e:
         import traceback
         print(f"[官方适配] ❌ 群聊视频发送异常(完整): {e!r}\n{traceback.format_exc()}")
+        await _adapter_record_bot_sent(success=False, source="send_video_official_group",
+                                       group_openid=group_openid, msg_type="video", media_name=filename,
+                                       media_size=len(video_data or b""), error=f"异常[{type(e).__name__}] {e}")
         return False, f"异常[{type(e).__name__}] {e}"
 
 async def download_image(url: str) -> Optional[bytes]:
@@ -1337,6 +1352,13 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
                     ) as resp:
                         if resp.status == 200:
                             print("[官方适配] ✅ 语音消息发送成功")
+                            _vb = await resp.text()
+                            await _adapter_record_bot_sent(
+                                success=True, source="adapter.send_message_official", group_openid=group_openid,
+                                text=message, media_type="voice", msg_type="voice",
+                                media_name=filename, media_size=len(voice_data),
+                                media_url=file_path if 'file_path' in dir() else "",
+                                msg_id=_提取发送回执msgid(_vb))
                             return True
                         else:
                             text = await resp.text()
@@ -1437,6 +1459,13 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
                 async with session.post(url, json=payload, headers=headers, timeout=10) as resp:
                     if resp.status == 200:
                         print("[官方适配] ✅ 图片消息发送成功")
+                        _ib = await resp.text()
+                        await _adapter_record_bot_sent(
+                            success=True, source="adapter.send_message_official", group_openid=group_openid,
+                            text=message, media_type="image", msg_type="image",
+                            media_name=filename, media_size=len(image_data),
+                            media_url=(file_path if 'file_path' in dir() else ""),
+                            msg_id=_提取发送回执msgid(_ib))
                         return True
                     else:
                         text = await resp.text()
@@ -1477,7 +1506,10 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
     clean_content = _re.sub(r'\[CQ:[^\]]*\]', '', clean_content).strip()
     if not clean_content and not _at_openids:
         print(f"[官方适配] ⚠️ 去掉CQ码后消息为空，跳过发送")
-        return True
+        await _adapter_record_bot_sent(
+            success=False, source="adapter.send_message_official", group_openid=group_openid,
+            text=message, error="消息为空，跳过发送")
+        return False
     # 构造官方 mentions：{"openid": ..., "is_your_bot": ...}
     _bot_openid = get_bot_openid_sync()
     _mentions = []
@@ -1504,13 +1536,22 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
                 resp_body = await resp.text()
                 print(f"[官方适配] 发送文本 HTTP {resp.status}: {resp_body}")
                 if resp.status == 200:
+                    await _adapter_record_bot_sent(
+                        success=True, source="adapter.send_message_official", group_openid=group_openid,
+                        text=clean_content, msg_id=_提取发送回执msgid(resp_body))
                     return True
                 else:
                     print(f"[官方适配] ❌ 发送失败(完整): {resp.status} - {resp_body}")
+                    await _adapter_record_bot_sent(
+                        success=False, source="adapter.send_message_official", group_openid=group_openid,
+                        text=clean_content, error=f"HTTP {resp.status} {resp_body[:300]}")
                     return False
     except Exception as e:
         import traceback
         print(f"[官方适配] ❌ 发送异常(完整): {e!r}\n{traceback.format_exc()}")
+        await _adapter_record_bot_sent(
+            success=False, source="adapter.send_message_official", group_openid=group_openid,
+            text=clean_content, error=f"异常[{type(e).__name__}] {e}")
         return False
 
 # ========== 消息转换 ==========
@@ -2302,11 +2343,41 @@ def consume_channel_msg_id(fake_group_id: str):
     _last_channel_msg_id.pop(str(fake_group_id), None)
 
 # ========== 群聊文本发送 ==========
+def _提取发送回执msgid(resp_body):
+    """从官方 200 回执里取真实消息 id：兼容 data.id / data.ext_info / 顶层 id。解析不出返回空串。"""
+    try:
+        _j = json.loads(resp_body or "{}")
+        _d = _j.get("data") or {}
+        _mid = str(_d.get("id") or "") or ""
+        if not _mid:
+            _ext = _d.get("ext_info") or ""
+            if isinstance(_ext, str) and _ext.strip().startswith("{"):
+                _extj = json.loads(_ext)
+                _mid = str(_extj.get("id") or _extj.get("msg_id") or "") or ""
+        if not _mid:
+            _mid = str(_j.get("id") or "") or ""
+        return _mid
+    except Exception:
+        return ""
+
+
+async def _adapter_record_bot_sent(**kw):
+    """调用中控台统一记录函数 web_panel.record_bot_sent；记录失败只打印，不影响发送结果。"""
+    try:
+        import web_panel
+        return await web_panel.record_bot_sent(**kw)
+    except Exception as _re:
+        print(f"[官方适配] ⚠️ 记录机器人发送消息失败[{kw.get('source', '-')}]: {type(_re).__name__}: {_re}")
+        return None
+
+
 async def 发送群消息_显式seq(group_openid: str, msg_id: str, msg_seq: int,
                           msg_type: int = 0, content: str = "",
                           file_info: str = None,
                           event_id: str = None,
-                          message_reference: dict = None) -> tuple:
+                          message_reference: dict = None,
+                          media_kind: str = None, file_name: str = None,
+                          file_size: int = 0, media_url: str = None) -> tuple:
     """底层统一发送：显式指定 msg_id + msg_seq，避免默认 msg_seq=1 被去重(40054005)。
 
     官方被动消息规则：
@@ -2320,16 +2391,28 @@ async def 发送群消息_显式seq(group_openid: str, msg_id: str, msg_seq: int
     """
     token = ensure_token()
     if not token:
+        await _adapter_record_bot_sent(success=False, source="发送群消息_显式seq", group_openid=group_openid,
+                                       text=(content if msg_type in (0, 2) else ""), error="无有效 Token")
         return False, "无有效 Token"
     if not group_openid:
         return False, "缺少 group_openid"
     group_openid = 清洗群openid(group_openid)
+    _rec_kind = media_kind or ("file" if msg_type == 7 else "")
+
+    async def _rec_this(_success, _sent_id="", _error=""):
+        await _adapter_record_bot_sent(
+            success=_success, source="发送群消息_显式seq", group_openid=group_openid,
+            text=(content if msg_type in (0, 2) else ""), msg_type=_rec_kind,
+            msg_id=_sent_id, media_name=(file_name or ""), media_size=int(file_size or 0),
+            media_url=(media_url or ""), error=_error)
+
     url = f"https://api.bot.qq.com/v2/groups/{group_openid}/messages"
     headers = {"Authorization": f"QQBot {token}", "Content-Type": "application/json"}
 
     payload = {"msg_type": msg_type}
     if msg_type == 7:
         if not file_info:
+            await _rec_this(False, _error="富媒体消息缺少 file_info")
             return False, "富媒体消息缺少 file_info"
         payload["media"] = {"file_info": file_info}
     elif msg_type == 2:
@@ -2367,12 +2450,15 @@ async def 发送群消息_显式seq(group_openid: str, msg_id: str, msg_seq: int
                         if msg_id:
                             _msg_seq_counter[msg_id] = max(
                                 _msg_seq_counter.get(msg_id, 0), int(msg_seq))
+                        # 统一记录到网页中控台（type/文本/文件名大小/msgid/时间）
+                        await _rec_this(True, _sent_id=_提取发送回执msgid(body))
                         return True, None
                     last_err = f"HTTP {resp.status} {body[:200]}"
                     # 去重/过期/无权限 → 不重试
                     if any(k in last_err for k in ("40054005", "40034005", "40034024",
                                                     "40034105", "40034128", "40034026")):
                         print(f"[官方适配] 🚫 不可重试错误: {last_err}")
+                        await _rec_this(False, _error=last_err)
                         return False, last_err
                     print(f"[官方适配] ⚠️ 第{_try}次失败: {last_err}")
         except _as.TimeoutError:
@@ -2383,6 +2469,7 @@ async def 发送群消息_显式seq(group_openid: str, msg_id: str, msg_seq: int
             print(f"[官方适配] ❌ 发送异常(第{_try}次): {last_err}")
         if _try < 3:
             await _as.sleep(1)
+    await _rec_this(False, _error=(last_err or "发送失败"))
     return False, last_err
 
 
@@ -2458,22 +2545,33 @@ async def send_group_text(group_id: int, text: str, msg_id: str = None,
                     resp_body = await resp.text()
                     if resp.status == 200:
                         print(f"[官方适配] ✅ 群文本发送成功")
+                        await _adapter_record_bot_sent(
+                            success=True, source="send_group_text", group_openid=group_openid,
+                            text=clean_text, msg_id=_提取发送回执msgid(resp_body))
                         return True, None
                     else:
                         print(f"[官方适配] ❌ 群文本发送失败(完整): HTTP {resp.status} - {resp_body}")
-                        return False, f"HTTP {resp.status} {resp_body[:300]}"
+                        _gt_err = f"HTTP {resp.status} {resp_body[:300]}"
+                        await _adapter_record_bot_sent(success=False, source="send_group_text",
+                                                       group_openid=group_openid, text=clean_text, error=_gt_err)
+                        return False, _gt_err
         except (asyncio.TimeoutError, aiohttp.ClientOSError, aiohttp.ClientError) as e:
             print(f"[官方适配] ⏱️ 群文本发送超时/网络错误（第{attempt}/3次）: {type(e).__name__}: {e}")
         except Exception as e:
             import traceback
             print(f"[官方适配] ❌ 群文本发送异常(完整): {e!r}\n{traceback.format_exc()}")
             if attempt >= 3:
-                return False, f"异常[{type(e).__name__}] {e}"
+                _gt_err = f"异常[{type(e).__name__}] {e}"
+                await _adapter_record_bot_sent(success=False, source="send_group_text",
+                                               group_openid=group_openid, text=clean_text, error=_gt_err)
+                return False, _gt_err
         if attempt < 3:
             try:
                 await asyncio.sleep(2)
             except Exception:
                 pass
+    await _adapter_record_bot_sent(success=False, source="send_group_text", group_openid=group_openid,
+                                   text=clean_text, error="群文本发送失败（已重试3次）")
     return False, "群文本发送失败（已重试3次）"
 
 # ========== 频道（Guild）文本发送 ==========
@@ -2741,14 +2839,25 @@ async def send_group_markdown(group_openid: str, markdown_content: str, msg_id: 
                 _b = await resp.text()
                 if resp.status == 200:
                     print("[官方适配] ✅ 群 Markdown 发送成功")
+                    await _adapter_record_bot_sent(
+                        success=True, source="send_group_markdown", group_openid=group_openid,
+                        text=markdown_content, msg_id=_提取发送回执msgid(_b))
                     return True, None
                 print(f"[官方适配] ❌ 群 Markdown 发送失败: HTTP {resp.status} - {_b[:300]}")
-                return False, f"HTTP {resp.status} {_b[:300]}"
+                _gm_err = f"HTTP {resp.status} {_b[:300]}"
+                await _adapter_record_bot_sent(success=False, source="send_group_markdown",
+                                               group_openid=group_openid, text=markdown_content, error=_gm_err)
+                return False, _gm_err
     except asyncio.TimeoutError:
         print("[官方适配] ⏱️ 群 Markdown 发送超时")
+        await _adapter_record_bot_sent(success=False, source="send_group_markdown",
+                                       group_openid=group_openid, text=markdown_content, error="超时")
         return False, "超时"
     except Exception as e:
         print(f"[官方适配] ❌ 群 Markdown 发送异常: {type(e).__name__}: {e}")
+        await _adapter_record_bot_sent(success=False, source="send_group_markdown",
+                                       group_openid=group_openid, text=markdown_content,
+                                       error=f"异常[{type(e).__name__}] {e}")
         return False, f"异常[{type(e).__name__}] {e}"
 
 

@@ -13319,7 +13319,9 @@ class MessageHandler:
                         _seq_img, _ = await _oba.分配msg_seq(msg_id)
                         try:
                             _ok, _err = await _oba.发送群消息_显式seq(
-                                _g, msg_id, _seq_img, msg_type=7, file_info=_file_info)
+                                _g, msg_id, _seq_img, msg_type=7, file_info=_file_info,
+                                media_kind="image", file_name=_img_name,
+                                file_size=len(_img_data), media_url=图片路径)
                         except Exception as _e_send:
                             _ok, _err = False, _异常详情(_e_send)
                         if _ok:
@@ -14533,10 +14535,28 @@ class MessageHandler:
             async with session.post(send_url, json=send_payload, headers=headers) as resp:
                 if resp.status == 200:
                     print("[群聊图片] ✅ 图片发送成功")
+                    _gi_body = await resp.text()
+                    try:
+                        import web_panel as _wp_gi
+                        await _wp_gi.record_bot_sent(
+                            "", group_openid=group_openid, success=True, msg_type="image",
+                            msg_id=_提取官方消息id(_gi_body), media_type="image",
+                            media_name=filename, media_size=len(image_data),
+                            media_url=filename, source="_send_group_image_official")
+                    except Exception as _gi_re:
+                        print(f"[群聊图片] ⚠️ 记录中控台失败: {_gi_re}")
                     return True
                 else:
                     text = await resp.text()
                     print(f"[群聊图片] 发送失败: {resp.status} - {text}")
+                    try:
+                        import web_panel as _wp_gi
+                        await _wp_gi.record_bot_sent(
+                            "", group_openid=group_openid, success=False, msg_type="image",
+                            media_name=filename, media_size=len(image_data),
+                            error=f"HTTP {resp.status} {text[:300]}", source="_send_group_image_official")
+                    except Exception:
+                        pass
                     return False
 
     async def _convert_to_amr(self, input_path: str) -> str:
@@ -18535,7 +18555,9 @@ async def 发送点歌结果(群openid: str, 触发事件id: str, 歌曲信息: 
                     raise RuntimeError("封面上传未返回 file_info")
                 _next = _seq + 1
                 _ok2, _err2 = await _oba.发送群消息_显式seq(
-                    _gid, _mid, _next, msg_type=7, file_info=_cfi)
+                    _gid, _mid, _next, msg_type=7, file_info=_cfi,
+                    media_kind="image", file_name=_cf_name,
+                    file_size=len(_cdata), media_url=_cover)
                 if not _ok2:
                     raise RuntimeError(f"封面消息发送失败: {_err2}")
                 return _next
@@ -18697,7 +18719,9 @@ async def 发送点歌结果(群openid: str, 触发事件id: str, 歌曲信息: 
                         if _mp3_fi:
                             _seq += 1
                             _ok4, _err4 = await _oba.发送群消息_显式seq(
-                                _gid, _mid, _seq, msg_type=7, file_info=_mp3_fi)
+                                _gid, _mid, _seq, msg_type=7, file_info=_mp3_fi,
+                                media_kind="file", file_name=_mp3_name,
+                                file_size=len(_mp3_data), media_url=_mp3_path)
                             if _ok4:
                                 _文件成功 = True
                                 print(f"[点歌] ✅ ⑤ MP3 文件已发送 seq={_seq}")
@@ -19417,7 +19441,6 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
         media_name=media_name, media_size=media_size, media_duration=media_duration)
     _error = ""
     _re_bot = __import__("re")
-    _caption_sent = False
     # 兼容 impl 返回 (bool) 或 (bool, msg_id) 或 (bool, err_or_msgid, final_text, intercepted)
     # 失败时 impl 返回 (False, error_text, final_text, intercepted)，第2元素是错误文本
     _气囊拦截 = False
@@ -19437,10 +19460,24 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
         _noid_err = "官方回执缺少真实 msgid，未记为发送成功"
         print(f"[官方适配] ❌ {_noid_err}（group_openid={group_openid}）")
         LAST_SEND_ERROR = _noid_err
+        _ok_flag = False
+        _error = _noid_err
+    if not _ok_flag:
+        if _error:
+            LAST_SEND_ERROR = _error
+        # 失败也记录失败状态（不写正常消息缓存、不伪造成功）
+        if group_openid:
+            try:
+                import web_panel as _wp_fail
+                await _wp_fail.record_bot_sent(
+                    _最终发送文本 or message or "", group_openid=group_openid, nickname="云朵",
+                    success=False, error=(_error or LAST_SEND_ERROR or "发送失败"),
+                    msg_type=("file" if media_kind == "file" else "voice" if media_kind == "voice" else ""),
+                    media_type=str(media_kind or ""), media_name=str(media_name or ""),
+                    media_size=int(media_size or 0), source="send_message_official")
+            except Exception:
+                pass
         return False
-    if not _ok_flag and _error:
-        LAST_SEND_ERROR = _error
-        return _ok_flag
     # 服务只发文字时保留消息入口的 @ 前缀；其他 @ 与图文历史分别处理，不截断 openid。
     _history_text = _最终发送文本
     _caption_text = _history_text
@@ -19451,7 +19488,6 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
         if at_openids and not _re_bot.search(r'<@[^>]+>|<qqbot-at-user\b|\[CQ:at,qq=[^\]]+\]', _caption_text):
             _caption_text = (f'<qqbot-at-user id="{str(at_openids[0])}" /> {_caption_text}').strip()
         _history_text = _最终发送文本
-    _stored_extra_caption = False
     if _ok_flag and group_openid:
         try:
             import web_panel
@@ -19505,36 +19541,17 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
                 _mf = _mim.group(1).strip().replace("file:///", "").replace("file://", "")
                 if _mf:
                     _media_urls_all.append(_mf)
-            # 媒体和文字放入同一批队列记录，防止消费线程让两张图文历史倒序或正文丢失。
-            web_panel.push_bot_message(
-                                       _history_text, _gid, group_openid=group_openid, nickname="云朵",
-                                       media_url=_media_url, media_type=_media_type, media_file=_media_file,
-                                       msg_id=_sent_msg_id, intercepted=_气囊拦截, batch_commit=True,
-                                       text_override=_caption_text, caption_once=True,
-                                       media_urls=_media_urls_all, media_name=_media_name,
-                                       media_size=_media_size, media_duration=_media_duration)
-            _caption_sent = bool(_media_file and _caption_text)
-            _stored_extra_caption = bool(_caption_text and _caption_sent)
-            # 异步持久化机器人自己发送的消息（带 asyncio.Lock，不阻塞主线程）
-            try:
-                await web_panel.persist_bot_message(
-                    _history_text, _gid, group_openid=group_openid, nickname="云朵",
-                    media_url=_media_url, media_type=_media_type, media_file=_media_file,
-                    msg_id=_sent_msg_id, intercepted=_气囊拦截, text_override=_caption_text,
-                    caption_once=True, batch_commit=True)
-            except Exception:
-                pass
+            # 所有发送出口统一走 web_panel.record_bot_sent：成功写中控台缓存+异步持久化历史；
+            # 失败写失败记录，不写消息缓存、不伪造成功。
+            await web_panel.record_bot_sent(
+                _history_text, group_id=_gid, group_openid=group_openid, nickname="云朵",
+                success=True, msg_id=_sent_msg_id, media_url=_media_url, media_type=_media_type,
+                media_file=_media_file, media_urls=_media_urls_all, media_name=_media_name,
+                media_size=_media_size, media_duration=_media_duration,
+                intercepted=_气囊拦截, text_override=_caption_text, caption_once=True,
+                source="send_message_official")
         except Exception as _persist_error:
             print(f"[中控台] ⚠️ 记录机器人消息失败: {_persist_error}")
-        web_panel.commit_bot_messages()
-        # 纯图片/纯媒体消息的 _caption_text 为空：上面已记录过这条图片消息，
-        # 不能再用空文本和整段 CQ 码补推（同一 msgid 会重复记录，网页多图只看到第一条）。
-        if _caption_text and _history_text != _caption_text and not _stored_extra_caption:
-            for _stored_text in (_caption_text, _history_text):
-                web_panel.push_bot_message(
-                    _stored_text, _gid, group_openid=group_openid, nickname="云朵",
-                    msg_id=_sent_msg_id, intercepted=_气囊拦截, text_override=_stored_text, batch_commit=True)
-            web_panel.commit_bot_messages()
     return _ok_flag
 
 

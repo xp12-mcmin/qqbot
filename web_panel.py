@@ -539,6 +539,122 @@ def commit_bot_messages():
             _append_bot_entry(_entry)
 
 
+_bot_send_audit = __import__("collections").deque(maxlen=500)
+_bot_send_audit_lock = threading.Lock()
+BOT_SEND_FAILURE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "logs", "bot_send_failures.log")
+
+
+def _group_id_for_openid(group_openid):
+    """由 group_openid 反查数字群号（适配器映射优先，否则按 openid_to_int 同算法兜底）。"""
+    _go = str(group_openid or "")
+    if not _go:
+        return ""
+    try:
+        import official_bot_adapter as _oba
+        for _fk, _fo in (getattr(_oba, "group_id_map", {}) or {}).items():
+            if str(_fo) == _go:
+                return str(_fk)
+    except Exception:
+        pass
+    try:
+        return str(abs(int(hashlib.md5(_go.encode()).hexdigest()[:10], 16)))
+    except Exception:
+        return ""
+
+
+def get_bot_send_audit(limit=100):
+    """最近 N 条机器人发送记录（成功+失败），供排查；失败记录不会进入正常消息缓存。"""
+    try:
+        with _bot_send_audit_lock:
+            return list(_bot_send_audit)[-int(limit):]
+    except Exception:
+        return []
+
+
+async def record_bot_sent(text: str = "", group_id: str = "", group_openid: str = "", nickname: str = "云朵", *,
+                          success: bool = True, error: str = "", msg_type: str = "", msg_id: str = "",
+                          media_url: str = "", media_type: str = "", media_file: str = "", media_urls=None,
+                          media_name: str = "", media_size: int = 0, media_duration: int = 0,
+                          intercepted: bool = False, text_override: str = None,
+                          caption_once: bool = False, source: str = ""):
+    """【机器人发送消息统一记录入口】所有发送出口（文本/图片/文件/语音/入群欢迎/抽奖签到等）都调用这里。
+    - 成功：写入中控台内存缓存（type=text/image/file/voice/video、文件名/大小/本地路径或 URL、真实 msgid、时间），
+      并异步持久化到群消息历史日志（重启后仍可看到机器人自己的消息）。
+    - 失败：只记录失败状态（audit + data/logs/bot_send_failures.log），不写消息缓存、不伪造成功。
+    返回记录 dict。"""
+    import re as _re_rec
+    _goid = str(group_openid or "")
+    _gid = str(group_id or (_group_id_for_openid(_goid) if _goid else ""))
+    _mtype = str(media_type or "").lower()
+    _rtype = str(msg_type or "").lower()
+    if not _rtype:
+        _rtype = _mtype if _mtype in ("image", "voice", "video", "file") else "text"
+    if not _mtype and _rtype in ("image", "voice", "video", "file"):
+        _mtype = _rtype
+    _src_text = text_override if text_override is not None else (text or "")
+    _plain_text = _re_rec.sub(r"\[CQ:[^\]]+\]", "", str(_src_text or "")).strip()
+    _fname = str(media_name or (media_file if _rtype == "file" else "") or "")
+    try:
+        _fsize = int(media_size or 0)
+    except Exception:
+        _fsize = 0
+    _eff_media_file = str(media_file or "")
+    if not _eff_media_file and _rtype in ("file", "voice") and _fname:
+        _eff_media_file = _fname
+    _rec = {
+        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "group_openid": _goid,
+        "group_id": _gid,
+        "sender": "bot",
+        "nickname": nickname or "云朵",
+        "type": _rtype,
+        "text": _plain_text,
+        "filename": _fname,
+        "size": _fsize,
+        "media": str(media_url or media_file or ""),
+        "msg_id": str(msg_id or ""),
+        "success": bool(success),
+        "error": str(error or ""),
+        "source": str(source or ""),
+    }
+    try:
+        with _bot_send_audit_lock:
+            _bot_send_audit.append(dict(_rec))
+    except Exception:
+        pass
+    if not success:
+        print(f"[中控台] ❌ 机器人发送失败记录: source={source or '-'} group_openid={_goid[:16]} "
+              f"type={_rtype} msgid={_rec['msg_id'] or '-'} 原因={_rec['error'] or '未知'}")
+        try:
+            os.makedirs(os.path.dirname(BOT_SEND_FAILURE_FILE), exist_ok=True)
+            with open(BOT_SEND_FAILURE_FILE, "a", encoding="utf-8") as _ff:
+                _ff.write(json.dumps(_rec, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+        return _rec
+    if not _goid and not _gid:
+        print(f"[中控台] ⚠️ 机器人发送记录缺少 group_openid，跳过缓存: source={source or '-'}")
+        return _rec
+    try:
+        push_bot_message(text or "", _gid, group_openid=_goid, nickname=nickname or "云朵",
+                         media_url=media_url or "", media_type=_mtype, media_file=_eff_media_file,
+                         msg_id=msg_id or "", intercepted=bool(intercepted), text_override=text_override,
+                         caption_once=bool(caption_once), batch_commit=True, media_urls=media_urls,
+                         media_name=media_name or "", media_size=_fsize, media_duration=media_duration or 0)
+        try:
+            await persist_bot_message(text or "", _gid, group_openid=_goid, nickname=nickname or "云朵",
+                                      media_url=media_url or "", media_type=_mtype,
+                                      media_file=_eff_media_file, msg_id=msg_id or "",
+                                      intercepted=bool(intercepted), text_override=text_override,
+                                      caption_once=bool(caption_once), batch_commit=True)
+        except Exception as _pe:
+            print(f"[中控台] ⚠️ 机器人发送历史持久化失败: {type(_pe).__name__}: {_pe}")
+        commit_bot_messages()
+    except Exception as _ce:
+        print(f"[中控台] ⚠️ 机器人发送记录写入失败: {type(_ce).__name__}: {_ce}")
+    return _rec
+
+
 def _make_file_entry(name, size=0, url=""):
     """统一文件记录结构：type=file + filename/name + size + url/media（renderMsg 按文件类型渲染 [文件]）。"""
     _name = str(name or "文件")
@@ -691,6 +807,7 @@ def _parse_log_line(raw):
             "member_openid": member_openid,
             "nickname": sender or uid,
             "avatar": avatar,
+            "sender": "bot" if is_bot else "user",
             "type": mtype,
             "text": text[:2000],
             "images": images[:6],
@@ -1127,6 +1244,7 @@ def _store_message(onebot: dict, pending_only: bool = False):
             "member_openid": str(onebot.get("_official_user_openid") or ""),
             "avatar": _avatar_local,
             "nickname": str(sender.get("nickname") or sender.get("card") or onebot.get("user_id", "")),
+            "sender": "bot" if _is_bot_flag else "user",
             # 是否机器人自己发的消息（self_id 命中 或 显式 _is_bot 标记）
             "is_bot": _is_bot_flag,
             "type": msg_type,
