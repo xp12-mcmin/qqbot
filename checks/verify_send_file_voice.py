@@ -197,7 +197,11 @@ async def test_local_file_chunked_success():
     assert len(msgs) == 1, msgs
     m = msgs[0]
     assert m['msg_id'] == 'ROBOT_FILE_MSG_001' and m['type'] == 'file', m
-    assert m['files'] == [{'name': '报告.pdf', 'size': 10, 'url': ''}], m['files']
+    assert m['files'] == [{'type': 'file', 'name': '报告.pdf', 'filename': '报告.pdf', 'size': 10,
+                           'url': '', 'media': '报告.pdf'}], m['files']
+    # 顶层也保存 type=file / filename / size / media
+    assert m['type'] == 'file' and m['filename'] == '报告.pdf' and m['size'] == 10, m
+    assert 'media' in m and 'url' in m, m
     assert m['text'] == '', m['text']
     log = buf.getvalue()
     assert 'file_type=4' in log and '分片 1/3' in log and '✅ 文件发送成功' in log and 'ROBOT_FILE_MSG_001' in log, log[-1000:]
@@ -223,6 +227,9 @@ async def test_file_url_and_error():
     assert qq.state['messages'][0]['media']['file_info'] == 'URL_FI_1'
     m = bot_msgs()[0]
     assert m['type'] == 'file' and m['msg_id'] == 'ROBOT_URL_FILE_MSG' and m['files'][0]['name'] == '手册.pdf', m
+    assert m['files'][0]['filename'] == '手册.pdf' and m['files'][0]['type'] == 'file', m['files'][0]
+    assert m['files'][0]['url'] == url and m['files'][0]['media'] == url, m['files'][0]
+    assert m['filename'] == '手册.pdf' and m['url'] == url and m['media'] == url, m
     print('PASS file URL -> POST /files {url} -> msg_type=7 file card -> console record')
 
     # URL upload error carries Tencent err_code/message; no message send, no cache record.

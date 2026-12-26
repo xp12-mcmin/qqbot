@@ -234,6 +234,25 @@ pending.then(async()=>{
   const renderedTagged=run(`renderMsg({msg_id:'TAGMSG',group_id:'101',group_openid:'OPENID_A',nickname:'云朵',time:new Date().toTimeString().slice(0,8),type:'text',text:${JSON.stringify(newTagText)},is_bot:true,recalled:false,mentioned_openids:[${JSON.stringify(OID)}],mentions:[{openid:${JSON.stringify(OID)},member_openid:${JSON.stringify(OID)},nickname:'小红'}],images:[],local_paths:[]})`);
   assert(!renderedTagged.includes('at-preview'),'new tag in text must not render a duplicate mention banner');
   assert(!renderedTagged.includes('&lt;qqbot-at-user'),'console message body must not expose raw tag markup');
+  // 6b) File messages render with explicit [文件] label + icon + filename + size (never bare name/plain text).
+  const renderedFile=run(`renderMsg({msg_id:'FILEMSG1',group_id:'101',group_openid:'OPENID_A',nickname:'云朵',time:new Date().toTimeString().slice(0,8),type:'file',text:'',is_bot:true,recalled:false,files:[{type:'file',name:'报告.pdf',filename:'报告.pdf',size:2048,url:'',media:'报告.pdf'}]})`);
+  const fd=parseHTML('<div>'+renderedFile+'</div>').document;
+  const fitems=fd.querySelectorAll('.file-item');
+  assert.equal(fitems.length,1);
+  assert(fitems[0].textContent.includes('📎 [文件] 报告.pdf (2KB)'),'file label must be [文件] name (size), got: '+fitems[0].textContent);
+  assert(!fitems[0].textContent.startsWith('报告.pdf'),'file name must not render as bare text');
+  assert.equal(fitems[0].getAttribute('data-file-type'),'file');
+  // 6c) Mixed multi-file + text + image: each renders by its own type (file not collapsed into pure text).
+  const renderedMixed=run(`renderMsg({msg_id:'FILEMSG2',group_id:'101',group_openid:'OPENID_A',nickname:'云朵',time:new Date().toTimeString().slice(0,8),type:'file',text:'两个文件 + 图片说明',is_bot:true,recalled:false,files:[{type:'file',filename:'a.txt',size:12,url:''},{type:'file',filename:'b.zip',size:4096,url:'https://example.com/b.zip'}],images:['https://example.com/x.png'],local_paths:[]})`);
+  const md=parseHTML('<div>'+renderedMixed+'</div>').document;
+  assert.equal(md.querySelectorAll('.file-item').length,2);
+  assert(md.querySelectorAll('.file-item')[0].textContent.includes('[文件] a.txt (12B)'));
+  assert(md.querySelectorAll('.file-item')[1].textContent.includes('[文件] b.zip (4KB)'));
+  assert.equal(md.querySelectorAll('.imgs img').length,1,'mixed image should still render as image');
+  assert(md.querySelector('.t').textContent.includes('两个文件 + 图片说明'),'text should still render');
+  // 6d) A file-type record without files list still shows the [文件] placeholder, not plain text.
+  const renderedFileEmpty=run(`renderMsg({msg_id:'FILEMSG3',group_id:'101',group_openid:'OPENID_A',nickname:'云朵',time:new Date().toTimeString().slice(0,8),type:'file',text:'',is_bot:true,recalled:false,files:[],images:[],voices:[],videos:[]})`);
+  assert(renderedFileEmpty.includes('📎 [文件] 文件'),'file type without entries needs a [文件] placeholder');
   // 7) Unexpected send exceptions show a friendly message, log the real stack, and keep the draft.
   typeInput('异常测试',4,4);
   run(`window.__errLogs=[]; console.error=function(){window.__errLogs.push(Array.prototype.map.call(arguments,function(x){return String(x);}).join(' '));};

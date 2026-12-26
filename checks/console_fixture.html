@@ -884,6 +884,8 @@ function renderMsg(m){
   if(m.type==='forward' || (m.forwards&&m.forwards.length)){
     body=renderForward(m.forwards);
   } else {
+    // 按实际存在的媒体类型分别渲染：文字、语音、视频、文件、图片可以共存（多文件/图文消息不丢类型）
+    let mediaHtml='';
     if(m.type==='voice' || (m.voices&&m.voices.length)){
       const vs=(m.voices||[]).map(function(v){
         var sec=v.duration;
@@ -894,21 +896,25 @@ function renderMsg(m){
         if(v && v.url){ label='<a class="vid-link" href="'+esc(v.url)+'" target="_blank" rel="noopener" title="点击播放/下载语音">'+label+' ▶</a>'; }
         return '<span class="voice">'+label+'</span>';
       }).join('');
-      body=(txtHtml?txtHtml:'')+(vs||'<span class="voice">🔊 [语音]</span>');
-    } else if(m.type==='video' || (m.videos&&m.videos.length)){
-      body=(txtHtml?txtHtml:'')+videoPlaceholder(m.videos);
-    } else if(m.type==='file' || (m.files&&m.files.length)){
-      const fs=(m.files||[]).map(function(f){
-        var label='📎 '+(f.name||'附件')+(f.size?(' ('+fmtSize(f.size)+')'):'');
-        if(f && f.url){ label='<a class="vid-link" href="'+esc(f.url)+'" target="_blank" rel="noopener">'+label+' ⬇ 下载</a>'; }
-        return '<div class="file-item">'+label+'</div>';
-      }).join('');
-      body=(txtHtml?txtHtml:'')+'<div class="fwd-atts">'+fs+'</div>';
-    } else if(imgs){
-      body=(txtHtml?txtHtml:'')+'<div class="imgs">'+imgs+'</div>';
-    } else {
-      body=(txtHtml?txtHtml:'')+'';
+      mediaHtml+=(vs||'<span class="voice">🔊 [语音]</span>');
     }
+    if(m.type==='video' || (m.videos&&m.videos.length)){
+      mediaHtml+=videoPlaceholder(m.videos);
+    }
+    if(m.type==='file' || (m.files&&m.files.length)){
+      const fs=(m.files||[]).map(function(f){
+        var fname=f.filename||f.name||'附件';
+        var label='📎 [文件] '+fname+(f.size?(' ('+fmtSize(f.size)+')'):'');
+        var furl=f.url||'';
+        if(furl.indexOf('http://')===0||furl.indexOf('https://')===0||furl.indexOf('/api/')===0||furl.indexOf('data:')===0){ label='<a class="vid-link" href="'+esc(furl)+'" target="_blank" rel="noopener" download="'+esc(fname)+'">'+label+' ⬇ 下载</a>'; }
+        return '<div class="file-item" data-file-type="file">'+label+'</div>';
+      }).join('');
+      mediaHtml+='<div class="fwd-atts">'+(fs||'<div class="file-item" data-file-type="file">📎 [文件] 文件</div>')+'</div>';
+    }
+    if(imgs){
+      mediaHtml+='<div class="imgs">'+imgs+'</div>';
+    }
+    body=(txtHtml?txtHtml:'')+mediaHtml;
   }
   const noOpenid=!m.group_openid;
   const noRecMsgId=!m.msg_id;

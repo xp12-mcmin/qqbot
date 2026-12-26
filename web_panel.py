@@ -539,6 +539,18 @@ def commit_bot_messages():
             _append_bot_entry(_entry)
 
 
+def _make_file_entry(name, size=0, url=""):
+    """统一文件记录结构：type=file + filename/name + size + url/media（renderMsg 按文件类型渲染 [文件]）。"""
+    _name = str(name or "文件")
+    try:
+        _size = int(size or 0)
+    except Exception:
+        _size = 0
+    _url = str(url or "")
+    return {"type": "file", "name": _name, "filename": _name, "size": _size,
+            "url": _url, "media": _url or _name}
+
+
 def _parse_log_line(raw):
     """解析一行日志为消息 entry（与 _store_message 同构，供前端渲染）。
     日志结构字段：群=假群号 | 群openid=真实 | 发送者=nick(uid) | 成员openid=真实 | 消息id=... | 内容=...
@@ -641,7 +653,7 @@ def _parse_log_line(raw):
             elif kind == "语音":
                 voices.append({"url": u, "duration": 0})
             elif kind == "文件":
-                files.append({"name": seg.split()[0] if seg else "文件", "size": 0, "url": u})
+                files.append(_make_file_entry(seg.split()[0] if seg else "文件", 0, u))
         for mm in _re.finditer(r"\[(图片|视频|语音|文件)\]\s*([^\[]+)", content):
             _push(mm.group(1), mm.group(2))
         for _m in mentions:
@@ -686,6 +698,10 @@ def _parse_log_line(raw):
             "voices": voices[:3],
             "videos": videos[:3],
             "files": files[:6],
+            "filename": (files[0].get("filename") if files else ""),
+            "size": (files[0].get("size") if files else 0),
+            "url": (files[0].get("url") if files else ""),
+            "media": (files[0].get("media") if files else ""),
             "msg_id": msg_id,
             "recalled": False,
             "intercepted": intercepted,
@@ -953,7 +969,7 @@ def _store_message(onebot: dict, pending_only: bool = False):
                 else:
                     # 其它统一按文件处理（file/未知）
                     _fname = str(_att.get("filename") or _att.get("file_name") or "附件")
-                    files.append({"name": _fname, "size": int(_att.get("file_size") or 0), "url": _url})
+                    files.append(_make_file_entry(_fname, _att.get("file_size"), _url))
                     msg_type = "file"
         # 机器人发送的媒体：统一发送出口显式传 _bot_media_type/_bot_media_url/_bot_media_file → 正确分派
         _bmt = str(onebot.get("_bot_media_type") or "").lower()
@@ -1002,7 +1018,7 @@ def _store_message(onebot: dict, pending_only: bool = False):
                 except Exception:
                     _fsize = 0
                 _fname = str(onebot.get("_bot_media_name") or _bmf or "文件")
-                files.append({"name": _fname, "size": _fsize, "url": _bmu or ""})
+                files.append(_make_file_entry(_fname, _fsize, _bmu or ""))
                 msg_type = "file"
             elif _bmt == "video":
                 videos.append({"url": _bmu or _bmf, "duration": 0, "size": 0, "file": _bmf})
@@ -1127,6 +1143,15 @@ def _store_message(onebot: dict, pending_only: bool = False):
             "mentions": _official_mentions,
             "mentioned_openids": [m["member_openid"] for m in _official_mentions if m.get("member_openid")],
         }
+        # 文件消息顶层也带常用字段，方便前端/检索按类型取用（完整多文件仍在 files 列表里，逐项有 type=file）
+        if files:
+            _f0 = files[0]
+            entry["filename"] = _f0.get("filename") or _f0.get("name") or ""
+            entry["size"] = int(_f0.get("size") or 0)
+            entry["url"] = _f0.get("url") or ""
+            entry["media"] = _f0.get("media") or _f0.get("url") or entry["filename"]
+            if not entry.get("type") or entry.get("type") == "text":
+                entry["type"] = "file"
         entry["history_key"] = time.time_ns()
         if not _msgs and _msg_seq[0]:
             _bot_order.clear()
@@ -2354,6 +2379,21 @@ async def do_send_file(group_id_or_openid: str, file_dataurl: str = "", file_url
         _ok, _err, _meta = False, f"{type(_se).__name__}: {_se}", {}
     if _ok:
         _mid = _new_bot_msg_id(_prev_ids)
+        if _url and _mid:
+            # URL 文件：把来源 URL 也记进中控台记录（url/media 字段），便于展示下载入口；不影响已完成的发送
+            try:
+                with _lock:
+                    for _m in reversed(_msgs):
+                        if _m.get("is_bot") and str(_m.get("msg_id")) == str(_mid):
+                            for _fe in (_m.get("files") or []):
+                                if isinstance(_fe, dict):
+                                    _fe["url"] = _url
+                                    _fe["media"] = _url
+                            _m["url"] = _url
+                            _m["media"] = _url
+                            break
+            except Exception:
+                pass
         print(f"[中控台] ✅ 文件发送成功: group_openid={_goid} file={_name} size={_size} msg_seq={_seq} msgid={_mid}")
         _out = {"msg_id": _mid, "file_name": _name, "file_size": _size, "official_msg_seq": _seq}
     else:
@@ -3891,6 +3931,8 @@ function renderMsg(m){
   if(m.type==='forward' || (m.forwards&&m.forwards.length)){
     body=renderForward(m.forwards);
   } else {
+    // 按实际存在的媒体类型分别渲染：文字、语音、视频、文件、图片可以共存（多文件/图文消息不丢类型）
+    let mediaHtml='';
     if(m.type==='voice' || (m.voices&&m.voices.length)){
       const vs=(m.voices||[]).map(function(v){
         var sec=v.duration;
@@ -3901,21 +3943,25 @@ function renderMsg(m){
         if(v && v.url){ label='<a class="vid-link" href="'+esc(v.url)+'" target="_blank" rel="noopener" title="点击播放/下载语音">'+label+' ▶</a>'; }
         return '<span class="voice">'+label+'</span>';
       }).join('');
-      body=(txtHtml?txtHtml:'')+(vs||'<span class="voice">🔊 [语音]</span>');
-    } else if(m.type==='video' || (m.videos&&m.videos.length)){
-      body=(txtHtml?txtHtml:'')+videoPlaceholder(m.videos);
-    } else if(m.type==='file' || (m.files&&m.files.length)){
-      const fs=(m.files||[]).map(function(f){
-        var label='📎 '+(f.name||'附件')+(f.size?(' ('+fmtSize(f.size)+')'):'');
-        if(f && f.url){ label='<a class="vid-link" href="'+esc(f.url)+'" target="_blank" rel="noopener">'+label+' ⬇ 下载</a>'; }
-        return '<div class="file-item">'+label+'</div>';
-      }).join('');
-      body=(txtHtml?txtHtml:'')+'<div class="fwd-atts">'+fs+'</div>';
-    } else if(imgs){
-      body=(txtHtml?txtHtml:'')+'<div class="imgs">'+imgs+'</div>';
-    } else {
-      body=(txtHtml?txtHtml:'')+'';
+      mediaHtml+=(vs||'<span class="voice">🔊 [语音]</span>');
     }
+    if(m.type==='video' || (m.videos&&m.videos.length)){
+      mediaHtml+=videoPlaceholder(m.videos);
+    }
+    if(m.type==='file' || (m.files&&m.files.length)){
+      const fs=(m.files||[]).map(function(f){
+        var fname=f.filename||f.name||'附件';
+        var label='📎 [文件] '+fname+(f.size?(' ('+fmtSize(f.size)+')'):'');
+        var furl=f.url||'';
+        if(furl.indexOf('http://')===0||furl.indexOf('https://')===0||furl.indexOf('/api/')===0||furl.indexOf('data:')===0){ label='<a class="vid-link" href="'+esc(furl)+'" target="_blank" rel="noopener" download="'+esc(fname)+'">'+label+' ⬇ 下载</a>'; }
+        return '<div class="file-item" data-file-type="file">'+label+'</div>';
+      }).join('');
+      mediaHtml+='<div class="fwd-atts">'+(fs||'<div class="file-item" data-file-type="file">📎 [文件] 文件</div>')+'</div>';
+    }
+    if(imgs){
+      mediaHtml+='<div class="imgs">'+imgs+'</div>';
+    }
+    body=(txtHtml?txtHtml:'')+mediaHtml;
   }
   const noOpenid=!m.group_openid;
   const noRecMsgId=!m.msg_id;
