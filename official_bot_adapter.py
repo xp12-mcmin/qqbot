@@ -1668,6 +1668,12 @@ def parse_official_content(content, top_mentions=None):
             text = c
     else:
         text = str(content or "")
+    # 新 <qqbot-at-user id="..."> 与旧 <@openid> 都转成统一 CQ at，便于后续 mentions 匹配。
+    for _m in re.finditer(r'''<qqbot-at-user\s+id=["']([^"']+)["']\s*/?>''', text):
+        _oid = _m.group(1).strip()
+        if _oid and not any((x.get("member_openid") or x.get("openid")) == _oid for x in mentions if isinstance(x, dict)):
+            mentions.append({"member_openid": _oid})
+    text = re.sub(r'''<qqbot-at-user\s+id=["']([^"']+)["']\s*/?>''', r'[CQ:at,qq=\1]', text)
     text = re.sub(r'<@([^>]+)>', r'[CQ:at,qq=\1]', text).strip()
     if top_mentions and isinstance(top_mentions, list):
         for m in top_mentions:
@@ -1826,7 +1832,12 @@ def convert_official_to_onebot(data, openid_map=None, save_map_callback=None):
                     _mentions = []
             else:
                 _text = str(raw_text or "")
-            text = re.sub(r'<@([^>]+)>', r'[CQ:at,qq=\1]', _text).strip()
+            for _m in re.finditer(r'''<qqbot-at-user\s+id=["']([^"']+)["']\s*/?>''', _text):
+                _oid = _m.group(1).strip()
+                if _oid and not any((x.get("member_openid") or x.get("openid")) == _oid for x in _mentions if isinstance(x, dict)):
+                    _mentions.append({"member_openid": _oid})
+            text = re.sub(r'''<qqbot-at-user\s+id=["']([^"']+)["']\s*/?>''', r'[CQ:at,qq=\1]', _text)
+            text = re.sub(r'<@([^>]+)>', r'[CQ:at,qq=\1]', text).strip()
             if not text:
                 text = _text.strip() or "（空消息）"
             fake_user_id = openid_to_int(member_openid) if member_openid else ""

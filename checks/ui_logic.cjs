@@ -112,6 +112,13 @@ pending.then(async()=>{
   await run('copyMsgId(__copyBtn)');
   await new Promise(r=>setImmediate(r));
   assert.equal(copied,MID); assert.equal(get('__copyBtn.textContent'),'已复制');
+  // 6) Official group Markdown @ tag renders as a real @昵称 in the console, never raw markup.
+  run(`openidNameMap[${JSON.stringify(OID)}]='小红';`);
+  assert.equal(run(`renderAtText('<qqbot-at-user id="${OID}" /> 欢迎')`),'@小红 欢迎');
+  const newTagText='<qqbot-at-user id="'+OID+'" /> 欢迎';
+  const renderedTagged=run(`renderMsg({msg_id:'TAGMSG',group_id:'101',group_openid:'OPENID_A',nickname:'云朵',time:new Date().toTimeString().slice(0,8),type:'text',text:${JSON.stringify(newTagText)},is_bot:true,recalled:false,mentioned_openids:[${JSON.stringify(OID)}],mentions:[{openid:${JSON.stringify(OID)},member_openid:${JSON.stringify(OID)},nickname:'小红'}],images:[],local_paths:[]})`);
+  assert(!renderedTagged.includes('at-preview'),'new tag in text must not render a duplicate mention banner');
+  assert(!renderedTagged.includes('&lt;qqbot-at-user'),'console message body must not expose raw tag markup');
   console.log('UI LOGIC CHECKS PASSED');
   console.log(JSON.stringify({mentioned_after_edit:[OID],draft_b_after_a_send:'B 新草稿'}));
 }).catch(e=>{console.error(e.stack);process.exitCode=1});

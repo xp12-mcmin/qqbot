@@ -1044,8 +1044,8 @@ def _store_message(onebot: dict, pending_only: bool = False):
                               for m in (_bot_raw_mentions if isinstance(_bot_raw_mentions, list) else [])
                               if isinstance(m, dict) and (m.get("openid") or m.get("member_openid"))]
         if not _official_mentions:
-            _official_mentions = [{"openid": m.group(1) or m.group(2), "member_openid": m.group(1) or m.group(2)}
-                                  for m in __import__("re").finditer(r"<@([^>]+)>|\[CQ:at,qq=([^\]]+)\]", str(onebot.get("_bot_text", "")))]
+            _official_mentions = [{"openid": m.group(1) or m.group(2) or m.group(3), "member_openid": m.group(1) or m.group(2) or m.group(3)}
+                                  for m in __import__("re").finditer(r'''<qqbot-at-user\s+id=["']([^"']+)["']\s*/?>|<@([^>]+)>|\[CQ:at,qq=([^\]]+)\]''', str(onebot.get("_bot_text", "")))]
         with _openid_name_lock:
             for _mention in _official_mentions:
                 _oid = _mention["member_openid"]
@@ -1170,8 +1170,8 @@ def _build_bot_log_line(text, group_id, group_openid, nickname, media_url, media
     _clean = _re.sub(r'\[CQ:[^\]]+\]', '', str(text or "")).strip()
     _clean = _re.sub(r'(?<![A-Za-z0-9_-])@([A-Za-z][A-Za-z0-9_-]{20,})', r'@<\1>', _clean)
     _mentions = []
-    for _m in _re.finditer(r'<@([^>]+)>|\[CQ:at,qq=([^\]]+)\]', _clean):
-        _oid = _m.group(1) or _m.group(2)
+    for _m in _re.finditer(r'''<qqbot-at-user\s+id=["']([^"']+)["']\s*/?>|<@([^>]+)>|\[CQ:at,qq=([^\]]+)\]''', _clean):
+        _oid = _m.group(1) or _m.group(2) or _m.group(3)
         _entry = {"openid": _oid, "member_openid": _oid}
         if _entry not in _mentions:
             _mentions.append(_entry)
@@ -2459,10 +2459,11 @@ var DEFAULT_PLACEHOLDER_IMG='data:image/svg+xml;charset=utf-8,'+encodeURICompone
 // 群默认头像：预编码 SVG data URI（不用 btoa，避免在脚本加载期因非 Latin1 字符抛错卡住登录页）
 var GROUP_AVATAR='data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI0NCIgaGVpZ2h0PSI0NCI+PHJlY3Qgd2lkdGg9IjQ0IiBoZWlnaHQ9IjQ0IiByeD0iMjIiIGZpbGw9IiMxYzIxMjkiLz48dGV4dCB4PSIyMiIgeT0iMzAiIGZvbnQtc2l6ZT0iMjIiIHRleHQtYW5jaG9yPSJtaWRkbGUiIGZpbGw9IiM1OGE2ZmYiPvCfkaU8L3RleHQ+PC9zdmc+';
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
-// 把 <@openid> 和 [CQ:at,qq=...] 渲染成 @昵称；昵称未知则显示 openid 后6位
+// 把新 <qqbot-at-user> 标签（兼容旧 <@openid>、[CQ:at]）渲染成 @昵称；未知显示后6位
 function renderAtText(t){
   if(!t) return '';
   return String(t)
+    .replace(/<qqbot-at-user\\s+id=["']([^"']+)["']\\s*\\/?>/g, function(m, oid){ return '@'+((openidNameMap[oid]&&openidNameMap[oid].trim())?openidNameMap[oid].trim():('...'+oid.slice(-6))); })
     .replace(/<@([^>]+)>/g, function(m, oid){ return '@'+((openidNameMap[oid]&&openidNameMap[oid].trim())?openidNameMap[oid].trim():oid); })
     .replace(/\\[CQ:at,qq=([^\\]]+)\\]/g, function(m, oid){ return '@'+((openidNameMap[oid]&&openidNameMap[oid].trim())?openidNameMap[oid].trim():('...'+oid.slice(-6))); });
 }
@@ -2841,7 +2842,8 @@ function copyMsgId(btn){
 // 渲染单条消息（气泡：群友在左，机器人在右）
 function renderMsg(m){
   renderedMessageSig[m.msg_id]=JSON.stringify([m.recalled, m.mentioned_openids||[], m.text||'', m.images||[]]);
-  const banner=m.is_bot&&m.mentioned_openids&&m.mentioned_openids.length&&String(m.text||'').indexOf('<@')<0
+  const hasAtTag=String(m.text||'').indexOf('<@')>=0||String(m.text||'').indexOf('<qqbot-at-user')>=0;
+  const banner=m.is_bot&&m.mentioned_openids&&m.mentioned_openids.length&&!hasAtTag
     ?'<div class="at-preview">'+m.mentioned_openids.map(function(oid){return esc('@'+(openidNameMap[oid]||oid));}).join(' ')+'</div>':'';
   const local=(m.local_paths||[]);
   // 缩略图绑定点击事件：点击打开 Lightbox 预览原图；多图可切换

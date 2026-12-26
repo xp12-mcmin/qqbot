@@ -17949,12 +17949,12 @@ async def 发送图文入群欢迎(群openid: str, 新人openid: str,
                        自定义文案: str = None,
                        附加提示: str = None,
                        带验证按钮: bool = False) -> bool:
-    """入群欢迎（QQ 官方 API）——默认一条图文混排消息。
+    """入群欢迎（QQ 官方 API）——默认一条 Markdown 图文消息。
 
-    先上传欢迎图片取得 file_info，再用官方群聊富媒体格式（msg_type=7）
-    在同一条消息发送图片、欢迎文本、完整 member_openid 的 @新成员和入群时间。
-    只有混排消息发送失败时，才降级为「图片一条 + 文字一条」并递增 msg_seq。
-    中控台默认只记录这一条完整消息（文本、图片路径、@目标、真实 msgid）。
+    欢迎图片先传官方「素材管理」拿 qqbot-media:// 引用，再用 msg_type=2 的
+    markdown.content 同条发送图片、欢迎文本、完整 member_openid 的新 @ 标签
+    <qqbot-at-user id="..." /> 和入群时间。只有混排消息发送失败时，才降级为
+    「图片一条 + 文字一条」并递增 msg_seq。中控台默认只记录这一条完整消息。
     """
     import aiohttp as _aiohttp
     from datetime import datetime as _dt
@@ -17973,8 +17973,10 @@ async def 发送图文入群欢迎(群openid: str, 新人openid: str,
 
     # ---------- 欢迎文本 ----------
     _进入时间 = _dt.now().strftime("%Y-%m-%d %H:%M:%S")
+    _欢迎at = f'<qqbot-at-user id="{新人openid}" />'
     if 自定义文案:
         _文本 = 自定义文案.replace("{新人}", "").replace("{时间}", _进入时间).strip()
+        _文本 = _文本.replace(f"<@{新人openid}>", _欢迎at)
     else:
         _文本 = (
             f"✨ 欢迎新朋友入驻！\n\n"
@@ -17997,8 +17999,8 @@ async def 发送图文入群欢迎(群openid: str, 新人openid: str,
             _img = _默认欢迎图
         print(f"[入群欢迎] 🎯 图片路径选择: 传入={bool(图片路径)} 默认图存在={os.path.exists(_默认欢迎图)} _img={os.path.basename(_img) if _img else 'None（将纯文本）'}")
 
-        if 新人openid not in _文本:
-            _文本 = f"<@{新人openid}> {_文本}"
+        if _欢迎at not in _文本:
+            _文本 = f"{_欢迎at} {_文本}"
         _gid = next((str(_fk) for _fk, _fo in (getattr(_oba0, "group_id_map", {}) or {}).items()
                      if str(_fo) == str(群openid)), "") or str(openid_to_int(群openid))
         # 欢迎事件无当前用户消息可引用时是主动消息；只有调用方提供 msg_id 时才占号。
@@ -18008,19 +18010,35 @@ async def 发送图文入群欢迎(群openid: str, 新人openid: str,
         if _msg_id:
             _发送.update(official_msg_id=_msg_id)
 
-        # ① 默认：一条消息同时发送图片 + 文本 + @新成员 + 入群时间。
-        # 统一出口内先 upload_image_official_group 拿到 file_info，再发送 msg_type=7 + content + mentions。
+        # ① 默认：素材管理上传图片拿 qqbot-media:// 引用，再发送一条 msg_type=2 的
+        # Markdown（图片 + 文本 + <qqbot-at-user> 新标签），中控台仍只记一条完整消息。
         if _img:
+            _媒体链接 = None
+            try:
+                with open(_img, "rb") as _媒体文件:
+                    _图片数据 = _媒体文件.read()
+                _媒体链接 = await asyncio.wait_for(
+                    _oba0.upload_media_image(_图片数据, os.path.basename(_img)), timeout=120)
+            except asyncio.TimeoutError:
+                print("[入群欢迎] ⏱️ 欢迎图片素材上传超时（120s），尝试降级")
+            except Exception as _媒体上传错误:
+                print(f"[入群欢迎] ⚠️ 欢迎图片素材上传异常，尝试降级: {_异常详情(_媒体上传错误)}")
+
             _混排发送 = dict(_发送)
             if _msg_id:
                 _混排seq, _ = await _oba0.分配msg_seq(_msg_id)
                 _混排发送["official_msg_seq"] = _混排seq
-            _混排内容 = f"[CQ:image,file=file:///{os.path.abspath(_img)}] {_文本}"
-            _混排ok = bool(await send_message_official(_混排内容, **_混排发送))
-            if _混排ok:
-                print(f"[入群欢迎] ✅ 图文混排单条已发送并记录到中控台: 群={str(群openid)[:12]}... 新人={str(新人openid)[:12]}...")
-                return True
-            print(f"[入群欢迎] ⚠️ 图文混排发送失败，降级拆两条: {LAST_SEND_ERROR or '未知原因'}")
+            if _媒体链接:
+                _markdown内容 = f"![欢迎 #440px #220px]({_媒体链接})\n\n{_文本}"
+                _历史文本 = f"[CQ:image,file={os.path.abspath(_img)}] {_文本}"
+                _混排ok = bool(await send_message_official(
+                    _历史文本, markdown=_markdown内容, **_混排发送))
+                if _混排ok:
+                    print(f"[入群欢迎] ✅ Markdown 图文混排单条已发送并记录到中控台: 群={str(群openid)[:12]}... 新人={str(新人openid)[:12]}...")
+                    return True
+                print(f"[入群欢迎] ⚠️ Markdown 图文混排发送失败，降级拆两条: {LAST_SEND_ERROR or '未知原因'}")
+            else:
+                print("[入群欢迎] ⚠️ qqbot-media 素材引用获取失败，降级拆两条")
 
             # ② 仅混排失败：降级图片 + 文本两条，msg_seq 接着混排的号继续递增。
             _fallback_seqs = []
@@ -18841,7 +18859,9 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
     else:
         filepath = None
     
-    if filepath:
+    # 群聊 Markdown（图片已通过素材管理生成 qqbot-media 引用）不走上行 file_info 的富媒体上传；
+    # 否则会把 Markdown 图文欢迎又变成 msg_type=7，且正文里的 @ 不会按新协议渲染。
+    if filepath and not (group_openid and markdown is not None):
         print(f"[官方适配] 📤 检测到图片文件: {filepath}")
         # 兼容正斜杠和反斜杠（Windows 下 os.path.exists 都支持）
         if not os.path.exists(filepath):
@@ -18889,7 +18909,7 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
                         if any(c.isalpha() for c in str(_oid)):
                             if _oid not in _img_at_ids:
                                 _img_at_ids.append(_oid)
-                            return f"<@{_oid}>"
+                            return f'<qqbot-at-user id="{_oid}" />'
                         return ""
                     _混排正文 = re.sub(r'\[CQ:at,qq=([^\]]+)\]', _img_at, _混排正文)
                     _混排正文 = re.sub(r'<@([^>]+)>', _img_at, _混排正文)
@@ -18898,9 +18918,9 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
                         _mapped = str(_img_uid_map.get(_ao, _ao) or "").strip()
                         if _mapped and any(c.isalpha() for c in _mapped) and _mapped not in _img_at_ids:
                             _img_at_ids.append(_mapped)
-                    _missing_ids = [x for x in _img_at_ids if f"<@{x}>" not in _混排正文]
+                    _missing_ids = [x for x in _img_at_ids if f'<qqbot-at-user id="{x}" />' not in _混排正文]
                     if _missing_ids:
-                        _混排正文 = " ".join(f"<@{x}>" for x in _missing_ids) + " " + _混排正文
+                        _混排正文 = " ".join(f'<qqbot-at-user id="{x}" />' for x in _missing_ids) + " " + _混排正文
                     payload["content"] = _混排正文
                     if _img_at_ids:
                         _img_bot_oid = str(getattr(_oba_img, "BOT_OPENID", "") or "")
@@ -19094,10 +19114,13 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
             return (False, f"base64解码失败: {e}", _最终发送文本, _气囊拦截)
     
     # ============================================================
-    # 4. 纯文本消息（含 @ 处理：官方 API 用 mentions 结构，不直接拼 openid）
+    # 4. 群聊 @：必须用 Markdown 新标签 <qqbot-at-user id="member_openid" />。
+    #    <@openid> 即将弃用，客户端会渲染成裸文本；文本 msg_type=0 不支持 @ 用户。
     # ============================================================
-    # ① 提取所有 [CQ:at,qq=X] 目标（X 是 openid 或 OneBot 假QQ），映射成真实 openid
     import re as _re
+    _group_at_mode = bool(group_openid and not channel_id)
+    _new_at_re = r'''<qqbot-at-user\s+id=["']([^"']+)["']\s*/?>'''
+    # ① 提取所有 [CQ:at,qq=X] / <@X> / <qqbot-at-user> 目标，映射成真实 openid
     _at_openids = []
     try:
         import official_bot_adapter as _oba
@@ -19120,6 +19143,15 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
             _real = _v
         if _real and len(str(_real)) >= 30 and _real not in _at_openids:
             _at_openids.append(_real)
+    for _m in _re.finditer(_new_at_re, message):
+        _oid = _m.group(1).strip()
+        if _oid and any(c.isalpha() for c in _oid) and _oid not in _at_openids:
+            _at_openids.append(_oid)
+    for _m in _re.finditer(r'<@([^>]+)>', message):
+        _v = _m.group(1).strip()
+        _oid = str(_uid_map.get(str(_v), _v) or "").strip()
+        if _oid and any(c.isalpha() for c in _oid) and _oid not in _at_openids:
+            _at_openids.append(_oid)
     # 补充网页 @ 传入的额外 at_openids；假 QQ 映射成真实 member_openid，不截断或限制长度。
     if at_openids:
         for _ao in (at_openids if isinstance(at_openids, (list, tuple, set)) else [at_openids]):
@@ -19140,11 +19172,15 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
     # ② 保留每个 @ 标记在正文里的位置，不在末尾强制堆到开头，也不重复拼接。
     _at_marks = {m.group(1).strip(): m.group(0) for m in _re.finditer(r'\[CQ:at,qq=([^\]]+)\]', message)}
     _at_marks.update({m.group(1).strip(): m.group(0) for m in _re.finditer(r'<@([^>]+)>', message)})
+    for _m in _re.finditer(_new_at_re, message):
+        _at_marks.setdefault(_m.group(1).strip(), _m.group(0))
     def _replace_at(_m):
         _v = _m.group(1).strip()
         _oid = _uid_map.get(str(_v), _v)
         if any(c.isalpha() for c in _oid):
             _at_marks[_oid] = _m.group(0)
+            if _group_at_mode:
+                return f'<qqbot-at-user id="{_oid}" />'
             return f"<@{_oid}>"
         return ""
     clean_message = _re.sub(r'\[CQ:at,qq=([^\]]+)\]', _replace_at, message)
@@ -19157,11 +19193,16 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
     _has_at = bool(_at_openids)
     _content_with_at = clean_message
     if _has_at:
-        _at_prefix = "".join(_at_marks.get(_oid, f"<@{_oid}>")
-                             for _oid in dict.fromkeys(_at_openids) if f"<@{_oid}>" not in clean_message)
+        if _group_at_mode:
+            _clean_at_ids = {m.group(1).strip() for m in _re.finditer(_new_at_re, clean_message)}
+            _at_prefix = "".join(f'<qqbot-at-user id="{_oid}" />'
+                                 for _oid in dict.fromkeys(_at_openids) if _oid not in _clean_at_ids)
+        else:
+            _at_prefix = "".join(_at_marks.get(_oid, f"<@{_oid}>")
+                                 for _oid in dict.fromkeys(_at_openids) if f"<@{_oid}>" not in clean_message)
         _content_with_at = (_at_prefix + " " + clean_message).strip()
     # 记录最终实际发送文本（含 @ 富媒体标记，供网页中控台显示 @ 昵称）
-    if _has_at or _re.search(r'<@[^>]+>', clean_message):
+    if _has_at or _re.search(r'<@[^>]+>|<qqbot-at-user\b', clean_message):
         _最终发送文本 = _content_with_at
     else:
         _最终发送文本 = clean_message
@@ -19189,21 +19230,19 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
     else:
         return False
 
-    # ===== 带 @ 的富媒体文本：用 msg_type=2(markdown) + <@member_openid>，QQ 客户端渲染为真 @；不带 @ 用普通文本 =====
-    if group_openid and _at_openids:
-        # 官方富媒体 @：<@member_openid> 嵌入正文，msg_type=2
-        if markdown is not None:
-            payload = {"msg_type": 2, "markdown": {"content": _content_with_at}}
-        else:
-            payload = {"msg_type": 0, "content": _content_with_at}
-        try:
-            mentions = []
-            for _oid in dict.fromkeys(_at_openids):
-                mentions.append({"openid": _oid, "is_your_bot": bool(_bot_openid and _oid == _bot_openid)})
-            payload["mentions"] = mentions
-            print(f"[官方适配] 📌 群富媒体 @mentions: {mentions} | content={_content_with_at[:60]!r}")
-        except Exception as _e:
-            print(f"[官方适配] ⚠️ 构造富媒体@ mentions 失败: {_e}")
+    # ===== 群聊 Markdown：msg_type=2，@ 用 <qqbot-at-user id="member_openid" /> 新标签 =====
+    if group_openid and markdown is not None:
+        # markdown 参数是 qqbot-media 图文（入群欢迎等）；正文中的旧 @ 标记也统一改新标签。
+        _md_content = _re.sub(r'\[CQ:at,qq=([^\]]+)\]', _replace_at, str(markdown))
+        _md_content = _re.sub(r'<@([^>]+)>', _replace_at, _md_content)
+        # 中控台历史记录保留 CQ 图片（供本地缩略图）与新 @ 标签，不把 qqbot-media 临时链接当历史图。
+        _md_history = _re.sub(r'\[CQ:at,qq=([^\]]+)\]', _replace_at, message)
+        _md_history = _re.sub(r'<@([^>]+)>', _replace_at, _md_history)
+        _最终发送文本 = _md_history.strip() or _md_content
+        payload = {"msg_type": 2, "markdown": {"content": _md_content}}
+    elif group_openid and (_has_at or _re.search(_new_at_re, clean_message)):
+        # 文本消息不支持 @ 用户：带 @ 的群文本必须走 Markdown msg_type=2。
+        payload = {"msg_type": 2, "markdown": {"content": _content_with_at}}
     else:
         payload = {
             "msg_type": 0,
@@ -19300,8 +19339,8 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
         _img_cq = _re_bot.search(r'\[CQ:image,file=([^\]]+)\]', _最终发送文本)
         if _img_cq:
             _caption_text = _re_bot.sub(r'\[CQ:image,file=[^\]]+\]', '', _最终发送文本).strip()
-        if at_openids and not _re_bot.search(r'<@[^>]+>|\[CQ:at,qq=[^\]]+\]', _caption_text):
-            _caption_text = (f"<@{str(at_openids[0])}> {_caption_text}").strip()
+        if at_openids and not _re_bot.search(r'<@[^>]+>|<qqbot-at-user\b|\[CQ:at,qq=[^\]]+\]', _caption_text):
+            _caption_text = (f'<qqbot-at-user id="{str(at_openids[0])}" /> {_caption_text}').strip()
         _history_text = _最终发送文本
     _stored_extra_caption = False
     if _ok_flag and group_openid:
@@ -19606,7 +19645,12 @@ def parse_official_content(content, top_mentions=None):
             text = c
     else:
         text = str(content or "")
-    # 把 <@openid> 官方 @ 标记转成 OneBot 的 [CQ:at,qq=openid]，便于后续统一匹配
+    # 新 <qqbot-at-user> 与旧 <@openid> 都转成 OneBot 的 [CQ:at,qq=openid]，便于后续统一匹配
+    for _m in re.finditer(r'''<qqbot-at-user\s+id=["']([^"']+)["']\s*/?>''', text):
+        _oid = _m.group(1).strip()
+        if _oid and not any((x.get("member_openid") or x.get("openid")) == _oid for x in mentions if isinstance(x, dict)):
+            mentions.append({"member_openid": _oid})
+    text = re.sub(r'''<qqbot-at-user\s+id=["']([^"']+)["']\s*/?>''', r'[CQ:at,qq=\1]', text)
     text = re.sub(r'<@([^>]+)>', r'[CQ:at,qq=\1]', text).strip()
     # 汇总顶层 d.mentions（若有）
     if top_mentions and isinstance(top_mentions, list):
