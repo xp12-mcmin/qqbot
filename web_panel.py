@@ -417,6 +417,23 @@ def _parse_merged_forward(content: str):
 
 
 # ==================== 日志历史恢复 ====================
+def _coerce_history_key(value):
+    """把 history_key 统一成非负 int；无法可信转换时返回 None（调用方负责忽略坏值并记录）。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        if value == value and value not in (float("inf"), float("-inf")) and value >= 0:
+            return int(value)
+        return None
+    if isinstance(value, str):
+        _s = value.strip()
+        if _s.isdigit():
+            return int(_s)
+    return None
+
+
 def _load_history_from_log(limit=LOG_HISTORY_LINES):
     """启动时从 data/logs/group_messages.log 恢复最近 N 条群消息到内存缓存。
     日志行格式：时间 | 群=xxx | 发送者=nick(uid) | 内容=...
@@ -431,15 +448,28 @@ def _load_history_from_log(limit=LOG_HISTORY_LINES):
         tail = lines[-limit:]
         loaded = 0
         with _lock:
+            # 历史日志本身不带 history_key：按恢复顺序统一补递增 int，不能与在线消息混用 str/None。
+            _key_ceiling = time.time_ns()
+            for _old in _msgs:
+                if isinstance(_old, dict):
+                    _old_key = _coerce_history_key(_old.get("history_key"))
+                    if _old_key is not None and _old_key > _key_ceiling:
+                        _key_ceiling = _old_key
             for raw in tail:
-                ent = _parse_log_line(raw)
-                if ent:
+                try:
+                    ent = _parse_log_line(raw)
+                    if not ent or not isinstance(ent, dict):
+                        continue
                     # 日志恢复无官方 msg_id → 生成合成唯一id供前端增量定位
                     if not ent.get("msg_id"):
                         _msg_seq[0] += 1
                         ent["msg_id"] = f"hist_{_msg_seq[0]}"
+                    _key_ceiling += 1
+                    ent["history_key"] = int(_key_ceiling)
                     _msgs.append(ent)
                     loaded += 1
+                except Exception as _line_err:
+                    print(f"[中控台] ⚠️ WARNING 跳过一条无法恢复的历史日志: {type(_line_err).__name__}: {_line_err}")
             if len(_msgs) > MAX_MESSAGES:
                 del _msgs[:len(_msgs) - MAX_MESSAGES]
         if loaded:
@@ -451,6 +481,11 @@ def _load_history_from_log(limit=LOG_HISTORY_LINES):
 
 
 def _append_bot_entry(entry):
+    _entry_key = _coerce_history_key(entry.get("history_key"))
+    if _entry_key is None:
+        print(f"[中控台] ⚠️ WARNING 待写入消息 history_key 非法，已修正为 0: raw={entry.get('history_key')!r} msg_id={entry.get('msg_id')!r}")
+        _entry_key = 0
+    entry["history_key"] = int(_entry_key)
     if entry.get("history_key") is not None:
         with _recalled_lock:
             entry["recalled"] = bool(entry["recalled"] or entry.get("msg_id") in _recalled_ids)
@@ -1046,8 +1081,10 @@ def _store_message(onebot: dict, pending_only: bool = False):
         if onebot.get("_batch_commit"):
             # Keep both parts of one rich send adjacent even if the clock resolves backwards.
             with _lock:
-                _history_ceiling = max([m.get("history_key", 0) for m in _msgs] + list(_bot_order) + [0])
-                entry["history_key"] = max(entry["history_key"], _history_ceiling + 2)
+                _key_values = [k for k in (_coerce_history_key(m.get("history_key")) for m in _msgs if isinstance(m, dict)) if k is not None]
+                _key_values += [k for k in (_coerce_history_key(v) for v in _bot_order) if k is not None]
+                _history_ceiling = max(_key_values + [0])
+                entry["history_key"] = int(max(int(entry["history_key"]), _history_ceiling + 2))
                 _bot_order.append(entry["history_key"])
         entry["local_paths_trusted"] = bool(_explicit_media)
         _persist_mid = str(onebot.get("_official_msg_id") or "")
@@ -1065,17 +1102,45 @@ def _store_message(onebot: dict, pending_only: bool = False):
 
 
 def get_messages(limit=200, group_filter="", search=""):
-    with _lock:
-        data = list(_msgs)
-        data.sort(key=lambda _m: _m.get("history_key", ""))
-        data = [dict(m) for m in data]
-        for _m in data:
-            _m["local_paths"] = list(_m.get("local_paths") or []) if _m.get("local_paths_trusted") or len(_m.get("local_paths") or []) == len(_m.get("images") or []) else []
-    if group_filter:
-        data = [m for m in data if m["group_id"] == group_filter]
-    if search:
-        data = [m for m in data if search.lower() in m["text"].lower()]
-    return data[-limit:]
+    try:
+        with _lock:
+            cleaned = []
+            for _m in _msgs:
+                try:
+                    if not isinstance(_m, dict):
+                        raise TypeError(f"消息条目不是 dict: {type(_m).__name__}")
+                    _raw_key = _m.get("history_key")
+                    _key = _coerce_history_key(_raw_key)
+                    if _key is None:
+                        print(f"[中控台] ⚠️ WARNING history_key 缺失/非法，已忽略并修正为 0: raw={_raw_key!r} msg_id={_m.get('msg_id')!r}")
+                        _key = 0
+                    elif not isinstance(_raw_key, int) or isinstance(_raw_key, bool):
+                        print(f"[中控台] ⚠️ WARNING history_key 类型不统一，已修正为 int: raw={_raw_key!r} -> {_key} msg_id={_m.get('msg_id')!r}")
+                    if _m.get("history_key") != _key or type(_m.get("history_key")) is not int:
+                        _m["history_key"] = int(_key)
+                    cleaned.append(_m)
+                except Exception as _item_err:
+                    print(f"[中控台] ⚠️ WARNING 跳过一条坏消息（不中断 get_messages）: {type(_item_err).__name__}: {_item_err}")
+            if len(cleaned) != len(_msgs):
+                _msgs[:] = cleaned
+            data = list(cleaned)
+            try:
+                data.sort(key=lambda _m: int(_m["history_key"]))
+            except Exception as _sort_err:
+                print(f"[中控台] ⚠️ WARNING history_key 排序失败，回退字符串排序: {type(_sort_err).__name__}: {_sort_err}")
+                data.sort(key=lambda _m: str(_m.get("history_key", "") or ""))
+            data = [dict(m) for m in data]
+            for _m in data:
+                _m["local_paths"] = list(_m.get("local_paths") or []) if _m.get("local_paths_trusted") or len(_m.get("local_paths") or []) == len(_m.get("images") or []) else []
+        if group_filter:
+            data = [m for m in data if m.get("group_id") == group_filter]
+        if search:
+            _needle = str(search).lower()
+            data = [m for m in data if _needle in str(m.get("text") or "").lower()]
+        return data[-int(limit):]
+    except Exception as _e:
+        print(f"[中控台] ⚠️ WARNING get_messages 读取/排序失败，已返回空列表避免接口崩溃: {type(_e).__name__}: {_e}")
+        return []
 
 
 # ==================== 机器人消息持久化（写入 group_messages.log，重启后可恢复）====================
