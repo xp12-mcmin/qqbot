@@ -17411,18 +17411,31 @@ def calc_md5_10m(data: bytes) -> str:
     chunk = data[:10002432]
     return hashlib.md5(chunk).hexdigest()
 
+LAST_IMAGE_UPLOAD_ERROR = ""  # 最近一次群聊图片上传失败的详细原因（供发送入口/网页中控台透出）
+
+
 async def upload_image_official_group(group_openid: str, image_data: bytes, filename: str = "image.jpg"):
     """群聊上传图片 - file_type=1。
 
-    【超时重试】预上传/上传/合并整条流程最多重试 3 次，每次失败 sleep(2)。
-    任何异常（含 TimeoutError/超时/网络错误）都吞掉并最终返回 None，绝不抛出，
+    【超时重试】预上传/分片 PUT/分片确认/合并每步 30 秒超时（连接 10 秒），
+    整条流程最多 2 次（首次失败后重试 1 次，间隔 2 秒）。
+    任何异常（含 TimeoutError/超时/网络错误）都打印完整诊断（请求 URL、HTTP 状态码、响应体、
+    超时配置、异常堆栈），并把可读原因写入 LAST_IMAGE_UPLOAD_ERROR；最终返回 None，绝不抛出，
     避免冒泡到后台发送任务导致整个回复失败。
     """
+    global LAST_IMAGE_UPLOAD_ERROR
+    import traceback as _traceback
+    LAST_IMAGE_UPLOAD_ERROR = ""
     token = ensure_token()
     if not token:
+        LAST_IMAGE_UPLOAD_ERROR = "获取 QQ 官方 access_token 失败，无法上传图片"
+        print(f"[官方适配] ❌ 群聊图片上传失败: {LAST_IMAGE_UPLOAD_ERROR}")
         return None
 
     headers = {"Authorization": f"QQBot {token}", "Content-Type": "application/json"}
+    # 官方接口上传大图偶发 10-15s 超时：预上传/分片确认/合并放宽到 30s，分片 PUT 也给 30s。
+    _timeout = aiohttp.ClientTimeout(total=30, connect=10, sock_read=30)
+    _timeout_desc = "total=30s connect=10s sock_read=30s"
 
     file_md5 = calc_md5(image_data)
     file_sha1 = calc_sha1(image_data)
@@ -17439,37 +17452,45 @@ async def upload_image_official_group(group_openid: str, image_data: bytes, file
         "md5_10m": file_md5_10m,
     }
 
-    _max_tries = 3
+    _max_tries = 2  # 首次 + 重试 1 次
     _last_err = ""
+    _step = "预上传"
+    _step_url = preupload_url
     for _try in range(1, _max_tries + 1):
         _suffix = f"（第{_try}/{_max_tries}次）"
         try:
             async with aiohttp.ClientSession() as session:
-                async with session.post(preupload_url, json=payload, headers=headers, timeout=15) as resp:
+                _step, _step_url = "预上传", preupload_url
+                print(f"[官方适配] 📤 群聊图片预上传: POST {preupload_url} timeout=({_timeout_desc}){_suffix}")
+                async with session.post(preupload_url, json=payload, headers=headers, timeout=_timeout) as resp:
                     if resp.status != 200:
                         text = await resp.text()
-                        _last_err = f"预上传 HTTP {resp.status}: {text[:200]}"
-                        print(f"[官方适配] ❌ 群聊预上传失败: {_last_err}{_suffix}")
+                        _last_err = f"预上传 HTTP {resp.status} {getattr(resp, 'reason', '') or ''}: {text[:500]}"
+                        print(f"[官方适配] ❌ 群聊预上传失败: url={preupload_url} status={resp.status} "
+                              f"timeout=({_timeout_desc}) 响应体={text[:2000]!r}{_suffix}")
                         raise RuntimeError(_last_err)
                     data = await resp.json()
                     upload_id = data.get("upload_id")
                     parts = data.get("parts", [])
                     block_size = data.get("block_size")
                     if not upload_id or not parts:
-                        _last_err = "预上传返回空 upload_id/parts"
-                        print(f"[官方适配] ❌ {_last_err}{_suffix}")
+                        _last_err = f"预上传返回空 upload_id/parts: {data}"
+                        print(f"[官方适配] ❌ {_last_err} url={preupload_url}{_suffix}")
                         raise RuntimeError(_last_err)
                     presigned_url = parts[0].get("presigned_url")
                     part_index = parts[0].get("index", 1)
                     print(f"[官方适配] ✅ 群聊预上传成功，upload_id: {upload_id}{_suffix}")
 
+                _step, _step_url = "分片PUT", str(presigned_url or "").split("?", 1)[0]
+                print(f"[官方适配] 📤 群聊图片分片PUT: PUT {_step_url} size={len(image_data)} timeout=({_timeout_desc}){_suffix}")
                 async with session.put(presigned_url, data=image_data,
                                        headers={"Content-Type": "application/octet-stream"},
-                                       timeout=60) as put_resp:
+                                       timeout=_timeout) as put_resp:
                     if put_resp.status not in [200, 204]:
                         text = await put_resp.text()
-                        _last_err = f"内容上传 HTTP {put_resp.status}: {text[:200]}"
-                        print(f"[官方适配] ❌ 群聊上传文件内容失败: {_last_err}{_suffix}")
+                        _last_err = f"内容上传 HTTP {put_resp.status} {getattr(put_resp, 'reason', '') or ''}: {text[:500]}"
+                        print(f"[官方适配] ❌ 群聊上传文件内容失败: url={_step_url} status={put_resp.status} "
+                              f"timeout=({_timeout_desc}) 响应体={text[:2000]!r}{_suffix}")
                         raise RuntimeError(_last_err)
                     etag = put_resp.headers.get('ETag', '').strip('"')
                     print(f"[官方适配] ✅ 群聊文件内容上传成功, ETag: {etag}{_suffix}")
@@ -17481,16 +17502,20 @@ async def upload_image_official_group(group_openid: str, image_data: bytes, file
                     "block_size": block_size,
                     "md5": file_md5,
                 }
+                _step, _step_url = "分片确认", part_finish_url
                 try:
                     async with session.post(part_finish_url, json=part_finish_payload,
-                                            headers=headers, timeout=15) as pf_resp:
+                                            headers=headers, timeout=_timeout) as pf_resp:
                         if pf_resp.status != 200:
                             text = await pf_resp.text()
-                            print(f"[官方适配] ❌ 群聊分片完成确认失败: {pf_resp.status} - {text[:200]}{_suffix}")
+                            print(f"[官方适配] ❌ 群聊分片完成确认失败: url={part_finish_url} status={pf_resp.status} "
+                                  f"timeout=({_timeout_desc}) 响应体={text[:2000]!r}{_suffix}")
                         else:
                             print(f"[官方适配] ✅ 群聊分片完成确认成功{_suffix}")
                 except Exception as _e_pf:
-                    print(f"[官方适配] ⚠️ 分片确认异常（继续合并）: {_e_pf}{_suffix}")
+                    print(f"[官方适配] ⚠️ 分片确认异常（继续合并）: url={part_finish_url} timeout=({_timeout_desc}) "
+                          f"{type(_e_pf).__name__}: {_e_pf}{_suffix}")
+                    print(_traceback.format_exc())
 
                 print(f"[官方适配] ⏳ 等待服务端处理{_suffix}...")
                 await asyncio.sleep(2)
@@ -17502,12 +17527,15 @@ async def upload_image_official_group(group_openid: str, image_data: bytes, file
                     "srv_send_msg": False,
                     "file_name": filename,
                 }
+                _step, _step_url = "合并", finalize_url
+                print(f"[官方适配] 📤 群聊图片合并上传: POST {finalize_url} timeout=({_timeout_desc}){_suffix}")
                 async with session.post(finalize_url, json=finalize_payload,
-                                        headers=headers, timeout=15) as finalize_resp:
+                                        headers=headers, timeout=_timeout) as finalize_resp:
                     if finalize_resp.status != 200:
                         text = await finalize_resp.text()
-                        _last_err = f"合并 HTTP {finalize_resp.status}: {text[:200]}"
-                        print(f"[官方适配] ❌ 群聊合并上传失败: {_last_err}{_suffix}")
+                        _last_err = f"合并 HTTP {finalize_resp.status} {getattr(finalize_resp, 'reason', '') or ''}: {text[:500]}"
+                        print(f"[官方适配] ❌ 群聊合并上传失败: url={finalize_url} status={finalize_resp.status} "
+                              f"timeout=({_timeout_desc}) 响应体={text[:2000]!r}{_suffix}")
                         raise RuntimeError(_last_err)
                     data = await finalize_resp.json()
                     file_info = data.get("file_info")
@@ -17516,22 +17544,26 @@ async def upload_image_official_group(group_openid: str, image_data: bytes, file
                         return file_info
                     else:
                         _last_err = f"未获取到 file_info: {data}"
-                        print(f"[官方适配] ❌ 群聊{_last_err}{_suffix}")
+                        print(f"[官方适配] ❌ 群聊{_last_err} url={finalize_url}{_suffix}")
                         raise RuntimeError(_last_err)
         except (asyncio.TimeoutError, TimeoutError) as _te:
-            _last_err = f"超时({type(_te).__name__})"
-            print(f"[官方适配] ⏱️ 群聊图片上传超时{_suffix}: {_last_err}")
+            _last_err = f"群聊图片上传[{_step}]超时({_timeout_desc}, url={_step_url})"
+            print(f"[官方适配] ⏱️ {_last_err}: {type(_te).__name__}: {_te!r}{_suffix}")
+            print(_traceback.format_exc())
         except aiohttp.ClientError as _ce:
-            _last_err = f"网络错误({type(_ce).__name__}: {_ce})"
-            print(f"[官方适配] ❌ 群聊图片上传网络错误{_suffix}: {_last_err}")
+            _last_err = f"群聊图片上传[{_step}]网络错误(url={_step_url}, {_timeout_desc}): {type(_ce).__name__}: {_ce}"
+            print(f"[官方适配] ❌ {_last_err}{_suffix}")
+            print(_traceback.format_exc())
         except Exception as _e:
-            _last_err = f"异常({type(_e).__name__}: {_e})"
-            print(f"[官方适配] ❌ 群聊图片上传异常{_suffix}: {_last_err}")
+            _last_err = f"群聊图片上传[{_step}]失败(url={_step_url}, {_timeout_desc}): {type(_e).__name__}: {_e}"
+            print(f"[官方适配] ❌ {_last_err}{_suffix}")
+            print(_traceback.format_exc())
         # 未成功：等待 2 秒后重试（最后一次不等待）
         if _try < _max_tries:
             await asyncio.sleep(2)
 
-    print(f"[官方适配] ❌ 群聊图片上传最终失败（{_max_tries}次均未成功），最后错误: {_last_err}")
+    LAST_IMAGE_UPLOAD_ERROR = _last_err or "未知原因"
+    print(f"[官方适配] ❌ 群聊图片上传最终失败（{_max_tries}次均未成功），最后错误: {LAST_IMAGE_UPLOAD_ERROR}")
     return None
 
 
@@ -18872,7 +18904,7 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
         
         if not os.path.exists(filepath):
             print(f"[官方适配] ❌ 图片不存在: {filepath}")
-            return False
+            return (False, f"图片文件不存在: {filepath}", _最终发送文本, _气囊拦截)
         
         try:
             with open(filepath, 'rb') as f:
@@ -18880,14 +18912,17 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
             filename = os.path.basename(filepath)
             print(f"[官方适配] 📤 图片大小: {len(image_data)} bytes")
         except Exception as e:
-            print(f"[官方适配] ❌ 读取图片失败: {e}")
-            return False
+            import traceback as _tb_img_read
+            print(f"[官方适配] ❌ 读取图片失败: {type(e).__name__}: {e}")
+            print(_tb_img_read.format_exc())
+            return (False, f"读取图片失败: {type(e).__name__}: {e}", _最终发送文本, _气囊拦截)
         
         if group_openid:
             file_info = await upload_image_official_group(group_openid, image_data, filename)
             if not file_info:
-                print("[官方适配] ❌ 图片上传失败")
-                return False
+                _up_err = str(globals().get("LAST_IMAGE_UPLOAD_ERROR") or "未知原因")
+                print(f"[官方适配] ❌ 图片上传失败: {_up_err}")
+                return (False, f"图片上传失败：{_up_err}", _最终发送文本, _气囊拦截)
             
             url = f"https://api.bot.qq.com/v2/groups/{group_openid}/messages"
             payload = {
@@ -18961,15 +18996,16 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
         else:
             return False
         
-        # ===== 发送请求：3 次重试 + 超时（10s/次 → 重试放宽到 20s），绝不卡死 =====
+        # ===== 发送请求：3 次重试 + 超时（首次 20s → 重试放宽到 30s），绝不卡死 =====
         # 说明：图片消息体较大，官方接口偶发 10s 超时；单次失败不代表发不出去，必须重试。
         import asyncio as _asio_img
+        import traceback as _tb_img_send
         _last_err = ""
         _img_max_tries = 1 if no_retry else 3   # 网页人工图片不自动重试
         for _try in range(1, _img_max_tries + 1):
             try:
-                # 首次 10s；重试时放宽到 20s，给大图留足上传时间
-                _to = 10 if _try == 1 else 20
+                # 首次 20s；重试时放宽到 30s，给大图留足上传时间
+                _to = 20 if _try == 1 else 30
                 async with aiohttp.ClientSession() as session:
                     async with session.post(url, json=payload, headers=headers,
                                             timeout=aiohttp.ClientTimeout(total=_to, connect=10)) as resp:
@@ -18985,21 +19021,29 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
                         # 去重/过期/无权限等确定性错误 → 不重试；同时透传官方错误码/原因
                         if any(k in _last_err for k in ("40054005", "40034005", "40034024",
                                                         "40034105", "40034128", "40034026")):
-                            print(f"[官方适配] 🚫 发送图片不可重试错误: {_last_err}")
+                            print(f"[官方适配] 🚫 发送图片不可重试错误: url={url} status={resp.status} "
+                                  f"timeout={_to}s 响应体={resp_body[:2000]!r}")
                             return (False, _提取官方错误(resp_body, resp.status), _最终发送文本, _气囊拦截)
-                        print(f"[官方适配] ⚠️ 发送图片失败(第{_try}次): {_last_err}")
-            except _asio_img.TimeoutError:
+                        print(f"[官方适配] ⚠️ 发送图片失败(第{_try}次): url={url} status={resp.status} "
+                              f"timeout={_to}s 响应体={resp_body[:2000]!r}")
+            except _asio_img.TimeoutError as _te_img:
                 _last_err = f"Timeout({_to}s)"
-                print(f"[官方适配] ⏱️ 发送图片超时（{_to}s，第{_try}次），url={url}")
+                print(f"[官方适配] ⏱️ 发送图片超时（{_to}s，第{_try}次），url={url}，"
+                      f"异常: {type(_te_img).__name__}: {_te_img!r}")
+                print(_tb_img_send.format_exc())
             except aiohttp.ClientError as ce:
                 _last_err = f"{type(ce).__name__}: {ce}"
-                print(f"[官方适配] ❌ 发送图片网络错误(第{_try}次): {_last_err}")
+                print(f"[官方适配] ❌ 发送图片网络错误(第{_try}次): url={url} timeout={_to}s "
+                      f"{type(ce).__name__}: {ce}")
+                print(_tb_img_send.format_exc())
             except Exception as e:
                 _last_err = f"{type(e).__name__}: {e}"
-                print(f"[官方适配] ❌ 发送图片异常(第{_try}次): {_last_err}")
+                print(f"[官方适配] ❌ 发送图片异常(第{_try}次): url={url} timeout={_to}s "
+                      f"{type(e).__name__}: {e}")
+                print(_tb_img_send.format_exc())
             if _try < _img_max_tries and not no_retry:
                 await _asio_img.sleep(_try)  # 1s → 2s 退避
-        print(f"[官方适配] ❌ 发送图片最终失败（{'不重试' if no_retry else '已重试3次'}）: {_last_err}")
+        print(f"[官方适配] ❌ 发送图片最终失败（{'不重试' if no_retry else '已重试3次'}）: {_last_err} url={url}")
         return (False, _last_err, _最终发送文本, _气囊拦截)
     
     # ============================================================

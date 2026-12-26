@@ -62,6 +62,9 @@ def _get_web_port():
 PORT = _get_web_port()
 MAX_MESSAGES = 2000         # 缓存上限（内存+日志历史，最多约 2000 条）
 LOG_HISTORY_LINES = 500     # 启动时从 group_messages.log 恢复的历史条数
+MAX_JSON_BODY_BYTES = 1 << 20          # 普通接口请求体上限 1MB
+MAX_IMAGE_BODY_BYTES = 40 << 20        # 图片接口请求体上限 40MB（20MB 原图 base64 后约 27MB）
+QQ_IMAGE_MAX_BYTES = 20 * 1024 * 1024  # QQ 官方富媒体图片(file_type=1)软限制 20MB
 SALT_BYTES = 16
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "logs", "group_messages.log")
@@ -1590,6 +1593,29 @@ async def do_send(group_id_or_openid: str, text: str, at_openids=None):
     return _ok, (_err or "发送成功"), _meta
 
 
+def _detect_image_format(data: bytes) -> str:
+    """按文件头识别图片真实格式（PNG/JPEG/GIF/WEBP/BMP），不支持的返回 HEIC 等名称或空串。"""
+    try:
+        if data[:8] == b"\x89PNG\r\n\x1a\n":
+            return "PNG"
+        if data[:3] == b"\xff\xd8\xff":
+            return "JPEG"
+        if data[:6] in (b"GIF87a", b"GIF89a"):
+            return "GIF"
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return "WEBP"
+        if data[:2] == b"BM":
+            return "BMP"
+        if data[4:8] == b"ftyp" and data[8:12].lower() in (b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1"):
+            return "HEIC/HEIF"
+    except Exception:
+        pass
+    return ""
+
+
+_QQ_IMAGE_FORMATS = ("PNG", "JPEG", "GIF", "WEBP", "BMP")
+
+
 async def do_send_image(group_id_or_openid: str, image_dataurl: str, filename: str = "image.png",
                   at_openids=None):
     """发送粘贴/选择的图片：把 base64 图存为临时文件，走统一出口发送，成功后在网页中控台记录 type=image。
@@ -1612,10 +1638,25 @@ async def do_send_image(group_id_or_openid: str, image_dataurl: str, filename: s
     _fname = str(filename or "image.png").strip() or "image.png"
     try:
         _data = _b64.b64decode(image_dataurl.split(",", 1)[1] if "," in image_dataurl else image_dataurl)
-    except Exception:
-        return False, "图片数据解码失败", {}
+    except Exception as _de:
+        print(f"[中控台] ❌ 图片 base64 解码失败: {type(_de).__name__}: {_de} file={_fname}")
+        return False, f"图片数据解码失败（{type(_de).__name__}: {_de}）", {}
     if not _data:
         return False, "图片数据为空", {}
+    # 官方富媒体图片(file_type=1)只支持 png/jpg/gif/webp/bmp，软限制 20MB；超限要给出具体原因，不能笼统报网络错误。
+    _fmt = _detect_image_format(_data)
+    if _fmt not in _QQ_IMAGE_FORMATS:
+        if _fmt == "HEIC/HEIF":
+            _fmt_msg = "不支持的图片格式 HEIC/HEIF（iPhone 原图常见），请转为 JPG/PNG 后重试"
+        else:
+            _fmt_msg = f"不支持的图片格式（文件头 {_data[:8].hex()}）；QQ 官方仅支持 PNG/JPG/GIF/WEBP/BMP"
+        print(f"[中控台] ❌ 图片格式校验失败: {_fmt_msg} file={_fname} size={len(_data)}")
+        return False, _fmt_msg, {}
+    if len(_data) > QQ_IMAGE_MAX_BYTES:
+        _size_msg = (f"图片过大：{len(_data) / 1024.0 / 1024.0:.1f} MB，"
+                     f"QQ 官方图片上传上限为 {QQ_IMAGE_MAX_BYTES // (1024 * 1024)} MB，请压缩后重试")
+        print(f"[中控台] ❌ 图片大小校验失败: {_size_msg} file={_fname}")
+        return False, _size_msg, {}
     _dir = "data/temp_images"
     _os.makedirs(_dir, exist_ok=True)
     _tmp = _os.path.join(_dir, f"webpaste_{int(time.time())}_{len(_data)}_{_fname.replace(' ', '_')}")
@@ -1634,11 +1675,18 @@ async def do_send_image(group_id_or_openid: str, image_dataurl: str, filename: s
             _ao = str(_a or "").strip()
             if _ao:
                 _ats.append(_ao)
-    from inspect import signature
-    _r = _send_fn(f"[CQ:image,file=file:///{_tmp}]", group_openid=goid,
-                  **({"at_openids": _ats} if "at_openids" in signature(_send_fn).parameters else {}))
-    if inspect.isawaitable(_r):
-        _r = await _r
+    print(f"[中控台] 📤 发送图片: group_openid={goid} file={_fname} size={len(_data)} bytes format={_fmt} path={_tmp}")
+    try:
+        from inspect import signature
+        _r = _send_fn(f"[CQ:image,file=file:///{_tmp}]", group_openid=goid,
+                      **({"at_openids": _ats} if "at_openids" in signature(_send_fn).parameters else {}))
+        if inspect.isawaitable(_r):
+            _r = await _r
+    except Exception as _se:
+        import traceback as _tb
+        print(f"[中控台] ❌ 发送图片异常: group_openid={goid} file={_fname} size={len(_data)}: {type(_se).__name__}: {_se}")
+        print(_tb.format_exc())
+        return False, f"发送图片异常：{type(_se).__name__}: {_se}", {}
     _meta = {}
     if isinstance(_r, tuple):
         _ok, _err = (bool(_r[0]), _r[1]) if len(_r) >= 2 else (bool(_r[0]), "")
@@ -1651,6 +1699,10 @@ async def do_send_image(group_id_or_openid: str, image_dataurl: str, filename: s
     _err = str(_err or "")
     if not _ok and ("发送超时" in _err or "Timed out" in _err):
         _meta = {"timed_out": True, "sent": False}
+    if not _ok:
+        print(f"[中控台] ❌ 图片发送失败: group_openid={goid} file={_fname} size={len(_data)} 原因={_err or '发送失败'}")
+    else:
+        print(f"[中控台] ✅ 图片发送成功: group_openid={goid} file={_fname} size={len(_data)}")
     return _ok, (_err or ("发送成功" if _ok else "发送失败")), _meta
 
 
@@ -1678,10 +1730,29 @@ class Handler(BaseHTTPRequestHandler):
         except (ConnectionAbortedError, ConnectionResetError):
             pass
 
-    def _read_body(self, size=1 << 20):
-        length = int(self.headers.get("Content-Length") or 0)
-        if length <= 0 or length > size:
+    def _read_body(self, size=MAX_JSON_BODY_BYTES):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            length = 0
+        if length <= 0:
             return {}
+        if length > size:
+            # 不能直接返回空 {} 就应答：请求体没读完，浏览器还在上传时连接就被关闭，
+            # fetch 只会抛 TypeError（前端显示“网络错误”），看不到这里的明确原因。
+            # 这里把请求体读完丢弃（有上限），让客户端能收到 413 JSON 提示。
+            self._body_too_large = length
+            left = length
+            try:
+                if length <= (256 << 20):
+                    while left > 0:
+                        chunk = self.rfile.read(min(left, 64 * 1024))
+                        if not chunk:
+                            break
+                        left -= len(chunk)
+            except Exception:
+                pass
+            return None
         raw = self.rfile.read(length)
         try:
             return json.loads(raw.decode("utf-8")) or {}
@@ -1948,7 +2019,16 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
         path = parsed.path
-        body = self._read_body()
+        self._body_too_large = 0
+        _body_limit = MAX_IMAGE_BODY_BYTES if path == "/api/send_image" else MAX_JSON_BODY_BYTES
+        body = self._read_body(_body_limit)
+        if body is None:
+            _got_mb = self._body_too_large / 1024.0 / 1024.0
+            _msg = (f"请求体过大（{_got_mb:.1f} MB），该接口上限 {_body_limit / 1024.0 / 1024.0:.0f} MB；"
+                    + ("图片本身不能超过 20 MB，请压缩后重试" if path == "/api/send_image" else "请精简请求内容"))
+            print(f"[中控台] ⚠️ 拒绝过大的 POST {path}: Content-Length={self._body_too_large} ({_got_mb:.1f} MB)，上限 {_body_limit} bytes")
+            self._send_json({"ok": False, "error": _msg}, 413)
+            return
 
         # ===== 认证接口（不要求登录）=====
         if path == "/api/auth/status":
