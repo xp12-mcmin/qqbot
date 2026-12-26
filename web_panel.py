@@ -1186,18 +1186,35 @@ def _store_message(onebot: dict, pending_only: bool = False):
             text = "".join(text_parts)
         # ===== 官方 attachments 精确分类（content_type: image/voice/video/file）=====
         # 语音用 voice_wav_url 播放 + asr_refer_text 文案，绝不当作图片；文件显示文件名/大小/下载链接
-        _atts_full = onebot.get("_attachments") or []
+        _atts_full = onebot.get("_attachments") or onebot.get("attachments") or []
         _atts_processed = False
         if isinstance(_atts_full, list) and _atts_full:
             _atts_processed = True
             for _att in _atts_full:
                 if not isinstance(_att, dict):
                     continue
-                _ct = str(_att.get("content_type") or "").lower()
+                _ct = str(_att.get("content_type") or _att.get("contentType") or "").lower()
+                _tp_att = str(_att.get("type") or "").lower()
+                _vsub = _att.get("video") if isinstance(_att.get("video"), dict) else {}
+                _vsub_url = str(_vsub.get("url") or "") if _vsub else ""
                 _url = str(_att.get("url") or "")
-                if "image" in _ct:
-                    if _url:
-                        images.append(_url)
+                # 视频：content_type 含 video，或 type=video，或带 video 子对象（url）
+                if "video" in _ct or _tp_att == "video" or _vsub_url:
+                    _vurl = _vsub_url or str(_att.get("url") or _att.get("video") or "")
+                    if not _vurl:
+                        _vurl = _url
+                    _vfile = str(_att.get("filename") or _att.get("file_name") or "")
+                    try:
+                        _vsize = int(_att.get("file_size") or _att.get("size") or 0)
+                    except Exception:
+                        _vsize = 0
+                    videos.append({"url": _vurl, "duration": 0, "size": _vsize, "file": _vfile})
+                    msg_type = "video"
+                elif "image" in _ct or _tp_att == "image" or isinstance(_att.get("image"), dict):
+                    _ius = _att.get("image") if isinstance(_att.get("image"), dict) else {}
+                    _iu = str((_ius.get("url") if _ius else "") or _url or "")
+                    if _iu:
+                        images.append(_iu)
                     msg_type = "image"
                 elif "voice" in _ct or "audio" in _ct:
                     _vsub = _att.get("voice") if isinstance(_att.get("voice"), dict) else {}
@@ -1214,13 +1231,6 @@ def _store_message(onebot: dict, pending_only: bool = False):
                         _asr = ""
                     voices.append({"url": _vu, "duration": int(_dur or 0), "asr": _asr})
                     msg_type = "voice"
-                elif "video" in _ct:
-                    _vurl = str(_att.get("video", {}).get("url") if isinstance(_att.get("video"), dict) else _att.get("video") or _url or "")
-                    if not _vurl:
-                        _vurl = _url
-                    _vfile = str(_att.get("filename") or _att.get("file_name") or "")
-                    videos.append({"url": _vurl, "duration": 0, "size": int(_att.get("file_size") or 0), "file": _vfile})
-                    msg_type = "video"
                 else:
                     # 其它统一按文件处理（file/未知）
                     _fname = str(_att.get("filename") or _att.get("file_name") or "附件")
@@ -1305,14 +1315,20 @@ def _store_message(onebot: dict, pending_only: bool = False):
             text = _re_clean.sub(r"\[CQ:[^\]]*\]", "", text)
             text = _re_clean.sub(r"file:///\S+", "", text)
             text = _re_clean.sub(r"[ \t]{2,}", " ", text).strip()
-        # 图片附件：_attachment_image_urls 是明确的图片 url；语音消息不把附件当图片渲染
+        # 图片附件：_attachment_image_urls 是明确的图片 url；语音/视频消息不把附件当图片渲染
         # 若已从 _attachments 精确分类则不再重复追加（避免图片双渲染）
         _att_only_img = [] if _atts_processed else (onebot.get("_attachment_image_urls") or [])
-        if not _atts_processed and msg_type != "voice" and not _att_only_img:
+        if not _atts_processed and msg_type not in ("voice", "video") and not _att_only_img:
             _att_only_img = onebot.get("attachments") or []
         if isinstance(_att_only_img, list):
             for a in _att_only_img:
                 if isinstance(a, dict):
+                    # 鉴定：视频/语音/文件类附件绝不能塞进 images（否则前端当图片渲染→裂图）
+                    _ct2 = str(a.get("content_type") or a.get("contentType") or "").lower()
+                    _tp2 = str(a.get("type") or "").lower()
+                    if ("video" in _ct2) or _tp2 == "video" or ("audio" in _ct2) or ("voice" in _ct2) or _tp2 == "voice" \
+                            or str(a.get("content_type") or "").lower().startswith("file") or _tp2 == "file":
+                        continue
                     u = a.get("url")
                     if u:
                         images.append(u)
@@ -1906,7 +1922,11 @@ def _write_recalled_result(msg_id, by=""):
                     "at": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "by": str(by or "web_admin"),
                 }
-            _persist_recalled_file()
+        # 注意：必须在释放 _recalled_lock 之后再写文件！
+        # _persist_recalled_file 内部会再次获取 _recalled_lock，
+        # 而它是不可重入的 threading.Lock —— 在上面持锁时调用会自我死锁，
+        # 导致撤回成功后写文件永久卡住（机器人撤回失效/界面一直"撤回中"）。
+        _persist_recalled_file()
     except Exception as exc:
         print(f"[中控台] ⚠️ 已撤回状态持久化失败: {exc}")
 
@@ -3010,6 +3030,20 @@ class Handler(BaseHTTPRequestHandler):
             if not _fname:
                 _base = url.split("?")[0].split("/")[-1]
                 _fname = _base or "download.bin"
+            # 文件名没有扩展名时，先从 URL 路径（去掉查询串）里找扩展名；找不到再按响应 Content-Type 推断。
+            # 否则浏览器保存下来的会是没后缀名的文件（双击打不开）。
+            def _guess_ext_from_url(u):
+                try:
+                    _path = urllib.parse.urlparse(u).path or ""
+                    _base2 = os.path.basename(_path)
+                    _e = os.path.splitext(_base2)[1]
+                    return _e if (len(_e) >= 2 and len(_e) <= 8 and _e[1:].isalnum()) else ""
+                except Exception:
+                    return ""
+            if not os.path.splitext(_fname)[1]:
+                _guessed = _guess_ext_from_url(url)
+                if _guessed:
+                    _fname = _fname + _guessed
             # 安全文件名：去路径分隔/控制字符
             _safe = "".join(c for c in _fname if c not in '\\/:*?"<>|' and ord(c) >= 32).strip() or "download.bin"
             _ext = os.path.splitext(_safe)[1].lower()
@@ -3024,6 +3058,29 @@ class Handler(BaseHTTPRequestHandler):
             _req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
             with urllib.request.urlopen(_req, timeout=30) as _resp:
                 _data = _resp.read()
+                _resp_ct = str(_resp.headers.get("Content-Type") or "")
+                # 仍无扩展名 → 按 Content-Type 补
+                if not os.path.splitext(_safe)[1]:
+                    _ct_l = _resp_ct.split(";")[0].strip().lower()
+                    _ext2 = {
+                        "video/mp4": ".mp4", "video/quicktime": ".mov", "video/webm": ".webm",
+                        "video/x-msvideo": ".avi", "video/x-matroska": ".mkv",
+                        "audio/mpeg": ".mp3", "audio/mp4": ".m4a", "audio/wav": ".wav", "audio/ogg": ".ogg",
+                        "image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp",
+                        "application/pdf": ".pdf", "application/zip": ".zip",
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+                        "application/msword": ".doc",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+                        "text/plain": ".txt",
+                    }.get(_ct_l, "")
+                    if _ext2:
+                        _safe = _safe + _ext2
+                        _ext = _ext2
+                        _ct = {"video/mp4": "video/mp4", "video/quicktime": "video/quicktime",
+                               "video/webm": "video/webm", "video/x-msvideo": "video/x-msvideo",
+                               "video/x-matroska": "video/x-matroska", "audio/mpeg": "audio/mpeg",
+                               "audio/mp4": "audio/mp4", "audio/wav": "audio/wav", "audio/ogg": "audio/ogg",
+                               }.get(_ct_l, _ct)
             _enc = urllib.parse.quote(_safe)
             self.send_response(200)
             self.send_header("Content-Type", _ct)
@@ -4776,7 +4833,10 @@ function renderMsg(m){
         var fname=f.filename||f.name||'附件';
         var label='📎 [文件] '+fname+(f.size?(' ('+fmtSize(f.size)+')'):'');
         var furl=f.url||'';
-        if(furl.indexOf('http://')===0||furl.indexOf('https://')===0||furl.indexOf('/api/')===0||furl.indexOf('data:')===0){ label='<a class="vid-link" href="'+esc(furl)+'" target="_blank" rel="noopener" download="'+esc(fname)+'">'+label+' ⬇ 下载</a>'; }
+        // 下载统一走 /api/download 代理：响应头带 Content-Disposition（含原文件名+扩展名），
+        // 否则直接指向原始 URL 时浏览器按 URL 尾段命名，常常没有后缀名。
+        if(furl.indexOf('http://')===0||furl.indexOf('https://')===0){ label='<a class="vid-link" href="'+esc(downloadSrc(furl,fname))+'" rel="noopener">'+label+' ⬇ 下载</a>'; }
+        else if(furl.indexOf('/api/')===0||furl.indexOf('data:')===0){ label='<a class="vid-link" href="'+esc(furl)+'" target="_blank" rel="noopener" download="'+esc(fname)+'">'+label+' ⬇ 下载</a>'; }
         return '<div class="file-item" data-file-type="file">'+label+'</div>';
       }).join('');
       mediaHtml+='<div class="fwd-atts">'+(fs||'<div class="file-item" data-file-type="file">📎 [文件] 文件</div>')+'</div>';

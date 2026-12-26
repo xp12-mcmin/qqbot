@@ -15599,7 +15599,7 @@ class MessageHandler:
         ]
         if is_admin:
             _cats.extend(["管理员命令", "其他功能"])
-        _cats.extend(["B站视频", "B站自动解析", "AI性格培养"])
+        _cats.extend(["B站视频", "B站自动解析", "网站", "AI性格培养"])
 
         _行 = ["📌 云朵 机器人帮助菜单", ""]
         # 每行两项
@@ -16047,6 +16047,32 @@ class MessageHandler:
                     ("💡 提示", "仅发送「!b站解析」即显示本菜单"),
                 ]
                 img = generator.create_help_page("B站自动解析", "【📺 B站自动解析】", commands, is_admin)
+                filepath = generator.save_to_temp(img)
+                if filepath:
+                    result = await self._send_help_image_async(message_type, user_id, group_id, filepath)
+                    if result:
+                        return result
+                    return None
+                return self._get_text_help(message_type, user_id, group_id)
+
+            # ========== 网站 / 五子棋网页 ==========
+            if category_str in ["网站", "五子棋", "网页"]:
+                commands = [
+                    ("--- 查询命令 ---", ""),
+                    ("/网站", "查询当前五子棋网页链接"),
+                    ("!网站", "同上（兼容写法）"),
+                    ("", ""),
+                    ("--- 说明 ---", ""),
+                    ("🔗 返回内容", "内网链接 + 公网隧道链接（若已获取）"),
+                    ("🔒 权限", "群内任何人可用，只能查询"),
+                    ("🚫 限制", "不能开启/关闭服务，也不能重置访问令牌"),
+                    ("📌 未开启时", "直接回复「此功能未开启」"),
+                    ("", ""),
+                    ("--- 管理说明 ---", ""),
+                    ("服务启停", "请到网页中控台操作（仅 web-admin 登录态）"),
+                    ("⚠️ 提示", "Quick Tunnel / localhost.run 国内 DNS 可能不稳定"),
+                ]
+                img = generator.create_help_page("网站", "【♟️ 五子棋网页】", commands, is_admin)
                 filepath = generator.save_to_temp(img)
                 if filepath:
                     result = await self._send_help_image_async(message_type, user_id, group_id, filepath)

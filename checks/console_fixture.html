@@ -1223,7 +1223,10 @@ function renderMsg(m){
         var fname=f.filename||f.name||'附件';
         var label='📎 [文件] '+fname+(f.size?(' ('+fmtSize(f.size)+')'):'');
         var furl=f.url||'';
-        if(furl.indexOf('http://')===0||furl.indexOf('https://')===0||furl.indexOf('/api/')===0||furl.indexOf('data:')===0){ label='<a class="vid-link" href="'+esc(furl)+'" target="_blank" rel="noopener" download="'+esc(fname)+'">'+label+' ⬇ 下载</a>'; }
+        // 下载统一走 /api/download 代理：响应头带 Content-Disposition（含原文件名+扩展名），
+        // 否则直接指向原始 URL 时浏览器按 URL 尾段命名，常常没有后缀名。
+        if(furl.indexOf('http://')===0||furl.indexOf('https://')===0){ label='<a class="vid-link" href="'+esc(downloadSrc(furl,fname))+'" rel="noopener">'+label+' ⬇ 下载</a>'; }
+        else if(furl.indexOf('/api/')===0||furl.indexOf('data:')===0){ label='<a class="vid-link" href="'+esc(furl)+'" target="_blank" rel="noopener" download="'+esc(fname)+'">'+label+' ⬇ 下载</a>'; }
         return '<div class="file-item" data-file-type="file">'+label+'</div>';
       }).join('');
       mediaHtml+='<div class="fwd-atts">'+(fs||'<div class="file-item" data-file-type="file">📎 [文件] 文件</div>')+'</div>';
