@@ -320,12 +320,138 @@ async def test_http_images_array_with_text():
         _temp_cleanup(before)
 
 
+async def test_images_only_markdown_not_skipped_as_empty():
+    """2 张图、无文字：正文去掉 CQ 码后为空，但 markdown.content 有图片引用，不能走“消息为空，跳过发送”。"""
+    reset()
+    wire()
+    state = {}
+    before = _temp_snapshot()
+    upload, upload_calls = make_upload()
+    imgs = [{'image': base.png_dataurl(1000 + i), 'filename': 'p%d.png' % i} for i in range(2)]
+    buf = io.StringIO()
+    with patch.object(adapter, 'upload_media_image', upload), \
+            patch.object(panel, 'persist_bot_message', fake_persist), \
+            patch.object(asyncio, 'sleep', base.nosleep):
+        async with base.fake_http(make_handler(state)) as calls:
+            with redirect_stdout(buf):
+                ok, err, meta = await panel.do_send_images(A, imgs, text='')
+    assert ok is True and err == '发送成功', (ok, err, meta)
+    assert meta['mode'] == 'markdown' and meta['text_sent'] is True, meta
+    payloads = state.get('message_payloads') or []
+    assert len(payloads) == 1 and payloads[0].get('msg_type') == 2 and payloads[0].get('msg_seq') == 1, payloads
+    md = payloads[0]['markdown']['content']
+    assert md.count('qqbot-media://') == 2, md
+    log = buf.getvalue()
+    assert '消息为空' not in log, log[-1200:]
+    assert '单条 Markdown 图文发送成功' in log
+    msgs = bot_msgs()
+    assert len(msgs) == 1 and msgs[0].get('msg_id') == 'ROBOT_BATCH_MSG_1', msgs
+    assert len(msgs[0].get('images') or []) == 2, msgs[0].get('images')
+    assert not any(str(m.get('msg_id', '')).startswith('local_') for m in msgs)
+    _temp_cleanup(before)
+    print('PASS 2 images with no text -> NOT skipped as empty; one msg_type=2 Markdown sent, real msgid recorded')
+
+
+async def test_two_images_with_text_success():
+    """需求场景：2 张图 + 文字 -> 一条 Markdown，网页记录非空真实 msgid。"""
+    reset()
+    wire()
+    state = {}
+    before = _temp_snapshot()
+    upload, upload_calls = make_upload()
+    imgs = [{'image': base.png_dataurl(1000 + i), 'filename': 'p%d.png' % i} for i in range(2)]
+    TEXT = '看看这两张图 **重点**'
+    buf = io.StringIO()
+    with patch.object(adapter, 'upload_media_image', upload), \
+            patch.object(panel, 'persist_bot_message', fake_persist), \
+            patch.object(asyncio, 'sleep', base.nosleep):
+        async with base.fake_http(make_handler(state)) as calls:
+            with redirect_stdout(buf):
+                ok, err, meta = await panel.do_send_images(A, imgs, text=TEXT)
+    assert ok is True and err == '发送成功', (ok, err, meta)
+    payloads = state['message_payloads']
+    assert len(payloads) == 1 and payloads[0]['msg_type'] == 2 and payloads[0]['msg_seq'] == 1
+    md = payloads[0]['markdown']['content']
+    assert md.count('qqbot-media://') == 2 and TEXT in md, md
+    msgs = bot_msgs()
+    assert len(msgs) == 1, msgs
+    assert msgs[0].get('msg_id') == 'ROBOT_BATCH_MSG_1' and msgs[0].get('msg_id'), msgs[0]
+    assert len(msgs[0].get('images') or []) == 2
+    _temp_cleanup(before)
+    print('PASS 2 images + text -> ONE Markdown message; web record has non-empty real msgid and 2 images')
+
+
+async def test_http_200_without_msgid_is_failure():
+    """官方 HTTP 200 但没返回 msgid：不能当成功，不能写中控台缓存（含 local_ 假 id / 残缺 CQ 文本）。"""
+    reset()
+    wire()
+    state = {}
+    before = _temp_snapshot()
+    upload, upload_calls = make_upload()
+    imgs = [{'image': base.png_dataurl(1000 + i), 'filename': 'p%d.png' % i} for i in range(2)]
+    buf = io.StringIO()
+
+    def handler(method, url, kw):
+        payload = kw.get('json') or {}
+        if url.endswith('/upload_prepare'):
+            state['pre'] = state.get('pre', 0) + 1
+            return base.Resp(200, {'upload_id': 'UP%d' % state['pre'], 'block_size': 1024,
+                                   'parts': [{'presigned_url': 'https://cos.example.com/put?sign=x', 'index': 1}]})
+        if url.startswith('https://cos.example.com/put'):
+            return base.Resp(200, text='', headers={'ETag': '"etag"'})
+        if url.endswith('/upload_part_finish'):
+            return base.Resp(200, {'code': 0})
+        if url.endswith('/files'):
+            return base.Resp(200, {'file_info': 'FILE_INFO_NOID'})
+        if url.endswith('/messages'):
+            state.setdefault('payloads', []).append(payload)
+            # 模拟官方 200 但回执没有 id
+            return base.Resp(200, {'code': 0, 'message': 'ok'})
+        raise AssertionError(url)
+
+    with patch.object(adapter, 'upload_media_image', upload), \
+            patch.object(panel, 'persist_bot_message', fake_persist), \
+            patch.object(asyncio, 'sleep', base.nosleep):
+        async with base.fake_http(handler) as calls:
+            with redirect_stdout(buf):
+                ok, err, meta = await panel.do_send_images(A, imgs, text='文字')
+    assert ok is False, (ok, err, meta)
+    assert meta['text_sent'] is False, meta
+    assert [r['ok'] for r in meta['results']] == [False, False], meta['results']
+    assert all('msgid' in (r.get('error') or '') for r in meta['results']), meta['results']
+    assert err.startswith('已发送 0 张，2 张失败：') and 'msgid' in err, err
+    assert bot_msgs() == [], 'must not cache a failed send: %r' % (bot_msgs(),)
+    log = buf.getvalue()
+    assert '缺真实 msgid' in log, log[-1500:]
+    assert '✅ 单条 Markdown 图文发送成功' not in log and '单条 Markdown 图文发送成功' not in log, log[-1500:]
+    assert '消息为空' not in log
+    # 没有写缓存，也就不可能有 local_ 假 msgid 或残缺的 [CQ:image,file=file: 文本
+    assert '[中控台] 💾 缓存消息' not in log, log[-1500:]
+    _temp_cleanup(before)
+    print('PASS HTTP 200 without msgid -> all marked failed, nothing cached, no false success')
+
+
+async def test_adapter_empty_message_is_failure():
+    reset()
+    G['LAST_SEND_ERROR'] = ''
+    # 无 markdown 且正文为空 -> 适配层返回失败（不是 True），上层拿到 False + 原因
+    ok = await G['send_message_official']('', group_openid=A, bypass_check=True, no_retry=True)
+    assert ok is False and '消息为空' in G['LAST_SEND_ERROR'], (ok, G['LAST_SEND_ERROR'])
+    ok = await G['send_message_official']('hi', group_openid=A, bypass_check=True, no_retry=True, markdown='')
+    assert ok is False and 'Markdown 内容为空' in G['LAST_SEND_ERROR'], (ok, G['LAST_SEND_ERROR'])
+    print('PASS adapter empty message / empty Markdown returns failure (not True)')
+
+
 async def main():
     await test_single_markdown_all_success()
     await test_fallback_when_multi_markdown_rejected()
     await test_partial_upload_fallback()
     await test_invalid_image_kept_as_only_failure()
     await test_http_images_array_with_text()
+    await test_images_only_markdown_not_skipped_as_empty()
+    await test_two_images_with_text_success()
+    await test_http_200_without_msgid_is_failure()
+    await test_adapter_empty_message_is_failure()
     print('SEND IMAGE BATCH CHECKS PASSED')
 
 

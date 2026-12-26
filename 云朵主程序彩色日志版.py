@@ -19230,9 +19230,15 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
     clean_message = _re.sub(r'\[CQ:at,qq=([^\]]+)\]', _replace_at, message)
     clean_message = _re.sub(r'<@([^>]+)>', _replace_at, clean_message)
     clean_message = _re.sub(r'\[CQ:[^\]]+\]', '', clean_message).strip()
-    if not clean_message:
+    # markdown 图文消息的正文里可能只有 CQ 图片码（无文字）：clean_message 去掉 CQ 码后为空，
+    # 但 markdown.content 里有图片引用就不算空，不能在这里当成“消息为空”跳过。
+    _md_has_content = markdown is not None and bool(str(markdown).strip())
+    if not clean_message and not _md_has_content:
         print("[官方适配] ⚠️ 消息为空，跳过发送")
-        return True
+        return (False, "消息为空，跳过发送", _最终发送文本, _气囊拦截)
+    if group_openid and markdown is not None and not _md_has_content:
+        print("[官方适配] ⚠️ Markdown 内容为空，跳过发送")
+        return (False, "Markdown 内容为空，跳过发送", _最终发送文本, _气囊拦截)
     # 网页额外 @ 只追加正文中尚未出现的成员。
     _has_at = bool(_at_openids)
     _content_with_at = clean_message
@@ -19279,6 +19285,9 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
         # markdown 参数是 qqbot-media 图文（入群欢迎等）；正文中的旧 @ 标记也统一改新标签。
         _md_content = _re.sub(r'\[CQ:at,qq=([^\]]+)\]', _replace_at, str(markdown))
         _md_content = _re.sub(r'<@([^>]+)>', _replace_at, _md_content)
+        if not _md_content.strip():
+            print("[官方适配] ⚠️ Markdown 内容为空，跳过发送")
+            return (False, "Markdown 内容为空，跳过发送", _最终发送文本, _气囊拦截)
         # 中控台历史记录保留 CQ 图片（供本地缩略图）与新 @ 标签，不把 qqbot-media 临时链接当历史图。
         _md_history = _re.sub(r'\[CQ:at,qq=([^\]]+)\]', _replace_at, message)
         _md_history = _re.sub(r'<@([^>]+)>', _replace_at, _md_history)
@@ -19311,14 +19320,16 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
                 async with session.post(url, json=payload, headers=headers, timeout=_send_timeout) as resp:
                     resp_body = await resp.text()
                     if resp.status == 200:
+                        # 只有官方 HTTP 200 且带回真实消息 id 才能确认发送成功（否则上层会误记成功/写坏缓存）
+                        _sent_msg_id = _提取官方消息id(resp_body)
+                        if not _sent_msg_id:
+                            _noid_err = f"官方返回 HTTP 200 但缺真实 msgid，未确认发送成功: {resp_body[:200]}"
+                            print(f"[官方适配] ❌ {_noid_err} url={url}")
+                            return (False, _noid_err, _最终发送文本, _气囊拦截)
                         if _try > 1:
                             print(f"[官方适配] ✅ 文本发送成功（第{_try}次重试）")
                         else:
                             print("[官方适配] ✅ 文本消息发送成功")
-                        # 提取官方返回的消息 id，供机器人自己消息的撤回
-                        _sent_msg_id = _提取官方消息id(resp_body)
-                        if not _sent_msg_id:
-                            print(f"[官方适配] ⚠️ 发送成功但回执无 data.id，body 前200字: {resp_body[:200]!r}")
                         return (True, _sent_msg_id, _最终发送文本, _气囊拦截)
                     else:
                         print(f"[官方适配] ❌ 发送文本失败: HTTP {resp.status} - {resp_body[:300]}")
@@ -19373,6 +19384,12 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
         _ok_flag = bool(_ok)
         _sent_msg_id = ""
         _最终发送文本 = message or ""
+    # 群消息没有真实 msgid 就不能算发送成功：不写中控台缓存，避免出现 local_ 假 id / 残缺媒体记录。
+    if _ok_flag and group_openid and not _sent_msg_id:
+        _noid_err = "官方回执缺少真实 msgid，未记为发送成功"
+        print(f"[官方适配] ❌ {_noid_err}（group_openid={group_openid}）")
+        LAST_SEND_ERROR = _noid_err
+        return False
     if not _ok_flag and _error:
         LAST_SEND_ERROR = _error
         return _ok_flag

@@ -1893,9 +1893,14 @@ async def do_send_images(group_id_or_openid: str, images, at_openids=None, text:
             _md_history = " ".join(f"[CQ:image,file=file:///{p['tmp']}]" for p in _md_items)
             if _md_text:
                 _md_history += " " + _md_text
-            print(f"[中控台] 📤 发送单条 Markdown 图文: group_openid={_goid} 图片={len(_md_items)}张 "
-                  f"文字={'有' if _md_text else '无'} msg_type=2 msg_seq=1")
-            _ok, _err, _meta = await _invoke_web_send(_md_history, _goid, official_msg_seq=1, markdown=_md_content)
+            if not _md_content.strip():
+                # 图片引用 + 文本拼完必须非空才允许发（空 Markdown 不能当成功）
+                _ok, _err, _meta = False, "Markdown 内容为空，取消发送", {}
+                print(f"[中控台] ❌ {_err}（group_openid={_goid}，图片={len(_md_items)}张）")
+            else:
+                print(f"[中控台] 📤 发送单条 Markdown 图文: group_openid={_goid} 图片={len(_md_items)}张 "
+                      f"文字={'有' if _md_text else '无'} msg_type=2 msg_seq=1")
+                _ok, _err, _meta = await _invoke_web_send(_md_history, _goid, official_msg_seq=1, markdown=_md_content)
             if _ok:
                 _modes.append("markdown")
                 for _p in _md_items:
