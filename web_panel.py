@@ -727,6 +727,7 @@ def _parse_log_line(raw):
         sender = ""
         avatar = ""
         mentions, atts = [], []
+        quoted = {}
         is_bot = False
         intercepted = False
         # 用 key= 前缀识别各字段（兼容旧日志缺字段）
@@ -770,6 +771,16 @@ def _parse_log_line(raw):
                         atts = [a for a in _partials if isinstance(a, dict)]
                 except (ValueError, TypeError):
                     pass
+            elif _p.startswith("引用="):
+                # 引用消息：base64(JSON) 编码，避免正文里的 | 破坏日志结构
+                try:
+                    import base64 as _b64
+                    _dec = _b64.b64decode(_p[len("引用="):].strip()).decode("utf-8")
+                    _q = json.loads(_dec)
+                    if isinstance(_q, dict):
+                        quoted = _q
+                except Exception:
+                    quoted = {}
             else:
                 _content_parts.append(_p)
         content = "|".join(_content_parts)
@@ -893,6 +904,7 @@ def _parse_log_line(raw):
             "intercepted": intercepted,
             "is_bot": is_bot,
             "forwards": forwards,
+            "quoted": quoted,
             "mentions": mentions,
             "mentioned_openids": [m.get("member_openid") or m.get("openid") for m in mentions if m.get("member_openid") or m.get("openid")],
             "attachments": atts,
@@ -1263,7 +1275,7 @@ def _store_message(onebot: dict, pending_only: bool = False):
                     local_paths = [str(x) for x in _p if x][:6]
         if len(images) < len(local_paths) and len(images) == 1:
             images = local_paths[:6]
-        # ===== 合并转发：message_type=103 或 msg_elements 非空 → 展开内部消息，不当整段纯文本 =====
+        # ===== 合并转发：message_type=103 或 msg_elements 含 group_msg_elements → 展开内部消息 =====
         forwards = []
         _mt = onebot.get("_message_type")
         _me = onebot.get("_msg_elements") or []
@@ -1272,6 +1284,27 @@ def _store_message(onebot: dict, pending_only: bool = False):
             if forwards:
                 msg_type = "forward"
                 text = f"[合并转发] {len(forwards)} 条消息"[:2000]
+        # ===== 引用消息：message_type=103 / msg_elements / message_reference → 引用块数据 =====
+        # 与合并转发互斥：合并转发(forward)优先；纯引用消息用 quoted 渲染引用块。
+        _quoted = onebot.get("_quoted")
+        if not isinstance(_quoted, dict):
+            _quoted = {}
+        if not forwards and not _quoted:
+            try:
+                if (str(_mt) == "103" or (isinstance(_me, list) and _me)
+                        or onebot.get("message_reference") or onebot.get("_message_reference")):
+                    import official_bot_adapter as _oba_q
+                    _quoted = _oba_q._parse_quote_message({
+                        "message_type": _mt,
+                        "msg_elements": _me,
+                        "message_reference": onebot.get("message_reference") or onebot.get("_message_reference"),
+                        "message_scene": onebot.get("message_scene") or onebot.get("_message_scene"),
+                        "attachments": onebot.get("attachments"),
+                    })
+            except Exception:
+                _quoted = {}
+        if not isinstance(_quoted, dict):
+            _quoted = {}
         # 消息唯一ID：优先官方真实 msg_id（ROBOT1.0_...）；机器人发送无官方id → 生成合成唯一id供前端增量定位
         _seq_id = str(onebot.get("_official_msg_id") or onebot.get("message_id") or "")
         if not _seq_id:
@@ -1370,6 +1403,7 @@ def _store_message(onebot: dict, pending_only: bool = False):
             "recalled_by": _recalled_by,
             "intercepted": bool(onebot.get("_bot_intercepted") or False),
             "forwards": forwards,
+            "quoted": _quoted,
             "mentions": _official_mentions,
             "mentioned_openids": [m["member_openid"] for m in _official_mentions if m.get("member_openid")],
         }
@@ -3457,6 +3491,14 @@ body{background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,Segoe UI,M
 .fwd-atts{margin-top:4px;display:flex;flex-direction:column;gap:4px;font-size:11px}
 .fwd-att{color:var(--muted)}
 .fwd-img{max-width:180px;max-height:180px;border-radius:6px;border:1px solid var(--border);display:block;margin-top:4px}
+/* 引用块：主消息上方展示被引用原文/媒体 */
+.quote-block{margin:0 0 6px;padding:6px 8px;border-left:3px solid var(--accent);background:var(--card);border-radius:6px;font-size:12px;color:var(--muted);max-width:100%;word-break:break-word}
+.quote-head{color:var(--accent);font-size:11px;margin-bottom:3px;opacity:.9}
+.quote-text{color:var(--fg);white-space:pre-wrap;word-break:break-word}
+.quote-text.quote-empty{color:var(--muted);font-style:normal}
+.quote-atts{margin-top:4px;display:flex;flex-wrap:wrap;gap:4px}
+.quote-img{max-width:120px;max-height:120px;border-radius:6px;border:1px solid var(--border);display:block}
+.quote-chip{display:inline-block;padding:2px 6px;border:1px solid var(--border);border-radius:6px;font-size:11px;color:var(--muted)}
 /* 底部发送区 */
 .sendbar{display:flex;gap:10px;align-items:center;padding:12px 16px;border-top:1px solid var(--border);background:var(--card)}
 .sendbar input[type=text]{flex:1;min-width:160px;background:var(--bg);border:1px solid var(--border);color:var(--fg);padding:10px 12px;border-radius:8px;font-size:14px}
@@ -3843,6 +3885,7 @@ var openidNameMap={};   // member_openid -> 昵称（后端 _store_message 填�
 var imageUrlMap={};     // 图像URL -> 本地路径（后端 image_urls.json 恢复，供加载历史图片/头像）
 var openidAvatarMap={}; // member_openid -> 头像URL/本地路径（供历史消息头像渲染）
 var renderedMessageSig={}; // msg_id -> 可变的提及/撤回渲染指纹
+var messagesById={};      // msg_id -> 消息对象，供引用块按 ref_msg_idx/msgid 匹配原文
 // 从 /api/messages 返回的条目中同步昵称映射
 function applyMessageState(box, m){
   const el=box.querySelector('.msg[data-msgid="'+m.msg_id+'"]');
@@ -4055,6 +4098,11 @@ async function load(){
     return String(m.group_id||'')===String(requestedGroup);
   });
   syncOpenidNames(msgs);  // 同步 member_openid -> 昵称，供 @ 渲染
+  // 建立 msg_id -> 消息索引，供引用块按 ref_msg_idx/msgid 匹配本地历史原文
+  for(let _mi=0;_mi<msgs.length;_mi++){
+    if(msgs[_mi] && msgs[_mi].msg_id) messagesById[msgs[_mi].msg_id]=msgs[_mi];
+    if(msgs[_mi] && msgs[_mi].quoted && msgs[_mi].quoted.msg_idx) messagesById[msgs[_mi].quoted.msg_idx]=msgs[_mi];
+  }
   // 顶部当前群信息
   document.getElementById('curName').textContent=currentGroup;
   document.getElementById('curSub').textContent='群号 '+currentGroup+(currentGroupOpenid?(' · OpenID '+esc(currentGroupOpenid.slice(0,12))+'...'):'');
@@ -4212,6 +4260,85 @@ function renderForward(fwds){
   }).join('');
   return '<div class="forward-block"><div class="forward-title" onclick="fwdToggle(this)">📑 群聊的聊天记录 ('+fwds.length+' 条) ▸ 点击展开/收起</div><div class="fwd-msgs">'+items+'</div></div>';
 }
+// 引用块：优先本地历史匹配(ref_msg_idx/msgid) → 其次 quoted 解析 → 都没有显示"不可用"
+function renderQuoteBlock(m){
+  if(!m) return '';
+  var q=m.quoted;
+  if(!q || typeof q!=='object') return '';
+  // 有 ref_msg_idx/msgid 时先查本地历史原文（后端带 quotedIndex 时用，否则用 messagesById）
+  var src=null, srcLabel='引用';
+  try{
+    var refId=q.msgid||q.ref_msgid||'';
+    var refIdx=q.ref_msg_idx||'';
+    if(refId && messagesById[refId]) src=messagesById[refId];
+    else if(refIdx && messagesById[refIdx]) src=messagesById[refIdx];
+  }catch(e){ src=null; }
+  if(src){
+    var s=msgSenderLabel(src);
+    if(s) srcLabel='引用 '+s;
+  }
+  var txt='';
+  var imgs=[], files=[], voices=[], videos=[];
+  var atts=null;
+  if(src){
+    txt=cleanDisplayText(src.text||'')||'';
+    imgs=(src.images||[]).slice(0,4);
+    files=(src.files||[]).slice(0,4);
+    voices=(src.voices||[]).slice(0,2);
+    videos=(src.videos||[]).slice(0,2);
+    atts=src.attachments||null;
+  }else{
+    txt=cleanDisplayText(q.text||'')||'';
+    imgs=(q.images||[]).slice(0,4);
+    files=(q.files||[]).slice(0,4);
+    voices=(q.voices||[]).slice(0,2);
+    videos=(q.videos||[]).slice(0,2);
+    atts=q.attachments||null;
+    if(q.sender) srcLabel='引用 '+esc(String(q.sender));
+  }
+  var hasAny=!!(txt||imgs.length||files.length||voices.length||videos.length||(atts&&atts.length));
+  var head='<div class="quote-head">🔗 '+ (hasAny? srcLabel : '引用消息') +(q.ref_msg_idx?(' · ref='+esc(String(q.ref_msg_idx))):'')+'</div>';
+  if(!hasAny){
+    return '<div class="quote-block">'+head+'<div class="quote-text quote-empty">引用消息不可用（已撤回/已过期）</div></div>';
+  }
+  var html='';
+  if(txt) html+='<div class="quote-text">'+esc(renderAtText(txt))+'</div>';
+  var attsHtml='';
+  // 引用图片：本地路径走 /api/image，远端直连；加载失败显示占位不裂图
+  imgs.forEach(function(u,i){
+    var sp=imgSrc(u,(q.local_paths||[])[i]);
+    attsHtml+='<img class="quote-img" src="'+esc(sp)+'" data-fb="'+esc(u)+'" loading="lazy" onerror="imgFail(this)">';
+  });
+  videos.forEach(function(v){
+    var label='🎬 [视频]'+((v&&(v.title||v.file))?(' '+esc(String(v.title||v.file))):'');
+    attsHtml+='<span class="quote-chip">'+label+'</span>';
+  });
+  voices.forEach(function(v){
+    attsHtml+='<span class="quote-chip">🔊 [语音]</span>';
+  });
+  files.forEach(function(f){
+    var fname=String(f.filename||f.name||'文件');
+    attsHtml+='<span class="quote-chip">📎 [文件] '+esc(fname)+(f.size?(' ('+fmtSize(f.size)+')'):'')+'</span>';
+  });
+  if((!imgs.length&&!files.length&&!voices.length&&!videos.length) && atts && atts.length){
+    atts.forEach(function(a){
+      var k=String(a.type||'');
+      if(k==='image'||k==='图片'){ attsHtml+='<img class="quote-img" src="'+esc(imgSrc(a.url||''))+'" data-fb="'+esc(a.url||'')+'" loading="lazy" onerror="imgFail(this)">'; }
+      else if(k==='voice'||k==='语音'){ attsHtml+='<span class="quote-chip">🔊 [语音]</span>'; }
+      else if(k==='video'||k==='视频'){ attsHtml+='<span class="quote-chip">🎬 [视频]</span>'; }
+      else { attsHtml+='<span class="quote-chip">📎 [文件] '+esc(String(a.file||a.name||''))+'</span>'; }
+    });
+  }
+  if(attsHtml) html+='<div class="quote-atts">'+attsHtml+'</div>';
+  return '<div class="quote-block">'+head+html+'</div>';
+}
+function msgSenderLabel(m){
+  try{
+    if(!m) return '';
+    if(m.is_bot) return '云朵';
+    return String(m.nickname||m.member_openid||'');
+  }catch(e){ return ''; }
+}
 // 消息 ID 默认只显示“详情”小按钮；展开后才显示并允许复制完整 ID。
 function msgIdDetails(m){
   if(!m || !m.msg_id) return '';
@@ -4328,6 +4455,9 @@ function renderMsg(m){
     }
     body=(txtHtml?txtHtml:'')+mediaHtml;
   }
+  // 引用块：优先用本地历史按 ref_msg_idx/msgid 匹配的原文；匹配不到用 quoted 解析兜底；
+  // 两者都没有→显示"引用消息不可用（已撤回/已过期）"，绝不空壳。
+  body=renderQuoteBlock(m)+body;
   const noOpenid=!m.group_openid;
   const noRecMsgId=!m.msg_id;
   // 撤回时限：官方限制 2 分钟内可撤回，超过则禁用撤回按钮并提示可能失败

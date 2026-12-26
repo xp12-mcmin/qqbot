@@ -252,8 +252,23 @@ def _附件类型(_att, _url: str) -> str:
     return ""
 
 
+def _引用段(引用):
+    """把引用消息的解析结果编码成日志字段 `引用=<base64>`（避免正文里的 | 与换行破坏日志结构）。
+    无法编码时返回空串（不写该字段）。"""
+    try:
+        if not isinstance(引用, dict) or not 引用:
+            return ""
+        import base64 as _b64, json as _json
+        _s = _json.dumps(引用, ensure_ascii=False, separators=(",", ":"))
+        if not _s or _s == "{}":
+            return ""
+        return " | 引用=" + _b64.b64encode(_s.encode("utf-8")).decode("ascii")
+    except Exception:
+        return ""
+
+
 def 群消息日志(群号, 发送者: str, 内容, 附件=None, 本地路径=None,
-             group_openid="", member_openid="", msg_id="", avatar=""):
+             group_openid="", member_openid="", msg_id="", avatar="", 引用=None):
     """记录一条群消息到 data/logs/group_messages.log。
 
     格式：时间 | 群号 | 群openid | 发送者 | 成员openid | 消息id | 头像=... | 内容（含完整图片/文件/视频链接）
@@ -323,7 +338,8 @@ def 群消息日志(群号, 发送者: str, 内容, 附件=None, 本地路径=No
 
         _群消息logger.info(
             f"群={群号} | 群openid={group_openid} | 发送者={发送者} | 成员openid={member_openid} "
-            f"| 消息id={msg_id} | 头像={str(avatar or '').strip()} | 内容={_t}")
+            f"| 消息id={msg_id} | 头像={str(avatar or '').strip()}"
+            f"{_引用段(引用)} | 内容={_t}")
     except Exception as _e:
         print(f"[logger] 群消息日志写入失败: {_e}")
 

@@ -9273,7 +9273,8 @@ class MessageHandler:
                                group_openid=str(data.get("_official_group_openid") or ""),
                                member_openid=str(data.get("_official_user_openid") or ""),
                                msg_id=str(data.get("_official_msg_id") or ""),
-                               avatar=data.get("_avatar") or "")
+                               avatar=data.get("_avatar") or "",
+                               引用=data.get("_quoted") or None)
                 except Exception as _e_lg:
                     pass
             
@@ -17135,9 +17136,10 @@ async def handle_message_event(websocket, handler, data, bot_self_id):
             _群消息日志(str(group_id), f"{nickname}({user_id})", _raw_for_log, _att_for_log,
                         本地路径=data.get("_local_image_paths") or [],
                         group_openid=str(data.get("_official_group_openid") or ""),
-                        member_openid=str(data.get("_official_user_openid") or ""),
-                        msg_id=str(data.get("_official_msg_id") or ""),
-                        avatar=data.get("_avatar") or "")
+                         member_openid=str(data.get("_official_user_openid") or ""),
+                         msg_id=str(data.get("_official_msg_id") or ""),
+                         avatar=data.get("_avatar") or "",
+                         引用=data.get("_quoted") or None)
         except Exception:
             pass
 
@@ -19306,7 +19308,14 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
     # markdown 图文消息的正文里可能只有 CQ 图片码（无文字）：clean_message 去掉 CQ 码后为空，
     # 但 markdown.content 里有图片引用就不算空，不能在这里当成“消息为空”跳过。
     _md_has_content = markdown is not None and bool(str(markdown).strip())
-    if not clean_message and not _md_has_content:
+    # 网页「只 @ 人」：正文可为空，但已解析出成员 openid 时 @ 标签本身就是内容，不能当空消息跳过。
+    _has_at_input = bool(_at_openids)
+    if not clean_message and not _md_has_content and not _has_at_input:
+        # 传了 @ 目标却解析不出完整 member_openid（假号/映射缺失）→ 给明确原因，不冒充“消息为空”
+        _raw_at = [x for x in (at_openids if isinstance(at_openids, (list, tuple, set)) else ([at_openids] if at_openids else [])) if str(x or "").strip()]
+        if _raw_at:
+            print(f"[官方适配] ⚠️ 只 @ 人但无法解析完整 member_openid: {_raw_at}")
+            return (False, "无法解析 @ 成员的完整 member_openid，未发送", _最终发送文本, _气囊拦截)
         print("[官方适配] ⚠️ 消息为空，跳过发送")
         return (False, "消息为空，跳过发送", _最终发送文本, _气囊拦截)
     if group_openid and markdown is not None and not _md_has_content:
@@ -20051,6 +20060,19 @@ def convert_official_to_onebot(data, openid_map=None, save_map_callback=None):
             if not text:
                 text = "（空消息）"
 
+            # ===== 引用消息（message_type=103 / msg_elements / message_reference）：递归解析被引用内容 =====
+            quoted = {}
+            try:
+                import official_bot_adapter as _oba_quote
+                quoted = _oba_quote._parse_quote_message(d, content)
+                if quoted.get("available"):
+                    print(f"[官方适配] 🔗 引用消息解析: text={str(quoted.get('text'))[:40]!r} "
+                          f"图片={len(quoted.get('images') or [])} 文件={len(quoted.get('files') or [])} "
+                          f"语音={len(quoted.get('voices') or [])} ref_msg_idx={quoted.get('ref_msg_idx') or '-'}")
+            except Exception as _qe:
+                print(f"[官方适配] ⚠️ 引用消息解析异常（降级）: {type(_qe).__name__}: {_qe}")
+                quoted = {}
+
             # ===== 汇总 mentions（content JSON + 顶层 d.mentions）=====
             _top_mentions = d.get("mentions") or []
             _all_mentions = []
@@ -20124,6 +20146,8 @@ def convert_official_to_onebot(data, openid_map=None, save_map_callback=None):
                 # 透传合并转发信息：message_type=103 时用 msg_elements 展开内部消息
                 "_message_type": d.get("message_type") or 0,
                 "_msg_elements": d.get("msg_elements") or [],
+                # 引用消息（103）解析结果：被引用正文/媒体/来源 msgid，供中控台渲染引用块
+                "_quoted": quoted or {},
             }
             if _local_image_paths:
                 _ret["_local_image_paths"] = _local_image_paths
@@ -20807,8 +20831,9 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                                                       本地路径=onebot.get("_local_image_paths") or [],
                                                       group_openid=str(onebot.get("_official_group_openid") or ""),
                                                       member_openid=str(onebot.get("_official_user_openid") or ""),
-                                                      msg_id=str(onebot.get("_official_msg_id") or ""),
-                                                      avatar=onebot.get("_avatar") or "")
+                                                       msg_id=str(onebot.get("_official_msg_id") or ""),
+                                                       avatar=onebot.get("_avatar") or "",
+                                                       引用=onebot.get("_quoted") or None)
                                         except Exception:
                                             pass
                                     except Exception:
@@ -21268,7 +21293,8 @@ async def poll_adapter(handler):
                                                    group_openid=str(data.get("_official_group_openid") or ""),
                                                    member_openid=str(data.get("_official_user_openid") or ""),
                                                    msg_id=str(data.get("_official_msg_id") or ""),
-                                                   avatar=data.get("_avatar") or "")
+                                                   avatar=data.get("_avatar") or "",
+                                                   引用=data.get("_quoted") or None)
                                     except Exception:
                                         pass
                                 except Exception:

@@ -202,5 +202,68 @@ const txt=()=>box().textContent;
   assert(events.alerts.length===alertBefore+1 && /40064004|撤回/.test(events.alerts[alertBefore]||''),
     'failed recall must alert real reason: '+(events.alerts[alertBefore]||'(none)'));
 
+  // 8) 引用消息：优先本地历史原文 → quoted 兜底 → 都没有显示"不可用"，图片按类型渲染不裂图。
+  const QIMG='https://multimedia.nt.qq.com.cn/download?fileid=quote_img';
+  // 8a) 本地历史能匹配到原消息 → 优先显示原消息内容
+  ctxHosts.__origMsg={msg_id:'ORIG_1001',group_id:'101',group_openid:'GO_A',nickname:'小红',time:'12:00:00',
+    type:'text',text:'今天天气真好',is_bot:false,recalled:false,images:[],local_paths:[],files:[],voices:[],videos:[]};
+  const qLocal=run(`(function(){
+    messagesById={};
+    messagesById['ORIG_1001']=window.__origMsg;
+    return renderMsg({msg_id:'Q_LOCAL',group_id:'101',group_openid:'GO_A',nickname:'小明',time:new Date().toTimeString().slice(0,8),
+      type:'text',text:'我也觉得',is_bot:false,recalled:false,images:[],local_paths:[],files:[],voices:[],videos:[],
+      quoted:{text:'quoted兜底文本',ref_msg_idx:'ORIG_1001',msg_idx:'1002',available:true,images:[],files:[],voices:[],videos:[]}});
+  })()`);
+  const {document:qd1}=parseHTML('<div>'+qLocal+'</div>');
+  assert(qd1.querySelector('.quote-block'),'quote block must render for quoted message');
+  assert((qd1.documentElement.textContent||'').includes('今天天气真好'),'matched history original text preferred: '+(qd1.documentElement.textContent||'').slice(0,200));
+  assert(!(qd1.documentElement.textContent||'').includes('quoted兜底文本'),'matched original must take precedence over quoted fallback');
+  assert(!(qd1.documentElement.textContent||'').includes('[附件'),'no raw msg_elements/json in quote block');
+
+  // 8b) 匹配不到本地历史 → 用 quoted 解析结果兜底（图片/文件按类型渲染）
+  const qFallback=run(`(function(){
+    messagesById={};
+    return renderMsg({msg_id:'Q_FALLBACK',group_id:'101',group_openid:'GO_A',nickname:'小明',time:new Date().toTimeString().slice(0,8),
+      type:'text',text:'看这个',is_bot:false,recalled:false,images:[],local_paths:[],files:[],voices:[],videos:[],
+      quoted:{text:'被引用的正文',ref_msg_idx:'NOPE_9999',msg_idx:'1003',available:true,
+        images:[${JSON.stringify(QIMG)}],local_paths:[],
+        files:[{type:'file',name:'报告.pdf',filename:'报告.pdf',size:2048,url:'https://x/f.pdf'}],
+        voices:[],videos:[],attachments:[]}});
+  })()`);
+  const {document:qd2}=parseHTML('<div>'+qFallback+'</div>');
+  assert((qd2.documentElement.textContent||'').includes('被引用的正文'),'quoted text fallback rendered: '+(qd2.documentElement.textContent||'').slice(0,200));
+  const qimg=qd2.querySelector('.quote-img');
+  assert(qimg,'quoted image must render as .quote-img, not raw JSON');
+  assert((qd2.documentElement.textContent||'').includes('报告.pdf'),'quoted file name rendered: '+(qd2.documentElement.textContent||'').slice(0,200));
+  assert(!(qd2.documentElement.textContent||'').includes('msg_elements'),'raw msg_elements JSON must never leak');
+
+  // 8c) 都无法解析 → 显示"引用消息不可用（已撤回/已过期）"，不留空壳
+  const qEmpty=run(`renderMsg({msg_id:'Q_EMPTY',group_id:'101',group_openid:'GO_A',nickname:'小明',time:new Date().toTimeString().slice(0,8),
+    type:'text',text:'引用了个不存在的',is_bot:false,recalled:false,images:[],local_paths:[],files:[],voices:[],videos:[],
+    quoted:{text:'',ref_msg_idx:'GONE',msg_idx:'',available:false,images:[],files:[],voices:[],videos:[],attachments:[]}})`);
+  const {document:qd3}=parseHTML('<div>'+qEmpty+'</div>');
+  assert(qd3.querySelector('.quote-block'),'unavailable quote still shows a quote block');
+  assert((qd3.documentElement.textContent||'').includes('引用消息不可用'),'unavailable quote must say so: '+(qd3.documentElement.textContent||'').slice(0,200));
+  assert(!(qd3.documentElement.textContent||'').includes('msg_elements')&&!(qd3.documentElement.textContent||'').includes('{'),'no raw JSON for unavailable quote');
+
+  // 8d) 普通消息/机器人消息不受影响：无 quoted 不渲染引用块
+  const plain=run(`renderMsg({msg_id:'PLAIN_1',group_id:'101',group_openid:'GO_A',nickname:'小红',time:new Date().toTimeString().slice(0,8),
+    type:'text',text:'普通消息',is_bot:false,recalled:false,images:[],local_paths:[],files:[],voices:[],videos:[]})`);
+  assert(!plain.includes('quote-block'),'plain message must not render a quote block');
+
+  // 8e) 0.3s 局部刷新：同一引用消息重复 load()/applyMessageState 不得重建引用块（不闪烁/不重复）
+  box().insertAdjacentHTML('beforeend',run(`renderMsg({msg_id:'Q_STABLE',group_id:'101',group_openid:'GO_A',nickname:'小明',time:new Date().toTimeString().slice(0,8),
+    type:'text',text:'引用回复',is_bot:false,recalled:false,images:[],local_paths:[],files:[],voices:[],videos:[],
+    quoted:{text:'被引用正文',ref_msg_idx:'NOPE',msg_idx:'',available:true,images:[],files:[],voices:[],videos:[],attachments:[]}})`));
+  const qElBefore=document.querySelector('.msg[data-msgid="Q_STABLE"]');
+  const blockBefore=qElBefore.querySelector('.quote-block');
+  ctxHosts.__qRef=blockBefore;
+  run(`applyMessageState(document.getElementById('msgs'), {msg_id:'Q_STABLE',group_id:'101',group_openid:'GO_A',nickname:'小明',time:new Date().toTimeString().slice(0,8),
+    type:'text',text:'引用回复',is_bot:false,recalled:false,images:[],local_paths:[],files:[],voices:[],videos:[],
+    quoted:{text:'被引用正文',ref_msg_idx:'NOPE',msg_idx:'',available:true,images:[],files:[],voices:[],videos:[],attachments:[]}})`);
+  const blockAfter=document.querySelector('.msg[data-msgid="Q_STABLE"] .quote-block');
+  assert(ctxHosts.__qRef===blockAfter,'0.3s refresh must not rebuild the quote block (no flicker)');
+  assert((blockAfter.documentElement?blockAfter.documentElement.textContent:blockAfter.textContent||'').includes('被引用正文'),'quote content kept after refresh');
+
   console.log('UI GROUP SWITCH CHECKS PASSED');
 })().catch(e=>{process.stderr.write(String(e&&e.stack||e)+'\n');process.exitCode=1;});

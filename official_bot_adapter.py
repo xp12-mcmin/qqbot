@@ -1726,6 +1726,260 @@ def parse_official_content(content, top_mentions=None):
     return text, mentions
 
 
+_附件文本正则 = None
+
+
+def _附件文本提取(text):
+    """从被拍平成文本的引用内容里提取 `[附件N] 类型:图片 URL:...`（返回 [(类型, url, 附加名, 大小)])。
+    官方引用图片/文件有时不放在 attachments，而是拍平成这种文本，不能当纯文本丢掉。"""
+    import re as _re
+    global _附件文本正则
+    if _附件文本正则 is None:
+        _附件文本正则 = _re.compile(
+            r"\[附件\s*(\d+)\]\s*(?:类型\s*[:：]\s*(\S+))?\s*(?:URL\s*[:：]\s*(\S+))?"
+            r"(?:\s*(?:文件名|名称)\s*[:：]\s*(\S+))?(?:\s*(?:大小|size)\s*[:：]\s*(\S+))?",
+            _re.IGNORECASE)
+    out = []
+    try:
+        for _m in _附件文本正则.finditer(str(text or "")):
+            _kind = str(_m.group(2) or "").strip()
+            _url = str(_m.group(3) or "").strip().rstrip("，,。；;)")
+            _name = str(_m.group(4) or "").strip()
+            _size = str(_m.group(5) or "").strip()
+            out.append((_kind, _url, _name, _size))
+    except Exception:
+        return []
+    return out
+
+
+def _附件类型归一(kind, url="", name=""):
+    """把官方/文本里的类型描述归一到 image/voice/video/file。"""
+    _s = (str(kind or "") + " " + str(name or "") + " " + str(url or "")).lower()
+    if "图片" in _s or "image" in _s or "pic" in _s:
+        return "image"
+    if "语音" in _s or "voice" in _s or "audio" in _s or "record" in _s:
+        return "voice"
+    if "视频" in _s or "video" in _s:
+        return "video"
+    if "文件" in _s or "file" in _s:
+        return "file"
+    return ""
+
+
+def _解析引用元素(msg_elements):
+    """递归解析官方引用消息 msg_elements[]（message_type=103 的 msg_elements / 嵌套 msg_elements）。
+    元素字段：msg_idx / message_type / content / attachments / ark_data / msg_elements[]。
+    返回 quoted dict：{text, images, voices, videos, files, attachments, sender, msgid, ref_msg_idx, raw_count}。
+    绝不抛异常；解析不出内容时返回带 available=False 的空结构。"""
+    import re as _re
+    _q = {"text": "", "images": [], "local_paths": [], "voices": [], "videos": [], "files": [],
+          "attachments": [], "sender": "", "msgid": "", "ref_msg_idx": "", "msg_idx": "",
+          "available": False, "raw_count": 0}
+    _txt_parts = []
+    _seen_urls = set()
+
+    def _push_att(_kind, _url, _name="", _size=""):
+        _url = str(_url or "").strip()
+        _kind = _附件类型归一(_kind, _url, _name)
+        if not _kind:
+            _kind = "image" if (_url.startswith(("http://", "https://")) and not _name) else "file"
+        _key = (_kind, _url, _name)
+        if not _url and not _name:
+            return
+        if _url and _url in _seen_urls:
+            return
+        if _url:
+            _seen_urls.add(_url)
+        try:
+            _isize = int(_re.sub(r"[^0-9]", "", str(_size or "")) or 0)
+        except Exception:
+            _isize = 0
+        _att = {"type": _kind, "url": _url, "file": str(_name or ""), "size": _isize}
+        _q["attachments"].append(dict(_att))
+        if _kind == "voice":
+            _q["voices"].append({"url": _url, "duration": 0, "file": str(_name or "")})
+        elif _kind == "video":
+            _q["videos"].append({"url": _url, "duration": 0, "size": _isize, "file": str(_name or "")})
+        elif _kind == "file":
+            _q["files"].append({"type": "file", "name": str(_name or "文件"), "filename": str(_name or "文件"),
+                                "size": _isize, "url": _url, "media": _url or str(_name or "")})
+        else:
+            _q["images"].append(_url)
+            if _url and not _url.startswith(("http://", "https://")):
+                _q["local_paths"].append(_url)
+
+    def _collect_content(_content):
+        """content 可能是纯文本、JSON 字符串、或 {text/content} dict。"""
+        _c = _content
+        if isinstance(_c, dict):
+            _c = _c.get("text") or _c.get("content") or ""
+        if not isinstance(_c, str):
+            return ""
+        _s = _c.strip()
+        if _s.startswith("{") or _s.startswith("["):
+            try:
+                _parsed = json.loads(_s)
+            except Exception:
+                _parsed = None
+            if _parsed is not None:
+                if isinstance(_parsed, dict):
+                    _s = str(_parsed.get("content") or _parsed.get("text") or "")
+                elif isinstance(_parsed, list):
+                    _s = "".join(str(x.get("text") or x.get("content") or "") for x in _parsed if isinstance(x, dict))
+        return _s
+
+    def _walk(_elements, _depth=0):
+        if not isinstance(_elements, list) or _depth > 6:
+            return
+        for _elm in _elements:
+            if not isinstance(_elm, dict):
+                continue
+            _q["raw_count"] += 1
+            if not _q["msg_idx"] and _elm.get("msg_idx") not in (None, ""):
+                _q["msg_idx"] = str(_elm.get("msg_idx"))
+            if not _q["sender"]:
+                _q["sender"] = str(_elm.get("sender") or _elm.get("author") or _elm.get("username") or "")
+            if not _q["msgid"]:
+                _q["msgid"] = str(_elm.get("id") or _elm.get("msg_id") or _elm.get("message_id") or "")
+            _s = _collect_content(_elm.get("content"))
+            if _s:
+                _txt_parts.append(_s)
+            # 拍平成文本的附件： [附件N] 类型:图片 URL:...
+            for _k, _u, _n, _sz in _附件文本提取(_s):
+                _push_att(_k, _u, _n, _sz)
+            # 结构化 attachments（可能含 image/file/voice/video 子对象）
+            _atts = _elm.get("attachments")
+            if isinstance(_atts, list):
+                for _a in _atts:
+                    if isinstance(_a, str):
+                        _push_att("", _a)
+                        continue
+                    if not isinstance(_a, dict):
+                        continue
+                    _ct = str(_a.get("content_type") or _a.get("type") or "").lower()
+                    _img = _a.get("image") if isinstance(_a.get("image"), dict) else {}
+                    _url = str(_a.get("url") or (_img.get("url") if isinstance(_img, dict) else "") or "")
+                    _name = str(_a.get("filename") or _a.get("file_name") or _a.get("name") or "")
+                    _size = str(_a.get("file_size") or _a.get("size") or "")
+                    _att_kind = _附件类型归一(_ct, _url, _name)
+                    if not _att_kind:
+                        if _ct and "image" in _ct:
+                            _att_kind = "image"
+                        elif _ct and ("file" in _ct or "video" in _ct):
+                            _att_kind = "file"
+                    _push_att(_att_kind, _url, _name, _size)
+            # ark_data 里可能藏标题/跳转链接
+            _ark = _elm.get("ark_data")
+            if isinstance(_ark, dict):
+                _ark_text = str(_ark.get("title") or _ark.get("desc") or "").strip()
+                if _ark_text and _ark_text not in _txt_parts:
+                    _txt_parts.append(_ark_text)
+            # 嵌套 msg_elements
+            _nested = _elm.get("msg_elements")
+            if isinstance(_nested, list) and _nested:
+                _walk(_nested, _depth + 1)
+
+    try:
+        _walk(msg_elements)
+        _q["text"] = " ".join(t for t in _txt_parts if t).strip()[:2000]
+        # 文本里的 [附件N] 标记不要残留在展示正文里（媒体已结构化）
+        _q["text"] = _re.sub(r"\[附件\s*\d+\][^\[]*", "", _q["text"]).strip()[:2000]
+        _q["available"] = bool(_q["text"] or _q["attachments"])
+    except Exception as _e:
+        print(f"[官方适配] ⚠️ 引用元素解析异常（降级为空引用）: {type(_e).__name__}: {_e}")
+    return _q
+
+
+def _parse_quote_message(d, content_text=""):
+    """解析官方全量群消息里的引用（message_type==103 或存在 msg_elements/引用结构）。
+    返回 quoted dict（不可用时 available=False）；同时解析 message_reference / message_scene.ext
+    的 ref_msg_idx/msg_idx 作为辅助关联键（不稳定，仅辅助，不作为唯一依据）。绝不抛异常。"""
+    _q = {"text": "", "images": [], "local_paths": [], "voices": [], "videos": [], "files": [],
+          "attachments": [], "sender": "", "msgid": "", "ref_msg_idx": "", "msg_idx": "",
+          "available": False, "raw_count": 0}
+    try:
+        if not isinstance(d, dict):
+            return _q
+        _mt = d.get("message_type")
+        # 引用消息的正文通常是被引用内容，主消息正文可能在 content 里
+        _me = d.get("msg_elements")
+        _has_quote = (str(_mt) == "103") or (isinstance(_me, list) and len(_me) > 0) \
+            or bool(d.get("message_reference")) or bool((d.get("message_scene") or {}).get("ext") if isinstance(d.get("message_scene"), dict) else None)
+        if not _has_quote:
+            return _q
+        if isinstance(_me, list) and _me:
+            # msg_elements 里可能同时含“被引用消息”和主消息；全量解析后合并
+            _q = _解析引用元素(_me)
+        # message_reference：官方字段，可能含 msg_id / message_type / content
+        _ref = d.get("message_reference")
+        if isinstance(_ref, dict):
+            _rid = str(_ref.get("msg_id") or _ref.get("id") or _ref.get("message_id") or "")
+            if _rid and not _q.get("msgid"):
+                _q["msgid"] = _rid
+            if not _q.get("text"):
+                _rc = _collect_quote_text(_ref.get("content") or "")
+                if _rc:
+                    _q["text"] = _rc[:2000]
+                    _q["available"] = True
+            _ratts = _ref.get("attachments")
+            if isinstance(_ratts, list) and _ratts and not _q.get("attachments"):
+                _q2 = _解析引用元素([{"content": "", "attachments": _ratts}])
+                _q["attachments"] = _q2["attachments"]
+                _q["images"] = _q2["images"]
+                _q["local_paths"] = _q2["local_paths"]
+                _q["voices"] = _q2["voices"]
+                _q["videos"] = _q2["videos"]
+                _q["files"] = _q2["files"]
+                if _q2["attachments"]:
+                    _q["available"] = True
+        # message_scene.ext：msg_idx=... ref_msg_idx=...（不稳定，仅辅助关联键）
+        _scene = d.get("message_scene")
+        _ext = _scene.get("ext") if isinstance(_scene, dict) else None
+        if isinstance(_ext, list):
+            for _item in _ext:
+                _s = str(_item or "")
+                _m = __import__("re").search(r"ref_msg_idx\s*=\s*(\S+)", _s)
+                if _m:
+                    _q["ref_msg_idx"] = _m.group(1).strip().strip(";,")
+                # 负向断言避免 ref_msg_idx=... 里的 msg_idx 被误匹配
+                _m2 = __import__("re").search(r"(?<!ref_)msg_idx\s*=\s*(\S+)", _s)
+                if _m2:
+                    # message_scene.ext 的 msg_idx 描述本条消息自身序号，比元素列表更权威
+                    _q["msg_idx"] = _m2.group(1).strip().strip(";,")
+        elif isinstance(_ext, str):
+            _m = __import__("re").search(r"ref_msg_idx\s*=\s*(\S+)", _ext)
+            if _m:
+                _q["ref_msg_idx"] = _m.group(1).strip().strip(";,")
+            _m2 = __import__("re").search(r"(?<!ref_)msg_idx\s*=\s*(\S+)", _ext)
+            if _m2:
+                _q["msg_idx"] = _m2.group(1).strip().strip(";,")
+        # 顶层 attachments / 引用图片也可能只在主消息附件里
+        if not _q.get("attachments"):
+            _tatts = d.get("attachments")
+            if isinstance(_tatts, list) and _tatts and (str(_mt) == "103"):
+                _q2 = _解析引用元素([{"content": "", "attachments": _tatts}])
+                _q.update({k: _q2[k] for k in ("attachments", "images", "local_paths", "voices", "videos", "files")})
+                if _q2["attachments"]:
+                    _q["available"] = True
+        if _q.get("available") and not _q.get("text") and not _q.get("attachments") and content_text:
+            _q["text"] = str(content_text)[:2000]
+    except Exception as _e:
+        print(f"[官方适配] ⚠️ 引用消息解析异常（降级）: {type(_e).__name__}: {_e}")
+    return _q
+
+
+def _collect_quote_text(_content):
+    """message_reference.content 可能是 str/dict/list，统一取文本。"""
+    try:
+        if isinstance(_content, dict):
+            return str(_content.get("content") or _content.get("text") or "")
+        if isinstance(_content, list):
+            return "".join(str(x.get("text") or x.get("content") or "") for x in _content if isinstance(x, dict))
+        return str(_content or "")
+    except Exception:
+        return ""
+
+
 def convert_official_to_onebot(data, openid_map=None, save_map_callback=None):
     global BOT_QQ
     
@@ -1946,7 +2200,12 @@ def convert_official_to_onebot(data, openid_map=None, save_map_callback=None):
                 "_avatar": str(author.get("avatar") or author.get("user_avatar") or author.get("member_avatar") or ""),
                 "_attachment_image_urls": _attachment_urls,
                 # 【透传原始附件】保留 content_type/filename，供防撤回与日志精确解析
-                "attachments": _raw_attachments
+                "attachments": _raw_attachments,
+                # 合并转发/引用透传：message_type=103 时用 msg_elements 展开；引用内容解析成 _quoted
+                "_message_type": d.get("message_type") or 0,
+                "_msg_elements": d.get("msg_elements") or [],
+                "_quoted": (_parse_quote_message(d, raw_text) if (str(d.get("message_type")) == "103"
+                            or d.get("msg_elements") or d.get("message_reference")) else {}),
             }
             if _local_image_paths:
                 _ret["_local_image_paths"] = _local_image_paths
