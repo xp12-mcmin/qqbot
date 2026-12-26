@@ -1,0 +1,1065 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>云朵 · 群消息中控台</title>
+<style>
+:root{--bg:#0d1117;--card:#161b22;--card2:#1c2129;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--red:#f85149;--green:#3fb950}
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,Segoe UI,Microsoft YaHei,sans-serif}
+#auth{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:var(--bg)}
+.auth-card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:32px;width:320px}
+.auth-card h1{font-size:18px;color:var(--accent);margin-bottom:20px;text-align:center}
+.auth-card h2{font-size:14px;color:var(--muted);margin-bottom:12px;text-align:center;font-weight:normal}
+.auth-card input{width:100%;background:var(--bg);border:1px solid var(--border);color:var(--fg);padding:10px;border-radius:8px;margin-bottom:12px;font-size:14px}
+.auth-card input:focus{outline:none;border-color:var(--accent)}
+.auth-card button{width:100%;background:var(--accent);color:#fff;border:none;padding:11px;border-radius:8px;cursor:pointer;font-size:14px;font-weight:600}
+.auth-card button:hover{opacity:.9}
+.auth-hint{font-size:12px;color:var(--muted);margin-bottom:12px;text-align:center}.auth-msg{font-size:13px;margin-top:10px;text-align:center;min-height:20px}
+.auth-msg.err{color:var(--red)}
+.auth-msg.ok{color:var(--green)}
+/* ================= 类QQ 左右分栏布局 ================= */
+#app{display:none;height:100vh;overflow:hidden}
+#sidebar{width:280px;min-width:240px;background:var(--card);border-right:1px solid var(--border);display:flex;flex-direction:column;height:100%}
+#main{flex:1;display:flex;flex-direction:column;height:100%;min-width:0;position:relative}
+#sideToggle{display:none;position:absolute;top:50%;left:0;transform:translateY(-50%);z-index:300;width:20px;height:56px;background:var(--card);border:1px solid var(--border);border-left:none;border-radius:0 8px 8px 0;color:var(--accent);font-size:14px;cursor:pointer;align-items:center;justify-content:center;line-height:1}
+#sideToggle:hover{background:var(--card2)}
+.side-header{display:flex;align-items:center;justify-content:space-between;padding:14px 14px 10px;border-bottom:1px solid var(--border)}
+.side-header h1{font-size:16px;color:var(--accent);margin:0;white-space:nowrap}
+.side-header h1 small{font-size:11px;color:var(--muted);font-weight:normal}
+.side-search{padding:10px 12px 6px}
+.side-search input{width:100%;background:var(--bg);border:1px solid var(--border);color:var(--fg);padding:8px 10px;border-radius:8px;font-size:13px}
+.side-search input:focus{outline:none;border-color:var(--accent)}
+.side-actions{display:flex;gap:8px;padding:0 12px 8px}
+.side-actions button{flex:1;background:var(--card2);border:1px solid var(--border);color:var(--muted);padding:7px;border-radius:8px;cursor:pointer;font-size:12px}
+.side-actions button:hover{color:var(--accent);border-color:var(--accent)}
+#grouplist{flex:1;overflow-y:auto}
+#grouplist::-webkit-scrollbar{width:6px}#grouplist::-webkit-scrollbar-thumb{background:var(--border);border-radius:4px}
+.group-item{display:flex;align-items:center;gap:10px;padding:11px 12px;cursor:pointer;border-bottom:1px solid var(--border);position:relative}
+.group-item:hover{background:var(--card2)}
+.group-item.active{background:var(--card2);border-left:3px solid var(--accent);padding-left:9px}
+.g-avatar{width:44px;height:44px;border-radius:50%;flex-shrink:0;object-fit:cover;background:var(--card2);border:1px solid var(--border);display:flex;align-items:center;justify-content:center;font-size:20px;color:var(--accent)}
+.g-body{flex:1;min-width:0}
+.g-name{font-size:14px;font-weight:600;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.g-preview{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.g-right{display:flex;flex-direction:column;align-items:flex-end;gap:3px;flex-shrink:0}
+.g-time{font-size:11px;color:var(--muted)}
+.g-unread{min-width:18px;height:18px;border-radius:9px;background:var(--red);color:#fff;font-size:11px;line-height:18px;text-align:center;padding:0 5px;display:none}
+.g-unread.show{display:inline-block}
+/* 右侧消息区 */
+#curBar{display:flex;align-items:center;gap:12px;padding:12px 16px;border-bottom:1px solid var(--border);background:var(--card)}
+#curBar .c-avatar{width:40px;height:40px;border-radius:50%;background:var(--card2);border:1px solid var(--border);display:flex;align-items:center;justify-content:center;font-size:18px;color:var(--accent)}
+#curBar .c-name{font-size:15px;font-weight:600}
+#curBar .c-sub{font-size:12px;color:var(--muted)}
+#curBar .c-right{margin-left:auto;font-size:12px;color:var(--muted)}
+#msgs{flex:1;overflow-y:auto;padding:14px 16px;display:flex;flex-direction:column}
+#msgs::-webkit-scrollbar{width:8px}#msgs::-webkit-scrollbar-thumb{background:var(--border);border-radius:4px}
+.msg{display:flex;gap:10px;margin-bottom:14px;max-width:100%}
+.msg.member{justify-content:flex-start}
+.msg.bot{justify-content:flex-end}
+.msg .m-avatar{width:36px;height:36px;border-radius:50%;flex-shrink:0;object-fit:cover;background:var(--card2);border:1px solid var(--border)}
+.msg.bot .m-avatar{order:2}
+.msg .m-bubble{max-width:72%;min-width:60px;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:8px 12px;position:relative}
+.msg.bot .m-bubble{background:#1d2733;border-color:#2f4a5f}
+.msg .m-head{display:flex;align-items:baseline;gap:8px;font-size:12px;color:var(--muted);margin-bottom:3px}
+.msg.member .m-head{justify-content:flex-start}
+.msg.bot .m-head{justify-content:flex-end}
+.msg .m-nick{color:var(--accent);font-weight:600}
+.msg.bot .m-nick{color:var(--green)}
+.msg .m-type{font-size:11px;color:var(--muted);border:1px solid var(--border);border-radius:6px;padding:0 5px}
+.msg .m-time{font-size:11px;color:var(--muted)}
+.msg .m-body{font-size:14px;word-break:break-word}
+.msg .m-body .t{white-space:pre-wrap;word-break:break-word}
+.msg .m-meta{margin-top:6px;font-size:11px;color:var(--muted);display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.msg.bot .m-meta{justify-content:flex-end}
+.msg .m-id{opacity:.6}
+.msg.recalled{opacity:.5}
+.bot-tag{display:inline-block;color:var(--green);font-size:11px;padding:0 6px;border:1px solid var(--green);border-radius:6px;margin-right:4px}
+.rec-tag{color:var(--muted);font-size:11px}
+.ic-tag{display:inline-block;color:#d29922;font-size:11px;padding:0 6px;border:1px solid #d29922;border-radius:6px;margin-right:4px}
+.mute-badge{display:inline-block;color:var(--green);font-size:11px;padding:1px 6px;background:var(--card);border:1px solid var(--green);border-radius:6px;margin-right:4px}
+.msg .imgs{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}
+.msg .imgs img{max-width:140px;max-height:140px;border-radius:8px;border:1px solid var(--border)}
+.voice{display:inline-block;color:var(--accent);font-size:12px;padding:4px 10px;background:var(--card);border:1px solid var(--border);border-radius:8px}
+.vid-link{color:var(--accent)}
+.file-item{font-size:13px;color:var(--fg);padding:2px 0}
+.dur-select{width:64px;padding:2px 4px;font-size:11px;background:var(--bg);border:1px solid var(--border);color:var(--fg);border-radius:4px}
+.dur-custom{width:54px;padding:2px 6px;font-size:11px;background:var(--bg);border:1px solid var(--border);color:var(--fg);border-radius:4px}
+.forward-block{border-left:3px solid var(--accent);background:var(--bg);border-radius:8px;padding:8px 10px;margin-top:4px}
+.forward-title{font-size:12px;color:var(--accent);margin-bottom:6px;font-weight:600;cursor:pointer}
+.fwd-msgs{display:block}
+.fwd-msgs.collapsed{display:none}
+.fwd-msg{padding:6px 8px;border-top:1px solid var(--border)}
+.fwd-msg:first-of-type{border-top:none}
+.fwd-head{display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-bottom:2px}
+.fwd-sender{color:var(--accent);font-weight:600}
+.fwd-idx{color:var(--muted)}
+.fwd-text{font-size:13px;white-space:pre-wrap;word-break:break-word}
+.fwd-atts{margin-top:4px;display:flex;flex-direction:column;gap:4px;font-size:11px}
+.fwd-att{color:var(--muted)}
+.fwd-img{max-width:180px;max-height:180px;border-radius:6px;border:1px solid var(--border);display:block;margin-top:4px}
+/* 底部发送区 */
+.sendbar{display:flex;gap:10px;align-items:center;padding:12px 16px;border-top:1px solid var(--border);background:var(--card)}
+.sendbar input[type=text]{flex:1;min-width:160px;background:var(--bg);border:1px solid var(--border);color:var(--fg);padding:10px 12px;border-radius:8px;font-size:14px}
+.sendbar input[type=text]:focus{outline:none;border-color:var(--accent)}
+.img-preview-item{position:relative;display:inline-block;margin-right:4px}
+.img-preview-item img{display:block;height:40px;border-radius:6px;border:1px solid var(--border);background:var(--card2)}
+.img-preview-del{position:absolute;top:-6px;right:-6px;width:18px;height:18px;border-radius:50%;border:1px solid var(--red);background:var(--bg);color:var(--red);font-size:11px;line-height:14px;padding:0;cursor:pointer}
+.img-preview-del:hover{background:var(--red);color:#fff}
+button{background:var(--card2);border:1px solid var(--border);color:var(--fg);padding:7px 12px;border-radius:8px;cursor:pointer;font-size:13px}
+button:hover{border-color:var(--accent);color:var(--accent)}
+.btn-red{color:var(--red);border-color:var(--red)}
+.btn-red:hover{background:var(--red);color:#fff}
+.btn-green{color:var(--green);border-color:var(--green);background:var(--green);color:#fff}
+.btn-green:hover{opacity:.9;color:#fff}
+#sendMsg{font-size:12px;color:var(--muted);flex-shrink:0}
+.empty{color:var(--muted);text-align:center;padding:40px 0;margin:auto}
+input,select{font-family:inherit}
+/* ===== 图片预览 Lightbox ===== */
+#lightbox{display:none;position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.9);align-items:center;justify-content:center}
+#lightbox.show{display:flex}
+#lb-img{max-width:92vw;max-height:92vh;object-fit:contain;border-radius:4px;box-shadow:0 0 30px rgba(0,0,0,.8)}
+#lb-close{position:fixed;top:14px;right:20px;font-size:34px;color:#fff;cursor:pointer;z-index:10000;line-height:1;padding:6px;background:transparent;border:none}
+#lb-close:hover{opacity:.7}
+.lb-nav{position:fixed;top:50%;transform:translateY(-50%);font-size:44px;color:#fff;cursor:pointer;z-index:10000;padding:10px;background:rgba(0,0,0,.3);border-radius:8px;border:none}
+.lb-nav:hover{background:rgba(0,0,0,.6)}
+#lb-prev{left:16px}
+#lb-next{right:16px}
+#lb-caption{position:fixed;bottom:48px;left:50%;transform:translateX(-50%);color:#ccc;font-size:13px;z-index:10000;background:rgba(0,0,0,.5);padding:3px 10px;border-radius:8px}
+/* ================= 手机端：群列表默认折叠，左侧中间箭头展开 ================= */
+@media (max-width:768px){
+  #app{flex-direction:row}
+  #sidebar{position:fixed;left:0;top:0;bottom:0;z-index:400;transform:translateX(-100%);transition:transform .25s ease;box-shadow:2px 0 12px rgba(0,0,0,.4)}
+  #sidebar.open{transform:translateX(0)}
+  #main{width:100%}
+  #sideToggle{display:flex}
+  #sideToggle.open{left:280px;border-left:1px solid var(--border);border-right:none;border-radius:8px 0 0 8px}
+}
+</style>
+</head>
+<body>
+<div id="auth">
+  <div class="auth-card" id="loginPanel" style="display:none">
+    <h1>☁️ 云朵中控台</h1>
+    <h2>登录</h2>
+    <p class="auth-hint">请输入管理员密码</p>
+    <input type="password" id="pwdLogin" placeholder="密码" autocomplete="current-password" onkeydown="if(event.key==='Enter')doLogin()">
+    <button onclick="doLogin()">登录</button>
+    <div class="auth-msg" id="loginMsg"></div>
+  </div>
+  <div class="auth-card" id="regPanel" style="display:none">
+    <h1>☁️ 云朵中控台</h1>
+    <h2>首次设置管理员密码</h2>
+    <p class="auth-hint">当前系统尚未设置密码，请创建管理员密码（至少 4 位）</p>
+    <input type="password" id="pwdReg" placeholder="设置密码" onkeydown="if(event.key==='Enter')doRegister()">
+    <button onclick="doRegister()">创建密码并进入</button>
+    <div class="auth-msg" id="regMsg"></div>
+  </div>
+  <div class="auth-card" id="authLoading" style="display:block">
+    <h1>☁️ 云朵中控台</h1>
+    <h2>正在检查认证状态...</h2>
+    <p class="auth-hint">请稍候</p>
+  </div>
+</div>
+<div id="app">
+  <aside id="sidebar">
+    <div class="side-header">
+      <h1>☁️ 云朵中控台 <small>· 群列表</small></h1>
+      <button class="btn-red" onclick="logout()" title="退出登录">退出</button>
+    </div>
+    <div class="side-search">
+      <input type="text" id="gsearch" placeholder="搜索群号 / 群名..." oninput="debouncedLoadGroups()">
+    </div>
+    <div class="side-actions">
+      <button onclick="loadGroups(true)" title="刷新群列表">🔄 刷新</button>
+      <button onclick="collapseAllFwd()" title="收起所有转发">📑 收转发</button>
+    </div>
+    <div id="grouplist"></div>
+  </aside>
+  <section id="main">
+    <button id="sideToggle" title="群列表" onclick="toggleSidebar()">▶</button>
+    <header id="curBar">
+      <div class="c-avatar" id="curAvatar">👥</div>
+      <div>
+        <div class="c-name" id="curName">未选择群</div>
+        <div class="c-sub" id="curSub">点击左侧会话查看消息</div>
+      </div>
+      <div class="c-right" id="curStats"></div>
+    </header>
+    <div id="msgs"><div class="empty">请选择左侧群会话</div></div>
+    <div class="sendbar">
+      <button class="btn" id="btnPasteImg" title="粘贴图片发送（Ctrl+V）" onclick="pickImage()">🖼️ 粘贴</button>
+      <input type="file" id="fileImg" accept="image/*" style="display:none" onchange="fileToSendImage(this)">
+      <span id="imgPreviews" style="display:inline-flex;align-items:center;gap:6px;margin-right:6px"></span>
+      <input type="text" id="sendText" placeholder="发送到当前群..." oninput="syncMentions(event)" onkeydown="if(event.key==='Enter')doSend()">
+      <button class="btn-green" onclick="doSend()">发送</button>
+      <span id="sendMsg"></span>
+    </div>
+  </section>
+</div>
+<!-- ===== 图片预览 Lightbox（全屏遮罩，z-index 高于页面，不随消息列表刷新关闭）===== -->
+<div id="lightbox" onclick="lightboxOnBg(event)">
+  <button id="lb-close" title="关闭 (Esc)" onclick="closeLightbox()">✕</button>
+  <button class="lb-nav" id="lb-prev" title="上一张 (←)" onclick="lightboxNav(-1)">❮</button>
+  <img id="lb-img" src="" alt="预览">
+  <button class="lb-nav" id="lb-next" title="下一张 (→)" onclick="lightboxNav(1)">❯</button>
+  <div id="lb-caption"></div>
+</div>
+<script>
+let sid=localStorage.getItem('wp_sid')||'', timer=null, gTimer=null;
+var lightboxList=[];   // 当前预览的图片 src 数组（支持多图切换）
+var lightboxIdx=0;     // 当前预览索引
+// ===== 图片预览 Lightbox =====
+function lightboxOnBg(ev){ if(ev && ev.target && ev.target.id==='lightbox') closeLightbox(); }
+function openLightbox(srcList, idx, el){
+  // 支持从 DOM 的 data-list 读取（内联 onclick 无法引用局部变量，必须传元素本身）
+  if(arguments.length>=3 && el){
+    var el2=el; while(el2 && !el2.dataset.list){ el2=el2.parentElement; }
+    if(el2 && el2.dataset.list){ try{ srcList=JSON.parse(el2.dataset.list); }catch(e){} }
+    // 用 data-i 精确取点击的图片序号；无 data-i 再按 src 匹配
+    if(el.dataset && el.dataset.i!=null){ idx=parseInt(el.dataset.i,10)||0; }
+    else if(srcList && srcList.length){ idx=Math.max(0, srcList.indexOf(el.src)); }
+  }
+  if(!srcList || !srcList.length) return;
+  lightboxList=srcList; lightboxIdx=idx||0;
+  renderLightbox();
+  document.getElementById('lightbox').classList.add('show');
+}
+function renderLightbox(){
+  var el=document.getElementById('lb-img');
+  var src=lightboxList[lightboxIdx]||'';
+  el.src=src;
+  var cap=document.getElementById('lb-caption');
+  cap.textContent=lightboxList.length>1?((lightboxIdx+1)+' / '+lightboxList.length):'';
+  document.getElementById('lb-prev').style.visibility=lightboxList.length>1?'visible':'hidden';
+  document.getElementById('lb-next').style.visibility=lightboxList.length>1?'visible':'hidden';
+}
+function lightboxNav(d){
+  if(!lightboxList.length) return;
+  lightboxIdx=(lightboxIdx+d+lightboxList.length)%lightboxList.length;
+  renderLightbox();
+}
+function closeLightbox(){
+  document.getElementById('lightbox').classList.remove('show');
+  lightboxList=[]; lightboxIdx=0;
+}
+// Esc 关闭
+document.addEventListener('keydown', function(ev){
+  if(ev.key==='Escape'){ closeLightbox(); }
+});
+var pendingImages=[];   // 待发送图片数组：[{dataUrl, filename, id}] 粘贴/选择暂存，发送时一起上传
+var pendingImgSeq=0;    // 图片 id 递增，用于预览删除
+// 全局粘贴事件：Ctrl+V 带图片时捕获全部文件，存入数组（支持多图）
+document.addEventListener('paste', function(ev){
+  var items=ev.clipboardData && ev.clipboardData.items;
+  var files=ev.clipboardData && ev.clipboardData.files;
+  if(!items && !files) return;
+  var added=false;
+  // 优先遍历 files（一次多张）；其次 items
+  var blobs=[];
+  if(files && files.length){
+    for(var f=0; f<files.length; f++){
+      if(files[f].type && files[f].type.indexOf('image')===0){
+        blobs.push({file: files[f], name: files[f].name||('clipboard_'+(f+1)+'.png')});
+      }
+    }
+  } else {
+    for(var i=0;i<items.length;i++){
+      var it=items[i];
+      if(it.type && it.type.indexOf('image')===0){
+        var b=it.getAsFile();
+        if(b) blobs.push({file: b, name: b.name||('clipboard_'+(blobs.length+1)+'.png')});
+      }
+    }
+  }
+  if(!blobs.length) return;
+  ev.preventDefault();
+  for(var j=0;j<blobs.length;j++){
+    (function(blob){
+      var rid=++pendingImgSeq;
+      var reader=new FileReader();
+      reader.onload=function(){ addPendingImage(reader.result, blob.name, rid); };
+      reader.readAsDataURL(blob.file);
+    })(blobs[j]);
+  }
+});
+function addPendingImage(dataUrl, fname, id){
+  pendingImages.push({dataUrl:dataUrl, filename:fname||'image.png', id:id});
+  renderImgPreviews();
+}
+function removePendingImage(id){
+  pendingImages=pendingImages.filter(function(im){ return im.id!==id; });
+  renderImgPreviews();
+}
+function renderImgPreviews(){
+  var box=document.getElementById('imgPreviews');
+  if(!box) return;
+  if(!pendingImages.length){ box.innerHTML=''; return; }
+  box.innerHTML=pendingImages.map(function(im){
+    return '<span class="img-preview-item" data-id="'+im.id+'">'+
+      '<img src="'+esc(im.dataUrl)+'" style="height:40px;border-radius:6px;border:1px solid var(--border)">'+
+      '<button class="img-preview-del" title="移除" onclick="removePendingImage('+im.id+')">✕</button></span>';
+  }).join('');
+}
+function clearImgPreviews(){
+  pendingImages=[];
+  pendingImgSeq=0;
+  renderImgPreviews();
+}
+// 手机端：折叠/展开群列表（左侧中间箭头）
+function toggleSidebar(){
+  var sb=document.getElementById('sidebar');
+  var tg=document.getElementById('sideToggle');
+  var open=sb.classList.toggle('open');
+  if(tg){ tg.classList.toggle('open', open); tg.textContent=open?'◀':'▶'; }
+}
+function pickImage(){ document.getElementById('fileImg').click(); }
+function fileToSendImage(input){
+  var files=input.files||[];
+  if(!files.length) return;
+  for(var f=0; f<files.length; f++){
+    (function(file){
+      var rid=++pendingImgSeq;
+      var reader=new FileReader();
+      reader.onload=function(){ addPendingImage(reader.result, file.name||('image_'+(f+1)+'.png'), rid); };
+      reader.readAsDataURL(file);
+    })(files[f]);
+  }
+  input.value='';
+}
+var currentGroup='';          // 当前查看的群 group_id（数字假群号）
+var currentGroupOpenid='';    // 当前群的真实 group_openid
+var unreadCounts={};          // group_id -> 未读数
+var drafts={};                // group_openid -> {text, atList}，草稿与提及绑定同一群
+var inputHistory={};          // group_openid -> 最近输入；异步发送成功时只清对应群
+var draftsKey='wp_send_drafts';
+var refreshTimer=null;        // 0.3 秒局部刷新定时器
+var authFailed=false;         // 未登录标志：停止轮询并跳登录框
+var lastGroupsHash='';        // 群列表哈希，避免每0.3s全量重绘
+var lastGroupCounts={};       // group_id -> 上次消息数，用于非当前群未读累计
+var lastFilterGroup='';       // 消息区当前渲染所属群
+var lastRenderSeq=0;          // 丢弃切群前发出的过期消息响应
+var renderedIds={};           // 当前群已渲染 msg_id 集合
+var forceScrollNext=false;    // 发送后强制滚到底的时间戳(ms)；在窗口内持续滚到底，收到新消息才停
+var atList=[];                // 当前群已@成员 {oid, nick, placeholder, start, end}
+var lastInputValue='';        // 最近一次同步的当前群输入，供编辑时维护 @ 范围
+var sending=false;           // 发送在途锁：防止 Enter 自动重复/双击 重复发送同一条消息
+var recallingIds=new Set();  // 按消息 ID 避免重复撤回
+var sentDraftChanged=null;   // 仅提交当前异步发送请求的草稿
+var muteInfo={}, muteTicker=null;
+var DEFAULT_AVATAR='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+// 图片加载失败时的占位图（内联 SVG，避免空白裂图）
+var DEFAULT_PLACEHOLDER_IMG='data:image/svg+xml;charset=utf-8,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100"><rect width="160" height="100" rx="8" fill="#1c2129"/><text x="80" y="48" font-size="12" text-anchor="middle" fill="#8b949e">图片无法显示</text><text x="80" y="66" font-size="10" text-anchor="middle" fill="#6e7681">加载失败</text></svg>');
+// 群默认头像：预编码 SVG data URI（不用 btoa，避免在脚本加载期因非 Latin1 字符抛错卡住登录页）
+var GROUP_AVATAR='data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI0NCIgaGVpZ2h0PSI0NCI+PHJlY3Qgd2lkdGg9IjQ0IiBoZWlnaHQ9IjQ0IiByeD0iMjIiIGZpbGw9IiMxYzIxMjkiLz48dGV4dCB4PSIyMiIgeT0iMzAiIGZvbnQtc2l6ZT0iMjIiIHRleHQtYW5jaG9yPSJtaWRkbGUiIGZpbGw9IiM1OGE2ZmYiPvCfkaU8L3RleHQ+PC9zdmc+';
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
+// 把 <@openid> 和 [CQ:at,qq=...] 渲染成 @昵称；昵称未知则显示 openid 后6位
+function renderAtText(t){
+  if(!t) return '';
+  return String(t)
+    .replace(/<@([^>]+)>/g, function(m, oid){ return '@'+((openidNameMap[oid]&&openidNameMap[oid].trim())?openidNameMap[oid].trim():oid); })
+    .replace(/\[CQ:at,qq=([^\]]+)\]/g, function(m, oid){ return '@'+((openidNameMap[oid]&&openidNameMap[oid].trim())?openidNameMap[oid].trim():('...'+oid.slice(-6))); });
+}
+var openidNameMap={};   // member_openid -> 昵称（后端 _store_message 填充，前端查询）
+var imageUrlMap={};     // 图像URL -> 本地路径（后端 image_urls.json 恢复，供加载历史图片/头像）
+var openidAvatarMap={}; // member_openid -> 头像URL/本地路径（供历史消息头像渲染）
+var renderedMessageSig={}; // msg_id -> 可变的提及/撤回渲染指纹
+// 从 /api/messages 返回的条目中同步昵称映射
+function applyMessageState(box, m){
+  const el=box.querySelector('.msg[data-msgid="'+m.msg_id+'"]');
+  if(!el) return;
+  const sig=JSON.stringify([m.recalled, m.mentioned_openids||[], m.text||'', m.images||[]]);
+  if(renderedMessageSig[m.msg_id]!==sig) el.outerHTML=renderMsg(m);
+}
+function mapRecallErrorToMessage(err){
+  if(!err) return '撤回失败';
+  var s=String(err);
+  // 常见撤回错误码 → 明确提示
+  if(s.indexOf('40064004')>=0) return '该消息已超过撤回时限，无法撤回（40064004）';
+  if(s.indexOf('40064010')>=0) return '该消息已撤回（40064010），无需重复操作';
+  if(s.indexOf('40062003')>=0) return '无权限撤回该消息（40062003）';
+  if(s.indexOf('40103004')>=0) return '不能操作该成员（目标为管理员/群主/机器人）';
+  if(s.indexOf('40054005')>=0) return '消息已被去重，请勿重复操作';
+  if(s.indexOf('40034105')>=0) return '群未开启机器人主动发言权限（40034105）';
+  // 其它：原样返回（含 code + message）
+  return s;
+}
+function mapErrorToMessage(err){
+  if(!err) return '发送失败';
+  var s=String(err);
+  // 常见官方错误码 → 明确提示（11293/40034101=机器人非群成员；40034105=未开主动发言 等）
+  if(s.indexOf('11293')>=0 || s.indexOf('40034101')>=0 || s.indexOf('机器人非群成员')>=0) return '你当前不在这个群聊';
+  if(s.indexOf('40034105')>=0) return '群未开启机器人主动发言权限（40034105）';
+  if(s.indexOf('40062003')>=0) return '无权限撤回该消息（40062003）';
+  if(s.indexOf('40103004')>=0) return '不能操作该成员（目标为管理员/群主/机器人）';
+  if(s.indexOf('40034005')>=0) return '消息发送过于频繁，请稍后重试';
+  if(s.indexOf('40054005')>=0) return '该消息已被去重，请勿重复发送';
+  if(s.indexOf('40034128')>=0) return '消息发送失败(40034128)，请稍后重试';
+  if(s.indexOf('40034024')>=0) return '消息发送失败(40034024)，请稍后重试';
+  // 其它：原样返回（含 code + message）
+  return s;
+}
+function syncOpenidNames(msgs){
+  (msgs||[]).forEach(function(m){
+    if(m.member_openid && m.nickname) openidNameMap[m.member_openid]=m.nickname;
+    (m.mentions||[]).forEach(function(t){
+      if(t && (t.member_openid||t.openid) && t.nickname) openidNameMap[t.member_openid||t.openid]=t.nickname;
+    });
+    if(m.member_openid && m.avatar && (m.avatar.indexOf('http')===0||m.avatar.indexOf('static/')===0)) openidAvatarMap[m.member_openid]=m.avatar;
+  });
+}
+function debouncedLoad(){ clearTimeout(timer); timer=setTimeout(load,300); }
+function debouncedLoadGroups(){ clearTimeout(gTimer); gTimer=setTimeout(loadGroups,300); }
+function api(url,opt={}){
+  const sep=url.includes('?')?'&':'?';
+  opt.headers=Object.assign({'Content-Type':'application/json'},opt.headers||{});
+  return fetch(url+sep+'sid='+encodeURIComponent(sid),opt).then(r=>r.json()).catch(()=>({ok:false,error:'网络错误'}));
+}
+function showLogin(){ document.getElementById('authLoading').style.display='none'; document.getElementById('loginPanel').style.display='block'; document.getElementById('regPanel').style.display='none'; }
+function showRegister(){ document.getElementById('authLoading').style.display='none'; document.getElementById('loginPanel').style.display='none'; document.getElementById('regPanel').style.display='block'; }
+async function checkAuth(){
+  if(sid){ const chk=await api('/api/groups'); if(chk.ok){ showApp(); return; } }
+  const r=await api('/api/auth/status');
+  if(r.ok && r.registered){ showLogin(); }
+  else if(r.ok){ showRegister(); }
+  else{ showLogin(); }
+}
+async function doLogin(){
+  const pwd=document.getElementById('pwdLogin').value, msg=document.getElementById('loginMsg');
+  if(!pwd){ msg.textContent='请输入密码'; msg.className='auth-msg err'; return; }
+  const r=await api('/api/auth/login',{method:'POST',body:JSON.stringify({password:pwd})});
+  if(r.ok && r.sid){ sid=r.sid; localStorage.setItem('wp_sid',sid); showApp(); }
+  else{ msg.textContent=r.error||'登录失败'; msg.className='auth-msg err'; }
+}
+async function doRegister(){
+  const pwd=document.getElementById('pwdReg').value, msg=document.getElementById('regMsg');
+  if(pwd.length<4){ msg.textContent='密码至少 4 位'; msg.className='auth-msg err'; return; }
+  const r=await api('/api/auth/register',{method:'POST',body:JSON.stringify({password:pwd})});
+  if(r.ok && r.sid){ sid=r.sid; localStorage.setItem('wp_sid',sid); showApp(); }
+  else{ msg.textContent=r.error||'设置失败'; msg.className='auth-msg err'; }
+}
+function logout(){ sid=''; localStorage.removeItem('wp_sid'); location.reload(); }
+async function showApp(){
+  document.getElementById('auth').style.display='none';
+  const app=document.getElementById('app'); app.style.display='flex';
+  // 加载 图像URL→本地路径 映射（历史图片/头像本地化后仍可加载）
+  try{ const ur=await api('/api/image_urls'); if(ur.ok){ if(ur.urls) imageUrlMap=ur.urls||{}; if(ur.avatars) openidAvatarMap=ur.avatars||{}; } }catch(e){}
+  restoreDrafts();  // 恢复各群草稿（刷新页面也保留）
+  await loadGroups(true);
+  // 默认自动选择第一个有消息的群
+  const first=document.querySelector('#grouplist .group-item');
+  if(first && first.dataset.gid && first.dataset.gid!==currentGroup){ selectGroup(first.dataset.gid, first.dataset.goid); }
+  startMuteTicker();
+  // 0.3 秒局部刷新：消息区增量刷新 + 群列表未读/预览同步，整页不重绘、输入框焦点不丢
+  setInterval(function(){ load(); loadGroups(false); syncMuteStatus(); },300);
+}
+function collapseAllFwd(){ document.querySelectorAll('.fwd-msgs').forEach(function(e){e.classList.add('collapsed');}); }
+function fwdToggle(el){ const box=el.nextElementSibling; if(box){ box.classList.toggle('collapsed'); } }
+// ===== 草稿与 mention 按 group_openid 独立（sessionStorage 可恢复）=====
+function currentDraftKey(){
+  const gid=currentGroupOpenid||'';
+  return gid?('o:'+gid):(currentGroup?('g:'+currentGroup):'');
+}
+function restoreDraftStorageText(text){
+  try{sessionStorage.setItem(draftsKey,JSON.stringify(drafts));}catch(e){}
+}
+function saveDraft(){
+  const key=currentDraftKey();
+  if(!key) return;
+  drafts[key]={text:document.getElementById('sendText').value, atList:atList.map(function(a){return Object.assign({},a);})};
+  try{ sessionStorage.setItem(draftsKey, JSON.stringify(drafts)); }catch(e){}
+}
+function loadDraft(gid, goid){
+  const key=goid?('o:'+goid):(gid?('g:'+gid):'');
+  var d=key && drafts[key];
+  if(typeof d==='string') d={text:d, atList:[]};
+  document.getElementById('sendText').value=d&&typeof d.text==='string'?d.text:'';
+  atList=d&&Array.isArray(d.atList)?d.atList.filter(function(a){return a&&/[A-Za-z]/.test(a.oid||'')&&a.placeholder;}).map(function(a){return Object.assign({},a);}):[];
+  lastInputValue=document.getElementById('sendText').value;
+  document.getElementById('sendMsg').textContent='';
+  return d&&typeof d.text==='string'?d:{text:'', atList:[]};
+}
+function restoreDrafts(){
+  try{ var s=sessionStorage.getItem(draftsKey); var v=s?JSON.parse(s):null; drafts=v&&typeof v==='object'&&!Array.isArray(v)?v:{}; }catch(e){ drafts={}; }
+  Object.keys(drafts).forEach(function(k){
+    if(k.indexOf('o:')!==0 && k.indexOf('g:')!==0) drafts['g:'+k]=drafts[k];
+  });
+}
+function selectGroup(gid, goid){
+  saveDraft();
+  currentGroup=gid||''; currentGroupOpenid=goid||'';
+  unreadCounts[gid]=0;
+  lastFilterGroup='';
+  document.querySelectorAll('.group-item').forEach(function(e){ e.classList.toggle('active', e.dataset.gid===gid); });
+  loadDraft(gid, goid);
+  load();
+  try{
+    if(window.innerWidth<=768){
+      var sb=document.getElementById('sidebar');
+      var tg=document.getElementById('sideToggle');
+      if(sb){ sb.classList.remove('open'); }
+      if(tg){ tg.classList.remove('open'); tg.textContent='▶'; }
+    }
+  }catch(e){}
+}
+
+// 群名/头像/最后消息/未读 → 左侧会话列表
+async function loadGroups(force){
+  const q=(document.getElementById('gsearch').value||'').trim().toLowerCase();
+  const r=await api('/api/groups');
+  if(!r.ok){ if(r.error==='未登录'){ location.reload(); return; } return; }
+  var list=r.groups||[];
+  if(q) list=list.filter(function(g){ return String(g.group_id||'').indexOf(q)>=0 || String(g.name||'').toLowerCase().indexOf(q)>=0; });
+  // 未读：非当前群若消息数比上次增加，则累计未读
+  var lastCounts=lastGroupCounts||{};
+  for(var i=0;i<list.length;i++){
+    var gid2=list[i].group_id||'';
+    var c=list[i].msg_count||0;
+    if(gid2!==currentGroup){
+      if(lastCounts[gid2]!=null && c>lastCounts[gid2]){
+        unreadCounts[gid2]=(unreadCounts[gid2]||0)+(c-lastCounts[gid2]);
+      }
+      lastCounts[gid2]=c;
+    }
+  }
+  lastGroupCounts=lastCounts;
+  var hash=JSON.stringify(list.map(function(g){return [g.group_id,g.name,g.last_preview,g.last_time,(unreadCounts[g.group_id]||0)];}));
+  if(!force && hash===lastGroupsHash) return;
+  lastGroupsHash=hash;
+  var box=document.getElementById('grouplist');
+  if(!list.length){ box.innerHTML='<div class="empty">暂无群会话</div>'; return; }
+  box.innerHTML=list.map(function(g){
+    var gid=g.group_id||'';
+    var un=unreadCounts[gid]||0;
+    var avt=g.avatar||GROUP_AVATAR;
+    return '<div class="group-item'+(gid===currentGroup?' active':'')+'" data-gid="'+esc(gid)+'" data-goid="'+esc(g.group_openid||'')+'" onclick="selectGroup(this.dataset.gid,this.dataset.goid)">'+
+      '<div class="g-avatar">👥</div>'+
+      '<div class="g-body"><div class="g-name">'+esc(g.name||gid)+'</div>'+
+      '<div class="g-preview">'+esc(g.last_preview||'')+'</div></div>'+
+      '<div class="g-right"><span class="g-time">'+esc(g.last_time||'')+'</span>'+
+      '<span class="g-unread'+(un>0?' show':'')+'">'+(un>99?'99+':un)+'</span></div></div>';
+  }).join('');
+}
+async function load(){
+  if(!currentGroup){ document.getElementById('curName').textContent='未选择群'; return; }
+  const requestedGroup=currentGroup, renderSeq=++lastRenderSeq;
+  const box=document.getElementById('msgs');
+  const r=await api('/api/messages?limit=200&group='+encodeURIComponent(currentGroup));
+  if(requestedGroup!==currentGroup||renderSeq!==lastRenderSeq||!r.ok) return;
+  if(!r.ok){ if(r.error==='未登录'){ location.reload(); return; } return; }
+  const msgs=r.messages||[];
+  syncOpenidNames(msgs);  // 同步 member_openid -> 昵称，供 @ 渲染
+  // 顶部当前群信息
+  document.getElementById('curName').textContent=currentGroup;
+  document.getElementById('curSub').textContent='群号 '+currentGroup+(currentGroupOpenid?(' · OpenID '+esc(currentGroupOpenid.slice(0,12))+'...'):'');
+  document.getElementById('curStats').textContent='共 '+msgs.length+' 条消息';
+  // 倒序：最新在下，聊天室顺序
+  const rev=msgs.slice();
+  let newMsgs=[];
+  const needFull=(currentGroup!==lastFilterGroup || Object.keys(renderedIds).length===0);
+  if(needFull){
+    renderedIds={};
+    if(!rev.length){ box.innerHTML='<div class="empty">该群暂无消息</div>'; }
+    else box.innerHTML=rev.map(renderMsg).join('');
+    for(let i=0;i<rev.length;i++){ if(rev[i].msg_id) renderedIds[rev[i].msg_id]=true; }
+    lastFilterGroup=currentGroup;
+    // 切换群/首载 → 直接滚到底部
+    if(rev.length) box.scrollTop=box.scrollHeight;
+  } else {
+    // 只追加最新未渲染的消息，不重绘已有节点（输入框焦点/内容不丢）
+    for(let i=0;i<rev.length;i++){ if(!renderedIds[rev[i].msg_id]) newMsgs.push(rev[i]); }
+    if(newMsgs.length){
+      // 追加前记录用户是否已在底部；若在底部则追加后滚到底，否则不打断向上翻历史
+      // forceScrollNext 时（刚发送图片/文字）在窗口内无条件滚到底，确保新消息在底部显示
+      var wasAtBottom=forceScrollNext || (box.scrollHeight-box.scrollTop-box.clientHeight < 60);
+      if(box.querySelector('.empty')) box.innerHTML='';
+      box.insertAdjacentHTML('beforeend', newMsgs.map(renderMsg).join(''));
+      for(let i=0;i<newMsgs.length;i++){ if(newMsgs[i].msg_id) renderedIds[newMsgs[i].msg_id]=true; }
+      if(wasAtBottom){ box.scrollTop=box.scrollHeight; }
+    } else if(forceScrollNext && (Date.now()-forceScrollNext < 3000)){
+      // 刚发送但新消息还没进缓存（队列异步/图片上传延迟）→ 也保持滚到底，待消息出现
+      box.scrollTop=box.scrollHeight;
+    }
+    // 新消息已出现或超时后清除强制滚动标记
+    if(newMsgs.length || (Date.now()-forceScrollNext >= 3000)){ forceScrollNext=false; }
+    // 局部更新撤回状态
+    for(let i=0;i<rev.length;i++){
+      const m=rev[i];
+      if(!renderedIds[m.msg_id]) continue;
+      const el=box.querySelector('.msg[data-msgid="'+m.msg_id+'"]');
+      if(!el) continue;
+      applyMessageState(box,m);
+    }
+  }
+}
+function imgSrc(u,localPath){
+  // 本地化图片优先走 /api/image；本地路径缺失但 image_urls.json 有映射时用映射路径（重启后历史图片仍可加载）
+  if(localPath) return '/api/image?sid='+encodeURIComponent(sid)+'&p='+encodeURIComponent(localPath);
+  if(u && imageUrlMap[u]) return '/api/image?sid='+encodeURIComponent(sid)+'&p='+encodeURIComponent(imageUrlMap[u]);
+  // u 本身是本地路径（非 http/data），也走 /api/image 服务，不走相对静态路由（可能 404）
+  if(u && !/^https?:|^data:|^blob:/.test(u)) return '/api/image?sid='+encodeURIComponent(sid)+'&p='+encodeURIComponent(u);
+  return u;
+}
+function imgFail(el){
+  // 加载失败：打印失败路径（确认是否全部 404），再依次回退：本地路径 → 远端代理 → 占位图
+  var failedSrc=el.src||'';
+  try{ console.warn('[中控台] 图片加载失败:', failedSrc, 'data-fb=', el.dataset.fb||''); }catch(e){}
+  // 已到终态 → 显示占位图，不再循环
+  if(el.dataset.f==='dead'){ el.onerror=null; return; }
+  var fb=el.dataset.fb||'';
+  // 1) 当前是 /api/image 本地路径失败 → 回退原始远端 URL（若可用）走代理
+  if(!el.dataset.f && failedSrc.indexOf('/api/image?')===0){
+    el.dataset.f='remote';
+    el.onerror=null;
+    var raw=el.dataset.fb||'';
+    if(raw && raw.indexOf('http')===0){
+      el.src='/api/image_proxy?sid='+encodeURIComponent(sid)+'&url='+encodeURIComponent(raw);
+    } else {
+      el.dataset.f='dead'; el.onerror=null;
+      el.src=DEFAULT_PLACEHOLDER_IMG||DEFAULT_AVATAR;
+    }
+    return;
+  }
+  // 2) 远端 URL 直接失败 → 走代理
+  if(!el.dataset.f){
+    el.dataset.f='proxy'; el.onerror=null;
+    var src=el.dataset.src||failedSrc;
+    if(src.indexOf('http')===0){
+      el.dataset.src=src;
+      el.src='/api/image_proxy?sid='+encodeURIComponent(sid)+'&url='+encodeURIComponent(src);
+      return;
+    }
+  }
+  // 3) 代理也失败 → 显示占位图（不裂图）
+  el.dataset.f='dead'; el.onerror=null;
+  el.src=DEFAULT_PLACEHOLDER_IMG||DEFAULT_AVATAR;
+}
+function avatarFail(el){
+  // 头像加载失败 → 回退默认占位（本地路径已失效则走代理再回退默认）
+  if(el.dataset.f==='proxy'){ el.dataset.f='dead'; el.onerror=null; el.src=el.dataset.fb||DEFAULT_AVATAR; return; }
+  if(el.dataset.f) return;
+  el.dataset.f='proxy'; el.onerror=null;
+  var src=el.dataset.src||el.src;
+  if(src && (src.indexOf('/api/')===0 || src.indexOf('data:')===0)){ el.dataset.f='dead'; el.onerror=null; el.src=el.dataset.fb||DEFAULT_AVATAR; return; }
+  el.dataset.src=src;
+  el.src='/api/image_proxy?sid='+encodeURIComponent(sid)+'&url='+encodeURIComponent(src);
+}
+// 下载链接：经 /api/download 代理，响应头带 Content-Disposition attachment 直接下载，保留原名/扩展名
+function downloadSrc(url, name){
+  if(!url) return '#';
+  return '/api/download?sid='+encodeURIComponent(sid)+'&url='+encodeURIComponent(url)+'&name='+encodeURIComponent(name||'');
+}
+function fmtSize(n){
+  if(!n) return '';
+  n=parseInt(n);
+  if(n>=1024*1024) return (n/1024/1024).toFixed(1)+'MB';
+  if(n>=1024) return Math.round(n/1024)+'KB';
+  return n+'B';
+}
+function videoPlaceholder(vs){
+  var items=(vs||[]).map(function(v){
+    var label='🎬 [视频]';
+    if(v && v.duration){ var d=v.duration; if(d>=1000) d=Math.round(d/1000); label+=' '+d+'秒'; }
+    var sz=fmtSize(v&&v.size);
+    if(sz) label+=' '+sz;
+    // 下载经 /api/download 代理：响应头带 Content-Disposition attachment 直接保存，避免 qqdownload 临时名
+    if(v && v.url) return '<span class="voice">'+label+' <a class="vid-link" href="'+esc(downloadSrc(v.url, v.file||'video.mp4'))+'" download="'+(v.file||'video.mp4')+'" rel="noopener">点击预览/下载</a></span>';
+    return '<span class="voice">'+label+'</span>';
+  }).join('');
+  return items||'<span class="voice">🎬 [视频]</span>';
+}
+function renderForward(fwds){
+  var items=(fwds||[]).map(function(f,i){
+    var txt=f&&f.text?f.text:'';
+    var sender=f&&f.sender?f.sender:'';
+    var atts=(f&&f.attachments||[]).map(function(a){
+      var label=a.type||'附件';
+      var meta=[a.file,a.dims,a.size].filter(Boolean).join(' ');
+      if(meta) label+=' '+meta;
+      if(a.url){
+        if(a.type==='图片') return '<span class="fwd-att">🖼️ '+esc(label)+' <img class="fwd-img" src="'+esc(a.url)+'" loading="lazy" onerror="imgFail(this)" data-fb="'+esc(a.url)+'"></span>';
+        if(a.type==='视频') return '<span class="fwd-att">🎬 '+esc(label)+' <a class="vid-link" href="'+esc(a.url)+'" target="_blank" rel="noopener">点击预览/下载</a></span>';
+        if(a.type==='语音') return '<span class="fwd-att">🔊 '+esc(label)+' <a class="vid-link" href="'+esc(a.url)+'" target="_blank" rel="noopener">点击试听/下载</a></span>';
+        return '<span class="fwd-att">📎 '+esc(label)+' <a class="vid-link" href="'+esc(a.url)+'" target="_blank" rel="noopener">下载</a></span>';
+      }
+      return '<span class="fwd-att">📎 '+esc(label)+'</span>';
+    }).join(' ');
+    return '<div class="fwd-msg"><div class="fwd-head">'+(sender?'<span class="fwd-sender">'+esc(sender)+'</span>':'')+'<span class="fwd-idx">#'+(i+1)+'</span></div>'+
+      (txt?'<div class="fwd-text">'+esc(txt)+'</div>':'')+
+      (atts?'<div class="fwd-atts">'+atts+'</div>':'')+
+      '</div>';
+  }).join('');
+  return '<div class="forward-block"><div class="forward-title" onclick="fwdToggle(this)">📑 群聊的聊天记录 ('+fwds.length+' 条) ▸ 点击展开/收起</div><div class="fwd-msgs">'+items+'</div></div>';
+}
+// 渲染单条消息（气泡：群友在左，机器人在右）
+function renderMsg(m){
+  renderedMessageSig[m.msg_id]=JSON.stringify([m.recalled, m.mentioned_openids||[], m.text||'', m.images||[]]);
+  const banner=m.is_bot&&m.mentioned_openids&&m.mentioned_openids.length&&String(m.text||'').indexOf('<@')<0
+    ?'<div class="at-preview">'+m.mentioned_openids.map(function(oid){return esc('@'+(openidNameMap[oid]||oid));}).join(' ')+'</div>':'';
+  const local=(m.local_paths||[]);
+  // 缩略图绑定点击事件：点击打开 Lightbox 预览原图；多图可切换
+  const imgSrcList=(m.images||[]).map(function(u,i){ return imgSrc(u,local[i]); });
+  const imgs=(m.images||[]).map(function(u,i){
+    // 图片列表存 data-list，点击序号存 data-i；onclick 传 this 从 DOM 读取，避免内联引用局部变量失效
+    return '<img src="'+esc(imgSrcList[i])+'" data-full="'+esc(imgSrcList[i])+'" data-fb="'+esc(u)+'" data-list="'+esc(JSON.stringify(imgSrcList))+'" data-i="'+i+'" loading="lazy" onerror="imgFail(this)" onclick="openLightbox(null,0,this)" style="cursor:pointer">';
+  }).join('');
+  const recTag=m.recalled?'<span class="rec-tag">[已撤回]</span>':'';
+  const icTag=m.intercepted?'<span class="ic-tag">🛡️ 已拦截/已替换</span>':'';
+  const botTag=m.is_bot?'<span class="bot-tag">🤖 Bot</span>':'';
+  const mid=esc(m.member_openid||m.user_id||'');
+  let body='';
+  // 先文本后媒体：文字+图片混合时两样都显示（QQ 习惯）；纯图片/无有效文字时不显示"（空消息）"占位
+  const hasMedia=(m.images&&m.images.length)||(m.voices&&m.voices.length)||(m.videos&&m.videos.length)||(m.files&&m.files.length)||(m.type==='forward')||(m.forwards&&m.forwards.length);
+  const _txt=(m.text||'').trim();
+  const txtHtml=(_txt && (!hasMedia || _txt!=='（空消息）'))?'<div class="t">'+esc(renderAtText(_txt))+'</div>':'';
+  if(m.type==='forward' || (m.forwards&&m.forwards.length)){
+    body=renderForward(m.forwards);
+  } else {
+    if(m.type==='voice' || (m.voices&&m.voices.length)){
+      const vs=(m.voices||[]).map(function(v){
+        var sec=v.duration;
+        if(sec>=1000) sec=Math.round(sec/1000);
+        var label='🔊 [语音]'+(sec?(' '+sec+'秒'):'');
+        var asr=v.asr;
+        if(asr){ label+=' 「'+asr+'」'; }
+        if(v && v.url){ label='<a class="vid-link" href="'+esc(v.url)+'" target="_blank" rel="noopener" title="点击播放/下载语音">'+label+' ▶</a>'; }
+        return '<span class="voice">'+label+'</span>';
+      }).join('');
+      body=(txtHtml?txtHtml:'')+(vs||'<span class="voice">🔊 [语音]</span>');
+    } else if(m.type==='video' || (m.videos&&m.videos.length)){
+      body=(txtHtml?txtHtml:'')+videoPlaceholder(m.videos);
+    } else if(m.type==='file' || (m.files&&m.files.length)){
+      const fs=(m.files||[]).map(function(f){
+        var label='📎 '+(f.name||'附件')+(f.size?(' ('+fmtSize(f.size)+')'):'');
+        if(f && f.url){ label='<a class="vid-link" href="'+esc(f.url)+'" target="_blank" rel="noopener">'+label+' ⬇ 下载</a>'; }
+        return '<div class="file-item">'+label+'</div>';
+      }).join('');
+      body=(txtHtml?txtHtml:'')+'<div class="fwd-atts">'+fs+'</div>';
+    } else if(imgs){
+      body=(txtHtml?txtHtml:'')+'<div class="imgs">'+imgs+'</div>';
+    } else {
+      body=(txtHtml?txtHtml:'')+'';
+    }
+  }
+  const noOpenid=!m.group_openid;
+  const noRecMsgId=!m.msg_id;
+  // 撤回时限：官方限制 2 分钟内可撤回，超过则禁用撤回按钮并提示可能失败
+  const recallExpired=isRecallExpired(m);
+  // 机器人自己消息不显示/禁用禁言按钮
+  const canMute=!m.is_bot && mid && !noOpenid;
+  const muteBtn=canMute
+    ? '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+mid+'" data-msgid="'+esc(m.msg_id)+'" onclick="mute(this)">禁言</button>'
+    : '<button class="btn-red" disabled title="'+(m.is_bot?'不能禁言机器人自己':'历史记录缺少 OpenID')+'">禁言</button>';
+  // 撤回：需真实官方 msg_id；机器人消息带官方 id 也可撤回；超时限禁用并提示可能失败
+  const canRecall=!m.recalled && !noOpenid && !noRecMsgId && !/^(local_|hist_)/.test(m.msg_id||'') && !recallExpired;
+  const recallBtn=canRecall
+    ? '<button class="btn-red recall-btn" data-gid="'+esc(m.group_id)+'" data-goid="'+esc(m.group_openid)+'" data-mid="'+esc(m.msg_id)+'" onclick="recall(this)">撤回</button>'
+    : '<button class="btn-red recall-btn" disabled title="'+(m.recalled?'已撤回':(recallExpired?'已超过撤回时限，可能无法撤回':(noOpenid||noRecMsgId?'历史记录缺少 OpenID':'无法撤回')))+'">'+(m.recalled?'已撤回':'撤回')+'</button>';
+  // 仅检查真实成员 openid；不按 30 位截断或限制。不能 @ 机器人自身。
+  const canAt=!m.is_bot && !!m.member_openid && /[A-Za-z]/.test(m.member_openid||'');
+  const atBtn=canAt
+    ? '<button class="btn" data-nick="'+esc(m.nickname)+'" data-oid="'+esc(m.member_openid)+'" onclick="atMember(this)">@</button>'
+    : '<button class="btn" disabled title="'+(m.is_bot?'不能@机器人自己':(!m.member_openid?'缺少完整 member_openid，无法@':'缺少真实 OpenID，无法@'))+'">@</button>';
+  const mRec=mid?muteInfo[mid]:null;
+  const initMuteBadge=(mRec && mRec.remaining>0)?'<span class="mute-badge">🔇 禁言中 '+mRec.remaining+'s</span>':'';
+  // 头像：消息自带 avatar 优先；历史消息缺 avatar 时用 openidAvatarMap（member_openid -> 缓存路径）
+  const avt0=m.avatar||(m.member_openid?openidAvatarMap[m.member_openid]:'')||DEFAULT_AVATAR;
+  // 本地缓存头像路径经 /api/image 渲染；远程/占位/机器人图直接 src；data: 直接用
+  const avtSrc=(avt0&&!avt0.startsWith('http')&&!avt0.startsWith('data:')&&avt0!==DEFAULT_AVATAR&&avt0!==GROUP_AVATAR)
+    ? ('/api/image?sid='+encodeURIComponent(sid)+'&p='+encodeURIComponent(avt0))
+    : avt0;
+  const isBot=m.is_bot;
+  return '<div class="msg '+(isBot?'bot':'member')+(m.recalled?' recalled':'')+'" data-msgid="'+esc(m.msg_id)+'" data-member="'+esc(mid)+'">'+
+    '<img class="m-avatar" src="'+esc(avtSrc)+'" data-fb="'+DEFAULT_AVATAR+'" loading="lazy" onerror="avatarFail(this)">'+
+    '<div class="m-bubble">'+
+      '<div class="m-head">'+botTag+'<span class="m-nick">'+esc(m.nickname)+'</span>'+banner+
+        (m.user_id?'<span class="m-id">('+esc(m.user_id)+')</span>':'')+
+        '<span class="m-type">'+esc(m.type||'text')+'</span>'+
+        '<span class="m-time">'+esc(m.time)+'</span></div>'+
+      body+
+      '<div class="m-meta">'+recMetal+icTag+initMuteBadge+'<span class="m-id">ID: '+esc(m.msg_id)+'</span>'+
+        atBtn+recallBtn+muteDurControl(m)+muteBtn+'</div>'+
+    '</div></div>';
+}
+// 禁言时长下拉 + 自定义输入
+var MUTE_PRESETS=['1m','5m','10m','30m','1h','12h','1d','7d','30d'];
+function muteDurControl(m){
+  var cur=sessionStorage.getItem('wp_mute_dur_'+m.msg_id)||'';
+  var isCustom=cur && MUTE_PRESETS.indexOf(cur)<0;
+  var opts=MUTE_PRESETS.map(function(p){return '<option value="'+p+'"'+(cur===p?' selected':'')+'>'+p+'</option>';}).join('');
+  var sel='<select class="dur-select" data-msgid="'+esc(m.msg_id)+'" onchange="durChange(this)">'+
+    '<option value="">档位</option>'+opts+'<option value="custom">自定义</option></select>';
+  var cust=isCustom
+    ? '<input class="dur-custom" data-msgid="'+esc(m.msg_id)+'" value="'+esc(cur)+'" title="禁言时长，支持 s/m/h/d 如 30s 5m 2h 1d">'
+    : '<input class="dur-custom" data-msgid="'+esc(m.msg_id)+'" style="display:none" title="禁言时长，支持 s/m/h/d 如 30s 5m 2h 1d">';
+  return sel+cust;
+}
+function durChange(sel){
+  var msgid=sel.dataset.msgid;
+  var cust=document.querySelector('.dur-custom[data-msgid="'+msgid+'"]');
+  if(sel.value==='custom'){ if(cust) cust.style.display='inline-block'; }
+  else {
+    if(cust){ cust.style.display='none'; cust.value=''; }
+    if(sel.value) sessionStorage.setItem('wp_mute_dur_'+msgid, sel.value);
+    else sessionStorage.removeItem('wp_mute_dur_'+msgid);
+  }
+}
+function startMuteTicker(){
+  if(muteTicker) return;
+  muteTicker=setInterval(function(){
+    var now=Date.now();
+    for(var mid in muteInfo){
+      var rec=muteInfo[mid];
+      if(!rec){ delete muteInfo[mid]; continue; }
+      rec.remaining=Math.max(0, Math.round((rec.until-now)/1000));
+      if(rec.remaining<=0){ delete muteInfo[mid]; }
+    }
+    updateMuteBadges();
+  },1000);
+}
+function updateMuteBadges(){
+  var box=document.getElementById('msgs');
+  if(!box) return;
+  var nodes=box.querySelectorAll('.msg[data-member]');
+  for(var i=0;i<nodes.length;i++){
+    var el=nodes[i];
+    var mid=el.dataset.member||'';
+    var rec=mid?muteInfo[mid]:null;
+    var badge=el.querySelector('.mute-badge');
+    if(rec && rec.remaining>0){
+      if(!badge){
+        badge=document.createElement('span');
+        badge.className='mute-badge';
+        var meta=el.querySelector('.m-meta');
+        if(meta) meta.insertBefore(badge, meta.firstChild);
+      }
+      badge.textContent='🔇 禁言中 '+rec.remaining+'s';
+    } else if(badge){
+      badge.remove();
+    }
+  }
+}
+async function syncMuteStatus(){
+  try{
+    var r=await api('/api/mute/status');
+    if(!r.ok || !r.mutes) return;
+    var next={};
+    var now=Date.now();
+    for(var i=0;i<r.mutes.length;i++){
+      var m=r.mutes[i];
+      if(m.remaining_seconds>0 && m.member_openid){
+        next[m.member_openid]={remaining:m.remaining_seconds, until:now+m.remaining_seconds*1000};
+      }
+    }
+    muteInfo=next;
+    updateMuteBadges();
+  }catch(e){}
+}
+async function recall(btn){
+  const gid=btn.dataset.gid, goid=btn.dataset.goid||gid, mid=btn.dataset.mid;
+  if(!mid||recallingIds.has(mid)||btn.disabled){return;}
+  if(!confirm('确认撤回？'))return;
+  recallingIds.add(mid);
+  btn.disabled=true;btn.textContent='撤回中...';
+  try{
+    const r=await api('/api/recall',{method:'POST',body:JSON.stringify({group_id:gid,group_openid:goid,msg_id:mid,admin:adminLabel()})});
+    if(r.ok){
+      btn.textContent='已撤回';btn.disabled=true;
+      const msgEl=btn.closest('.msg');if(msgEl)msgEl.classList.add('recalled');
+      btn.parentElement.querySelectorAll('.rec-tag').forEach(function(e){e.remove();});
+      btn.parentElement.insertAdjacentHTML('afterbegin','<span class="rec-tag">[已撤回]</span>');
+      if(currentGroup===gid)load();
+    }else{
+      btn.disabled=false;btn.textContent='撤回'; // 失败不锁定按钮也不标已撤回，允许重试
+      alert(mapRecallErrorToMessage(r.error));
+    }
+  }catch(e){
+    btn.disabled=false;btn.textContent='撤回';alert('撤回请求异常：'+(e&&e.message?e.message:e));
+  } finally {
+    recallingIds.delete(mid);
+  }
+}
+function adminLabel(){
+  return localStorage.getItem('wp_admin')||('web-admin#'+String(sid).slice(0,6));
+}
+async function mute(btn){
+  const gid=btn.dataset.gid, mid=btn.dataset.mid, msgId=btn.dataset.msgid;
+  if(!mid){alert('无法确定成员 OpenID（可能是私聊或历史消息），禁言失败');return;}
+  const sel=document.querySelector('.dur-select[data-msgid="'+msgId+'"]');
+  const cust=document.querySelector('.dur-custom[data-msgid="'+msgId+'"]');
+  let dur='';
+  if(sel && sel.value==='custom'){ dur=(cust?cust.value:'').trim(); }
+  else if(sel && sel.value){ dur=sel.value; }
+  if(!dur){ alert('请选择或输入禁言时长'); return; }
+  if(!confirm('确认禁言该成员 '+dur+' ？'))return;
+  btn.disabled=true;btn.textContent='禁言中...';
+  const r=await api('/api/mute',{method:'POST',body:JSON.stringify({group_id:gid,member_id:mid,duration:dur,admin:adminLabel()})});
+  btn.disabled=false;btn.textContent='禁言';
+  if(r.ok){
+    sessionStorage.removeItem('wp_mute_dur_'+msgId);
+    if(sel){ sel.value=''; }
+    if(cust){ cust.style.display='none'; cust.value=''; }
+    var secs=parseDurSec(dur);
+    if(secs>0){
+      muteInfo[mid]={remaining:secs, until:Date.now()+secs*1000};
+      startMuteTicker();
+      updateMuteBadges();
+    }
+    alert('已禁言 '+dur);
+  } else {
+    alert(r.error||'禁言失败');
+  }
+}
+function parseDurSec(s){
+  if(!s) return 0;
+  s=String(s).trim().toLowerCase();
+  var m=/^([0-9]+)\s*(s|m|h|d|sec|min)?$/.exec(s);
+  if(!m) return 0;
+  var n=parseInt(m[1]);
+  var u=(m[2]||'s');
+  if(u==='m'||u==='min') return n*60;
+  if(u==='h') return n*3600;
+  if(u==='d') return n*86400;
+  return n;
+}
+// 撤回时限：官方 2 分钟内可撤回；消息时间超过 2 分钟返回 true（禁用撤回按钮）
+function isRecallExpired(m){
+  var t=m&&m.time?String(m.time):'';
+  if(!t) return false;
+  var p=t.split(':');
+  if(p.length!==3) return false;
+  var msgSecs=parseInt(p[0])*3600+parseInt(p[1])*60+parseInt(p[2]);
+  var now=new Date();
+  var nowSecs=now.getHours()*3600+now.getMinutes()*60+now.getSeconds();
+  var diff=nowSecs-msgSecs;
+  if(diff<0) diff+=86400; // 跨天
+  return diff>120;  // 超过 2 分钟
+}
+function rememberInput(key, value){
+  if(!key) return;
+  if(value) inputHistory[key]=value; else delete inputHistory[key];
+  const key2=currentDraftKey();
+  if(key===key2){
+    drafts[key]={text:value,atList:atList.map(function(a){return Object.assign({},a);})};
+    try{ sessionStorage.setItem(draftsKey,JSON.stringify(drafts)); }catch(e){}
+  }
+}
+function syncMentions(ev){
+  const value=document.getElementById('sendText').value;
+  if(value===lastInputValue) return;
+  const previous=lastInputValue;
+  // 比较修改前后字符串，精确得到被替换区间；删除/改写 @占位符才同步移除 mention。
+  let prefix=0;
+  while(prefix<previous.length && prefix<value.length && previous[prefix]===value[prefix]) prefix++;
+  let suffix=0;
+  while(suffix<previous.length-prefix && suffix<value.length-prefix && previous[previous.length-1-suffix]===value[value.length-1-suffix]) suffix++;
+  const editStart=prefix, editEnd=previous.length-suffix, delta=value.length-previous.length;
+  const keep=[];
+  for(const a of atList){
+    if(editEnd<=a.start){
+      a.start+=delta; a.end+=delta;
+    }else if(editStart<a.end){
+      if(!(editStart===editEnd && (editStart===a.start||editStart===a.end))) continue;
+      if(editStart===a.start){a.start+=delta;a.end+=delta;}
+    }
+    if(a.start>=0&&a.end<=value.length&&value.slice(a.start,a.end)===a.placeholder) keep.push(a);
+  }
+  atList=keep.sort(function(a,b){return a.start-b.start;});
+  lastInputValue=value;
+  rememberInput(currentDraftKey(),value);
+}
+function atMember(btn){
+  const oid=btn.dataset.oid||'', nick=btn.dataset.nick||'';
+  if(!/[A-Za-z]/.test(oid)){alert('缺少完整 member_openid，无法@');return;}
+  const input=document.getElementById('sendText');
+  const start=Number.isInteger(input.selectionStart)?input.selectionStart:input.value.length;
+  const end=Number.isInteger(input.selectionEnd)?Math.max(start,input.selectionEnd):input.value.length;
+  let placeholder='@'+(nick||oid);
+  let seq=2;
+  while(input.value.indexOf(placeholder)>=0 || atList.some(function(a){return a.placeholder===placeholder;})) placeholder='@'+(nick||oid)+'('+(seq++)+')';
+  const delta=placeholder.length-(end-start);
+  atList=atList.filter(function(a){
+    if(a.end<=start) return true;
+    if(a.start>=end){ a.start+=delta; a.end+=delta; return true; }
+    return false;   // 被新插入文本覆盖的旧 @ 已不是原占位符，丢弃 mention
+  });
+  input.value=input.value.slice(0,start)+placeholder+input.value.slice(end);
+  atList.push({oid:oid,nick:nick,placeholder:placeholder,start:start,end:start+placeholder.length});
+  atList.sort(function(a,b){return a.start-b.start;});
+  input.setSelectionRange(start+placeholder.length,start+placeholder.length);
+  function setSelection(s,e){ const i=document.getElementById('sendText'); if(typeof i.setRangeText==='function' && !i.disabled) return i.setRangeText(s,i.selectionStart,i.selectionEnd,'end'); const st=i.selectionStart||0, en=Math.max(st,i.selectionEnd??st); i.value=i.value.slice(0,st)+s+i.value.slice(en); i.setSelectionRange(st+s.length,st+s.length); }
+  function insertAtCursor(s){ setSelection(s,s.length); }
+  function removeMention(i){ const d=atList[i].end-atList[i].start; document.getElementById('sendText').setSelectionRange(atList[i].start,atList[i].end); setSelection('', ''); }
+  lastInputValue=input.value;
+  saveDraft();
+  input.focus();
+}
+function syncAtListWithText(text){ return atList.filter(function(a){return a.start>=0&&a.end<=text.length&&a.end>a.start&&text.slice(a.start,a.end)===a.placeholder;});}
+async function doSend(){
+  if(sending) return;
+  const msg=document.getElementById('sendMsg');
+  const btn=document.querySelector('.sendbar .btn-green'), origBtn=btn?btn.textContent:'';
+  const input=document.getElementById('sendText'), goid=currentGroupOpenid||currentGroup;
+  if(!currentGroup||!goid){msg.textContent='请先在左侧选择群';msg.style.color='var(--red)';return;}
+  const text=input.value;
+  if(!text.trim()&&!pendingImages.length){msg.textContent='请输入发送内容或粘贴图片（可先@人再输入文字）';msg.style.color='var(--red)';return;}
+  const items=pendingImages.slice();
+  let draft=loadDraft(currentGroup,currentGroupOpenid);
+  const origin=atList.filter(function(a){return a.end<=text.length&&text.slice(a.start,a.end)===a.placeholder;});
+  const clean=origin.reduce(function(t,a){return t.split(a.placeholder).join('');},text).replace(/^\s+|\s+$/g,'');
+  const atOids=origin.map(function(a){return a.oid;});
+  sending=true;
+  if(btn){btn.disabled=true;btn.textContent='发送中...';}
+  try{
+    let imageError='';
+    if(items.length){
+      const results=await Promise.all(items.map(async function(im){
+        try{return await api('/api/send_image',{method:'POST',body:JSON.stringify({group_openid:goid,image:im.dataUrl,filename:im.filename})});}
+        catch(e){return {ok:false,error:'网络错误'};}
+      }));
+      const ok=results.filter(function(r){return r.ok;}).length;
+      if(ok){pendingImages=pendingImages.filter(function(i){return !items.some(function(x){return x.id===i.id;});});renderImgPreviews();}
+      if(ok!==items.length) imageError='已发送 '+ok+' 张，'+(items.length-ok)+' 张失败：'+(results.find(function(r){return !r.ok;}).error||'发送失败');
+    }
+    if(!clean){
+      msg.textContent=imageError||'已发送图片到原群';msg.style.color=imageError?'var(--red)':'var(--green)';
+      if(imageError&&items.length) { const e=results.find(function(r){return !r.ok;});if(e&&e.timed_out){msg.textContent+='（响应超时，请刷新确认）';alert(msg.textContent);} }
+      return;
+    }
+    let r;
+    sentDraftChanged=function(){if(inputHistory[goid]===text)delete inputHistory[goid];};
+    try{
+      r=await api('/api/send',{method:'POST',body:JSON.stringify({group_openid:goid,text:clean,at_openids:atOids})});
+    }finally{sentDraftChanged=null;}
+    if(r&&!r.ok&&r.error==='网络错误'){
+      try{sessionStorage.setItem(draftsKey,JSON.stringify(drafts));}catch(e){}
+    }
+    if(r&&r.ok){
+      if(currentDraftKey()==='o:'+goid){input.value='';atList=[];lastInputValue='';}
+      draft={text:'',atList:[]};
+      drafts['o:'+goid]=draft;
+      delete inputHistory[goid];
+    }
+    msg.textContent=(imageError?imageError+'；':'')+(r&&r.ok?'已发送到当前群'+(r.timed_out?'（响应超时）':''):mapErrorToMessage(r&&r.error));
+    msg.style.color=r.ok&&!imageError?'var(--green)':'var(--red)';
+    if(r.ok){
+      restoreDraftStorageText(draft.text);
+      forceScrollNext=Date.now();
+      if(currentDraftKey()==='o:'+goid)load();
+    }else if(r&&r.timed_out){
+      alert(mapErrorToMessage(r.error)+'，请刷新后确认是否已发送');
+    }
+  }catch(e){
+    msg.textContent='发送异常：'+(e&&e.message?e.message:e);msg.style.color='var(--red)';
+  }finally{
+    sentDraftChanged=null;
+    sending=false;
+    if(btn){btn.disabled=false;btn.textContent=origBtn;}
+  }
+}
+/* SEND_FINAL_REVIEW */
+(async function init(){ checkAuth(); })();
+</script>
+</body>
+</html>

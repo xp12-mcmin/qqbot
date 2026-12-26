@@ -2720,7 +2720,7 @@ async def delete_official_group_message(group_openid: str, message_id: str) -> t
     """
     官方 API 撤回群消息（DELETE /v2/groups/{group_openid}/messages/{message_id}）
     官方限制：消息发出后 2 分钟内可撤回，且机器人需有群管理权限。
-    返回 (success: bool, error: str|None)
+    返回 (success: bool, error: str|None)。网络层抛错不等于腾讯确认撤回。
     """
     try:
         if not group_openid:
@@ -2736,14 +2736,15 @@ async def delete_official_group_message(group_openid: str, message_id: str) -> t
         headers = {"Authorization": f"QQBot {token}"}
         print(f"[官方适配] 📤 撤回群消息: DELETE {url}")
         async with aiohttp.ClientSession() as session:
-            async with session.delete(url, headers=headers, timeout=10) as resp:
+            async with session.delete(url, headers=headers, timeout=aiohttp.ClientTimeout(total=10, connect=5)) as resp:
                 resp_body = await resp.text()
                 if resp.status in (200, 204):
                     print(f"[官方适配] ✅ 群消息撤回成功: {message_id}")
                     return True, None
-                else:
-                    print(f"[官方适配] ❌ 群消息撤回失败: HTTP {resp.status} - {resp_body}")
-                    return False, f"HTTP {resp.status} {resp_body[:300]}"
+                print(f"[官方适配] ❌ 群消息撤回失败: HTTP {resp.status} - {resp_body}")
+                return False, f"HTTP {resp.status} {resp_body[:300]}"
+    except asyncio.TimeoutError:
+        return False, "撤回请求超时，结果未知，请稍后刷新确认"
     except Exception as e:
         import traceback
         _tb = traceback.format_exc()

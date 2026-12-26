@@ -17907,37 +17907,9 @@ def resolve_image_path(path: str) -> Optional[str]:
 async def delete_official_group_message(group_openid: str, message_id: str) -> tuple:
     """官方 API 撤回群消息（DELETE /v2/groups/{group_openid}/messages/{message_id}）
     官方限制：消息发出后 2 分钟内可撤回，且机器人需有群管理权限。
-    返回 (success: bool, error: str|None)"""
-    try:
-        if not group_openid:
-            return False, "缺少 group_openid"
-        if not message_id:
-            return False, "缺少 message_id"
-
-        token = ensure_token()
-        if not token:
-            return False, "无有效 Token"
-
-        url = f"https://api.bot.qq.com/v2/groups/{group_openid}/messages/{message_id}"
-        headers = {"Authorization": f"QQBot {token}"}
-        print(f"[官方适配] 📤 撤回群消息: DELETE {url}")
-        async with aiohttp.ClientSession() as session:
-            async with session.delete(url, headers=headers, timeout=10) as resp:
-                resp_body = await resp.text()
-                if resp.status in (200, 204):
-                    print(f"[官方适配] ✅ 群消息撤回成功: {message_id}")
-                    return True, None
-                elif "40064010" in resp_body:
-                    # 40064010 = 消息已被本机器人撤回 → 视为「已撤回（幂等成功）」，不重试、不当严重错误
-                    print(f"[官方适配] ⏭️ 消息已被本机器人撤回（40064010），视为已撤回成功: {message_id}")
-                    return True, "该消息已撤回"
-                else:
-                    print(f"[官方适配] ❌ 群消息撤回失败: HTTP {resp.status} - {resp_body[:300]}")
-                    return False, _提取官方错误(resp_body, resp.status)
-    except Exception as e:
-        import traceback
-        print(f"[官方适配] ❌ 群消息撤回异常: {type(e).__name__}: {e}\n{traceback.format_exc()}")
-        return False, f"异常[{type(e).__name__}] {e}"
+    仅把腾讯确认的成功（200/204）当成成功；40064010 等拒绝原样返回，结果未知也不冒充成功。"""
+    import official_bot_adapter as _撤回适配
+    return await _撤回适配.delete_official_group_message(group_openid, message_id)
 
 
 # ==================== 防人机验证按钮（官方群聊规范） ====================
@@ -17977,22 +17949,17 @@ async def 发送图文入群欢迎(群openid: str, 新人openid: str,
                        自定义文案: str = None,
                        附加提示: str = None,
                        带验证按钮: bool = False) -> bool:
-    """入群欢迎（QQ 官方 API）——单次发送《终末地》图文，失败即止。
+    """入群欢迎（QQ 官方 API）——默认一条图文混排消息。
 
-    【重要】GROUP_MEMBER_ADD 事件不提供可用的被动回复凭证，
-    所以这里只发**一条主动消息**（不带 msg_id / event_id），发一次就结束：
-      · 200       → 发送成功
-      · 40034105  → 本群未开启「允许主动在群聊内发言」，打印一行提示后中断
-      · 其他错误  → 打印一次错误后中断
-
-    不重试、不降级、不发本地端口请求。
-
-    返回 True 表示发送成功。
+    先上传欢迎图片取得 file_info，再用官方群聊富媒体格式（msg_type=7）
+    在同一条消息发送图片、欢迎文本、完整 member_openid 的 @新成员和入群时间。
+    只有混排消息发送失败时，才降级为「图片一条 + 文字一条」并递增 msg_seq。
+    中控台默认只记录这一条完整消息（文本、图片路径、@目标、真实 msgid）。
     """
     import aiohttp as _aiohttp
     from datetime import datetime as _dt
 
-    if not 群openid:
+    if not 群openid or not 新人openid:
         print("[入群欢迎] ❌ 缺少 group_openid，无法发送")
         return False
 
@@ -18015,16 +17982,13 @@ async def 发送图文入群欢迎(群openid: str, 新人openid: str,
             f"📜 请熟读群规，文明发言。\n"
             f"☁️ 我是云朵，不要骂我，千万别试哦。"
         )
+    if _进入时间 not in _文本 and "进入时间" not in _文本 and "入群时间" not in _文本:
+        _文本 += f"\n\n🕒 入群时间：{_进入时间}"
     if 附加提示:
         _文本 += f"\n\n{附加提示}"
 
-    # ---------- 单次发送：有图则图文(msg_type=7)，无图降级纯文本(msg_type=0) ----------
-    # 走统一发送出口，成功后记录到网页中控台（类型/文本/group_openid/真实msgid/发送者=Bot）
+    # ---------- 默认单条图文混排；失败才降级两条 ----------
     try:
-        _token = ensure_token()
-        if not _token:
-            print("[入群欢迎] ❌ 无有效 Token")
-            return False
         # 确定图片路径：调用方传入 > 默认《终末地》欢迎图
         _img = None
         if 图片路径 and os.path.exists(图片路径):
@@ -18033,31 +17997,64 @@ async def 发送图文入群欢迎(群openid: str, 新人openid: str,
             _img = _默认欢迎图
         print(f"[入群欢迎] 🎯 图片路径选择: 传入={bool(图片路径)} 默认图存在={os.path.exists(_默认欢迎图)} _img={os.path.basename(_img) if _img else 'None（将纯文本）'}")
 
-        # ===== 带图 → 先发图片，再单独发文字（msg_type=7 媒体消息不携带 content，避免拒收）=====
-        _img_ok = True
+        if 新人openid not in _文本:
+            _文本 = f"<@{新人openid}> {_文本}"
+        _gid = next((str(_fk) for _fk, _fo in (getattr(_oba0, "group_id_map", {}) or {}).items()
+                     if str(_fo) == str(群openid)), "") or str(openid_to_int(群openid))
+        # 欢迎事件无当前用户消息可引用时是主动消息；只有调用方提供 msg_id 时才占号。
+        _msg_id = getattr(_oba0, "get_group_msg_id", lambda *_: None)(_gid)
+        _发送 = {"group_openid":群openid, "bypass_check":True, "no_retry":True,
+                "at_openids":[str(新人openid)]}
+        if _msg_id:
+            _发送.update(official_msg_id=_msg_id)
+
+        # ① 默认：一条消息同时发送图片 + 文本 + @新成员 + 入群时间。
+        # 统一出口内先 upload_image_official_group 拿到 file_info，再发送 msg_type=7 + content + mentions。
         if _img:
-            _img_ok = await send_message_official(
-                f"[CQ:image,file=file:///{os.path.abspath(_img)}]",
-                group_openid=群openid, bypass_check=True, no_retry=True)
-            _img_ok = bool(_img_ok[0]) if isinstance(_img_ok, tuple) else bool(_img_ok)
-        # 无论图片成功与否都发文字（除非主动发言权限被拒）
-        _ok_欢迎 = await send_message_official(
-            _文本, group_openid=群openid, bypass_check=True, no_retry=True)
-        if isinstance(_ok_欢迎, tuple):
-            _ok_flag = bool(_ok_欢迎[0])
-            _ok_err = str(_ok_欢迎[1] or "") if len(_ok_欢迎) >= 2 else ""
-        else:
-            _ok_flag = bool(_ok_欢迎)
-            _ok_err = ""
-        if _ok_flag or _img_ok:
-            print(f"[入群欢迎] ✅ 已发送并记录到中控台: 群={str(群openid)[:12]}... 新人={str(新人openid)[:12]}...")
-            return True
-        # 失败：透出官方错误码/原因
-        if "40034105" in _ok_err:
-            print("⚠️ 本群未开启主动发言权限，跳过欢迎")
+            _混排发送 = dict(_发送)
+            if _msg_id:
+                _混排seq, _ = await _oba0.分配msg_seq(_msg_id)
+                _混排发送["official_msg_seq"] = _混排seq
+            _混排内容 = f"[CQ:image,file=file:///{os.path.abspath(_img)}] {_文本}"
+            _混排ok = bool(await send_message_official(_混排内容, **_混排发送))
+            if _混排ok:
+                print(f"[入群欢迎] ✅ 图文混排单条已发送并记录到中控台: 群={str(群openid)[:12]}... 新人={str(新人openid)[:12]}...")
+                return True
+            print(f"[入群欢迎] ⚠️ 图文混排发送失败，降级拆两条: {LAST_SEND_ERROR or '未知原因'}")
+
+            # ② 仅混排失败：降级图片 + 文本两条，msg_seq 接着混排的号继续递增。
+            _fallback_seqs = []
+            if _msg_id:
+                _, _fallback_seqs = await _oba0.分配msg_seq(_msg_id, reserve=2)
+            _图片发送 = dict(_发送)
+            _图片发送.pop("at_openids", None)   # 纯图片消息不携带 @/文本
+            if _fallback_seqs:
+                _图片发送["official_msg_seq"] = _fallback_seqs[0]
+            _img_ok = bool(await send_message_official(
+                f"[CQ:image,file=file:///{os.path.abspath(_img)}]", **_图片发送))
+            if not _img_ok:
+                print(f"[入群欢迎] ❌ 降级图片未发出: {LAST_SEND_ERROR}")
+                return False
+            _文字发送 = dict(_发送)
+            if _fallback_seqs:
+                _文字发送["official_msg_seq"] = _fallback_seqs[-1]
+            _文本ok = bool(await send_message_official(_文本, **_文字发送))
+            if _文本ok:
+                print(f"[入群欢迎] ✅ 已降级为两条发送并记录到中控台: 群={str(群openid)[:12]}... 新人={str(新人openid)[:12]}...")
+                return True
+            print(f"[入群欢迎] ❌ 降级文字未发出: {LAST_SEND_ERROR}")
             return False
-        print(f"[入群欢迎] ❌ 发送失败: {_ok_err or str(_ok_欢迎)}")
-        return False
+
+        # 无图片：单条带 @ 的纯文本欢迎。
+        if _msg_id:
+            _文字seq, _ = await _oba0.分配msg_seq(_msg_id)
+            _发送["official_msg_seq"] = _文字seq
+        _ok_flag = bool(await send_message_official(_文本, **_发送))
+        if _ok_flag:
+            print(f"[入群欢迎] ✅ 已发送并记录到中控台: 群={str(群openid)[:12]}... 新人={str(新人openid)[:12]}...")
+        else:
+            print(f"[入群欢迎] ❌ 文字未发出: {LAST_SEND_ERROR}")
+        return _ok_flag
     except asyncio.TimeoutError:
         print("[入群欢迎] ⏱️ 发送超时（30s），跳过")
     except Exception as _e:
@@ -18755,24 +18752,32 @@ def _提取官方错误(resp_body: str, resp_status: int = 0) -> str:
 
     官方错误体样例：
       {"message":"消息发送失败，机器人非群成员","code":11293,"err_code":40034101,"trace_id":"..."}
-    返回如 "HTTP 400 [11293] 消息发送失败，机器人非群成员"（同时保留 err_code 方便前端识别）。
-    解析不出则返回原始摘要。
+    返回如 "HTTP 400 [11293] err_code=40034105 消息发送失败，机器人非群成员"。
+    优先保留腾讯明确的业务 code/err_code/message，解析不出则返回 HTTP 与原始摘要。
     """
     import json as _json
     try:
         _j = _json.loads(resp_body or "{}")
-        _code = _j.get("code")
-        _err_code = _j.get("err_code")
-        _msg = _j.get("message") or _j.get("msg") or _j.get("error_description") or ""
-        if _code is not None:
-            _s = f"HTTP {resp_status} [{_code}]"
-            if _err_code is not None and str(_err_code) != str(_code):
-                _s += f" err_code={_err_code}"
-            if _msg:
-                _s += f" {str(_msg)[:120]}"
-            return _s
-    except Exception:
-        pass
+        _j = _json.loads(resp_body) if resp_body and isinstance(resp_body, str) else resp_body
+        if isinstance(_j, dict):
+            _err = _j.get("error")
+            if isinstance(_err, dict):
+                _j = dict(_err, **{k: v for k, v in _j.items() if k != "error"})
+            _code = _j.get("code") if _j.get("code") is not None else _j.get("err_code")
+            _err_code = _j.get("err_code") if _j.get("err_code") is not None else _j.get("code")
+            _msg = _j.get("message") or _j.get("msg") or _j.get("error_description") or ""
+            # err_code 才是业务码；普通 code=11244 常只是通用 HTTP 错误，不能掩盖 40034105。
+            _codes = [str(c) for c in dict.fromkeys([_code, _err_code]) if c is not None and str(c)]
+            _business = [c for c in _codes if str(c).startswith("400") and len(str(c)) == 8]
+            if not _business and _codes and str(_codes[0]) == "0":
+                _codes = []
+            if _codes:
+                _s = _codes[0]
+                if str(_err_code) not in (str(_code), "None", ""):
+                    _s = f"[{_s}] err_code={_err_code}"
+                return f"HTTP {resp_status} {_s}" + (f" {str(_msg)[:240]}" if _msg else "")
+    except Exception as _e:
+        print(f"[官方适配] ⚠️ 解析错误体失败: {_e}")
     return f"HTTP {resp_status} {str(resp_body or '')[:160]}"
 
 
@@ -18811,7 +18816,7 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
     token = ensure_token()
     if not token:
         print("[官方适配] ❌ 无有效 Token")
-        return False
+        return (False, "无有效 Token", _最终发送文本, _气囊拦截)
     
     headers = {"Authorization": f"QQBot {token}", "Content-Type": "application/json"}
     import re
@@ -18869,9 +18874,51 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
                 "msg_type": 7,
                 "media": {"file_info": file_info},
             }
-            # 注意：msg_type=7 媒体消息不携带 content 字段（部分版本 API 会拒收导致图片发送失败）
+            # 官方群聊图文：图片(file_info) + 同一条消息的 content + mentions。
+            # 仅图片消息仍不带 content；带正文时优先走混排，失败由调用方降级拆两条。
+            _混排正文 = re.sub(r'\[CQ:image[^\]]*\]', '', message).strip()
+            _混排正文 = re.sub(r'\[CQ:[^\]]+\]', '', _混排正文).strip()
+            if _混排正文:
+                try:
+                    import official_bot_adapter as _oba_img
+                    _img_uid_map = getattr(_oba_img, "user_id_map", {}) or {}
+                    _img_at_ids = []
+                    def _img_at(mm):
+                        _v = mm.group(1).strip()
+                        _oid = _img_uid_map.get(str(_v), _v)
+                        if any(c.isalpha() for c in str(_oid)):
+                            if _oid not in _img_at_ids:
+                                _img_at_ids.append(_oid)
+                            return f"<@{_oid}>"
+                        return ""
+                    _混排正文 = re.sub(r'\[CQ:at,qq=([^\]]+)\]', _img_at, _混排正文)
+                    _混排正文 = re.sub(r'<@([^>]+)>', _img_at, _混排正文)
+                    for _ao in (at_openids if isinstance(at_openids, (list, tuple, set)) else ([at_openids] if at_openids else [])):
+                        _ao = str(_ao or "").strip()
+                        _mapped = str(_img_uid_map.get(_ao, _ao) or "").strip()
+                        if _mapped and any(c.isalpha() for c in _mapped) and _mapped not in _img_at_ids:
+                            _img_at_ids.append(_mapped)
+                    _missing_ids = [x for x in _img_at_ids if f"<@{x}>" not in _混排正文]
+                    if _missing_ids:
+                        _混排正文 = " ".join(f"<@{x}>" for x in _missing_ids) + " " + _混排正文
+                    payload["content"] = _混排正文
+                    if _img_at_ids:
+                        _img_bot_oid = str(getattr(_oba_img, "BOT_OPENID", "") or "")
+                        payload["mentions"] = [
+                            {"openid": x, "is_your_bot": bool(_img_bot_oid and x == _img_bot_oid)}
+                            for x in _img_at_ids
+                        ]
+                    # 中控台记录统一保留媒体 CQ 码 + 最终正文（正文含完整 <@openid>）。
+                    _最终发送文本 = f"[CQ:image,file=file:///{filepath}] {_混排正文}".strip()
+                    print(f"[官方适配] 📌 群图片混排: content={_混排正文[:60]!r} mentions={payload.get('mentions', [])}")
+                except Exception as _混排错误:
+                    print(f"[官方适配] ⚠️ 群图片混排构造失败，退回图片消息: {_混排错误}")
+                    payload.pop("content", None)
+                    payload.pop("mentions", None)
             if official_msg_id:
                 payload["msg_id"] = official_msg_id
+            if official_msg_seq is not None:
+                payload["msg_seq"] = int(official_msg_seq)
             
             print(f"[官方适配] 📤 发送图片到群: {group_openid}")
             
@@ -18933,7 +18980,7 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
             if _try < _img_max_tries and not no_retry:
                 await _asio_img.sleep(_try)  # 1s → 2s 退避
         print(f"[官方适配] ❌ 发送图片最终失败（{'不重试' if no_retry else '已重试3次'}）: {_last_err}")
-        return False
+        return (False, _last_err, _最终发送文本, _气囊拦截)
     
     # ============================================================
     # 2. 检测语音 CQ 码
@@ -18945,7 +18992,7 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
         
         if not os.path.exists(filepath):
             print(f"[官方适配] ❌ 语音不存在: {filepath}")
-            return False
+            return (False, "语音文件不存在", _最终发送文本, _气囊拦截)
         
         try:
             with open(filepath, 'rb') as f:
@@ -18954,7 +19001,7 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
             print(f"[官方适配] 📤 语音大小: {len(voice_data)} bytes, 文件名: {filename}")
         except Exception as e:
             print(f"[官方适配] ❌ 读取语音失败: {e}")
-            return False
+            return (False, f"读取语音失败: {e}", _最终发送文本, _气囊拦截)
         
         # ========== 群聊语音发送 ==========
         if group_openid:
@@ -18962,7 +19009,7 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
             file_info = await upload_voice_official_group(group_openid, voice_data, filename)
             if not file_info:
                 print("[官方适配] ❌ 语音上传失败")
-                return False
+                return (False, "语音上传失败", _最终发送文本, _气囊拦截)
             
             # 发送语音 - 尝试 msg_type: 3
             url = f"https://api.bot.qq.com/v2/groups/{group_openid}/messages"
@@ -18981,7 +19028,7 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
             file_info = await upload_voice_official(user_openid, voice_data, filename)
             if not file_info:
                 print("[官方适配] ❌ 语音上传失败")
-                return False
+                return (False, "语音上传失败", _最终发送文本, _气囊拦截)
             
             url = f"https://api.bot.qq.com/v2/users/{user_openid}/messages"
             payload = {
@@ -19010,13 +19057,13 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
                         return (False, _提取官方错误(resp_body, resp.status), _最终发送文本, _气囊拦截)
         except asyncio.TimeoutError:
             print(f"[官方适配] ⏱️ 发送语音超时（10s），url={url}")
-            return False
+            return (False, "发送语音超时，结果未知", _最终发送文本, _气囊拦截)
         except aiohttp.ClientError as ce:
             print(f"[官方适配] ❌ 发送语音网络错误: {type(ce).__name__}: {ce}")
-            return False
+            return (False, f"{type(ce).__name__}: {ce}", _最终发送文本, _气囊拦截)
         except Exception as e:
             print(f"[官方适配] ❌ 发送语音异常: {type(e).__name__}: {e}")
-            return False
+            return (False, f"{type(e).__name__}: {e}", _最终发送文本, _气囊拦截)
     
     # ============================================================
     # 3. 检测 base64:// 格式
@@ -19044,7 +19091,7 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
             )
         except Exception as e:
             print(f"[官方适配] ❌ base64解码失败: {e}")
-            return False
+            return (False, f"base64解码失败: {e}", _最终发送文本, _气囊拦截)
     
     # ============================================================
     # 4. 纯文本消息（含 @ 处理：官方 API 用 mentions 结构，不直接拼 openid）
@@ -19073,10 +19120,9 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
             _real = _v
         if _real and len(str(_real)) >= 30 and _real not in _at_openids:
             _at_openids.append(_real)
-    # 补充网页"@人"传入的额外 at_openids（文本里显示 @昵称，openid 单独传）
-    # 必须为完整 member_openid(32位)；若是假QQ号/数字，反查映射成真实 openid，绝不当普通文本清理掉
+    # 补充网页 @ 传入的额外 at_openids；假 QQ 映射成真实 member_openid，不截断或限制长度。
     if at_openids:
-        for _ao in at_openids:
+        for _ao in (at_openids if isinstance(at_openids, (list, tuple, set)) else [at_openids]):
             _ao = str(_ao or "").strip()
             if not _ao:
                 continue
@@ -19089,25 +19135,35 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
                 except Exception:
                     pass
             # 只保留能解析成完整 member_openid(32位) 的目标；解析不到则用纯文本，不拼错 @
-            if _ao and len(str(_ao)) >= 30 and _ao not in _at_openids:
+            if _ao and any(c.isalpha() for c in _ao) and _ao not in _at_openids:
                 _at_openids.append(_ao)
-    # ② 构造带 @ 的正文：每个 @ 目标拼成 <@member_openid>（官方富媒体@格式），不要当普通文本清理掉
-    clean_message = _re.sub(r'\[CQ:at,qq=[^\]]+\]', '', message)
-    clean_message = _re.sub(r'<@[^>]+>', '', clean_message)
+    # ② 保留每个 @ 标记在正文里的位置，不在末尾强制堆到开头，也不重复拼接。
+    _at_marks = {m.group(1).strip(): m.group(0) for m in _re.finditer(r'\[CQ:at,qq=([^\]]+)\]', message)}
+    _at_marks.update({m.group(1).strip(): m.group(0) for m in _re.finditer(r'<@([^>]+)>', message)})
+    def _replace_at(_m):
+        _v = _m.group(1).strip()
+        _oid = _uid_map.get(str(_v), _v)
+        if any(c.isalpha() for c in _oid):
+            _at_marks[_oid] = _m.group(0)
+            return f"<@{_oid}>"
+        return ""
+    clean_message = _re.sub(r'\[CQ:at,qq=([^\]]+)\]', _replace_at, message)
+    clean_message = _re.sub(r'<@([^>]+)>', _replace_at, clean_message)
     clean_message = _re.sub(r'\[CQ:[^\]]+\]', '', clean_message).strip()
     if not clean_message:
         print("[官方适配] ⚠️ 消息为空，跳过发送")
         return True
-    # 有 @ 目标时，把正文替换为 <@member_openid> + 原文，供官方以富媒体@格式发送
+    # 网页额外 @ 只追加正文中尚未出现的成员。
     _has_at = bool(_at_openids)
     _content_with_at = clean_message
     if _has_at:
-        _at_prefix = "".join(f"<@{_oid}>" for _oid in dict.fromkeys(_at_openids))
+        _at_prefix = "".join(_at_marks.get(_oid, f"<@{_oid}>")
+                             for _oid in dict.fromkeys(_at_openids) if f"<@{_oid}>" not in clean_message)
         _content_with_at = (_at_prefix + " " + clean_message).strip()
     # 记录最终实际发送文本（含 @ 富媒体标记，供网页中控台显示 @ 昵称）
-    if _has_at and not _气囊拦截:
+    if _has_at or _re.search(r'<@[^>]+>', clean_message):
         _最终发送文本 = _content_with_at
-    elif not _气囊拦截:
+    else:
         _最终发送文本 = clean_message
 
     # ===== 频道（Guild）发送路由：若传入 channel_id，走频道发送接口（优先 Markdown msg_type:2） =====
@@ -19136,10 +19192,10 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
     # ===== 带 @ 的富媒体文本：用 msg_type=2(markdown) + <@member_openid>，QQ 客户端渲染为真 @；不带 @ 用普通文本 =====
     if group_openid and _at_openids:
         # 官方富媒体 @：<@member_openid> 嵌入正文，msg_type=2
-        payload = {
-            "msg_type": 2,
-            "markdown": {"content": _content_with_at},
-        }
+        if markdown is not None:
+            payload = {"msg_type": 2, "markdown": {"content": _content_with_at}}
+        else:
+            payload = {"msg_type": 0, "content": _content_with_at}
         try:
             mentions = []
             for _oid in dict.fromkeys(_at_openids):
@@ -19155,7 +19211,7 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
         }
     if official_msg_id:
         payload["msg_id"] = official_msg_id
-    elif official_msg_seq is not None:
+    if official_msg_seq is not None:
         # 主动消息也可显式指定 msg_seq（随机值防去重 40054005）
         payload["msg_seq"] = int(official_msg_seq)
 
@@ -19194,6 +19250,9 @@ async def _send_message_official_impl(message: str, user_openid=None, group_open
         except Exception as _e:
             _last_err = f"异常({type(_e).__name__}: {_e})"
             print(f"[官方适配] ❌ 发送文本异常: {type(_e).__name__}: {_e}（第{_try}/{_max_tries}次）")
+        _error = f"发送超时，结果未知({_last_err})" if _last_err.startswith("超时(") else str(_last_err or "发送异常")
+        if _try >= _max_tries:
+            return (False, _error, _最终发送文本, _气囊拦截)
         # 未成功：等待 2 秒后重试（最后一次不等待；no_retry 时直接结束不重试）
         if _try < _max_tries and not no_retry:
             await asyncio.sleep(2)
@@ -19206,7 +19265,7 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
                                 at_openids=None, official_msg_seq=None, no_retry: bool = False):
     """统一发送入口（兼容所有历史调用）：发送成功后把机器人自己发的群消息写入网页缓存。
     群消息发送成功 → web_panel.push_bot_message(...)；失败不记录。
-    最近一次发送的失败原因（官方 code+message）保存在模块级 LAST_SEND_ERROR，供网页中控台读用。"""
+    失败原因随任务返回；任务局部变量避免并发请求相互串错。模块级 LAST_SEND_ERROR 仅供旧调用读取。"""
     global LAST_SEND_ERROR
     LAST_SEND_ERROR = ""
     _ok = await _send_message_official_impl(
@@ -19214,6 +19273,9 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
         official_msg_id=official_msg_id, channel_id=channel_id, markdown=markdown,
         bypass_check=bypass_check, at_openids=at_openids, official_msg_seq=official_msg_seq,
         no_retry=no_retry)
+    _error = ""
+    _re_bot = __import__("re")
+    _caption_sent = False
     # 兼容 impl 返回 (bool) 或 (bool, msg_id) 或 (bool, err_or_msgid, final_text, intercepted)
     # 失败时 impl 返回 (False, error_text, final_text, intercepted)，第2元素是错误文本
     _气囊拦截 = False
@@ -19223,11 +19285,25 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
         _最终发送文本 = str(_ok[2]) if len(_ok) >= 3 and _ok[2] else (message or "")
         _气囊拦截 = bool(_ok[3]) if len(_ok) >= 4 else False
         if not _ok_flag and _sent_msg_id:
-            LAST_SEND_ERROR = _sent_msg_id   # 失败：保留官方错误文本（含 code）
+            _error = _sent_msg_id
     else:
         _ok_flag = bool(_ok)
         _sent_msg_id = ""
         _最终发送文本 = message or ""
+    if not _ok_flag and _error:
+        LAST_SEND_ERROR = _error
+        return _ok_flag
+    # 服务只发文字时保留消息入口的 @ 前缀；其他 @ 与图文历史分别处理，不截断 openid。
+    _history_text = _最终发送文本
+    _caption_text = _history_text
+    if group_openid and not markdown and not channel_id and isinstance(_最终发送文本, str):
+        _img_cq = _re_bot.search(r'\[CQ:image,file=([^\]]+)\]', _最终发送文本)
+        if _img_cq:
+            _caption_text = _re_bot.sub(r'\[CQ:image,file=[^\]]+\]', '', _最终发送文本).strip()
+        if at_openids and not _re_bot.search(r'<@[^>]+>|\[CQ:at,qq=[^\]]+\]', _caption_text):
+            _caption_text = (f"<@{str(at_openids[0])}> {_caption_text}").strip()
+        _history_text = _最终发送文本
+    _stored_extra_caption = False
     if _ok_flag and group_openid:
         try:
             import web_panel
@@ -19237,13 +19313,13 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
             try:
                 import official_bot_adapter as _oba
                 for _fk, _fo in (_oba.group_id_map or {}).items():
-                    if _fo == group_openid:
+                    if str(_fo) == str(group_openid):
                         _gid = str(_fk)
                         break
             except Exception:
                 pass
             if not _gid:
-                _gid = str(openid_to_int(group_openid))
+                _gid = str(openid_to_int(str(group_openid)))
             # 识别媒体类型与路径/URL（从【最终实际发送文本】的 CQ 码提取）
             _media_url = ""
             _media_type = ""
@@ -19266,20 +19342,32 @@ async def send_message_official(message: str, user_openid=None, group_openid=Non
                     _media_url = _f
                 else:
                     _media_url = _media_file
-            # 中控台记录【最终实际发送的文本】（安全气囊拦截后是拒绝话术），并标注"已拦截/已替换"
-            web_panel.push_bot_message(_最终发送文本, _gid, group_openid=group_openid, nickname="云朵",
+            # 媒体和文字放入同一批队列记录，防止消费线程让两张图文历史倒序或正文丢失。
+            web_panel.push_bot_message(
+                                       _history_text, _gid, group_openid=group_openid, nickname="云朵",
                                        media_url=_media_url, media_type=_media_type, media_file=_media_file,
-                                       msg_id=_sent_msg_id, intercepted=_气囊拦截)
+                                       msg_id=_sent_msg_id, intercepted=_气囊拦截, batch_commit=True,
+                                       text_override=_caption_text, caption_once=True)
+            _caption_sent = bool(_media_file and _caption_text)
+            _stored_extra_caption = bool(_caption_text and _caption_sent)
             # 异步持久化机器人自己发送的消息（带 asyncio.Lock，不阻塞主线程）
             try:
                 await web_panel.persist_bot_message(
-                    _最终发送文本, _gid, group_openid=group_openid, nickname="云朵",
+                    _history_text, _gid, group_openid=group_openid, nickname="云朵",
                     media_url=_media_url, media_type=_media_type, media_file=_media_file,
-                    msg_id=_sent_msg_id, intercepted=_气囊拦截)
+                    msg_id=_sent_msg_id, intercepted=_气囊拦截, text_override=_caption_text,
+                    caption_once=True, batch_commit=True)
             except Exception:
                 pass
-        except Exception:
-            pass
+        except Exception as _persist_error:
+            print(f"[中控台] ⚠️ 记录机器人消息失败: {_persist_error}")
+        web_panel.commit_bot_messages()
+        if _history_text != _caption_text and not _stored_extra_caption:
+            for _stored_text in (_caption_text, _history_text):
+                web_panel.push_bot_message(
+                    _stored_text, _gid, group_openid=group_openid, nickname="云朵",
+                    msg_id=_sent_msg_id, intercepted=_气囊拦截, text_override=_stored_text, batch_commit=True)
+            web_panel.commit_bot_messages()
     return _ok_flag
 
 

@@ -1,0 +1,97 @@
+// Offline frontend logic regression (Node vm + linkedom). No browser or network needed.
+const fs=require('fs'),vm=require('vm'),assert=require('node:assert/strict');
+const {parseHTML}=require('linkedom');
+const html=fs.readFileSync('checks/console_fixture.html','utf8');
+const script=html.match(/<script>([\s\S]*?)<\/script>/)[1].replace(/\(async function init\(\)\{ checkAuth\(\); \}\)\(\);\s*$/,'');
+const {window:parsed,document}=parseHTML(html);
+const sessions={}; const local={wp_sid:'x'};
+const input=document.getElementById('sendText');
+let sel={start:0,end:0};
+Object.defineProperty(input,'selectionStart',{get:()=>Math.min(sel.start,input.value.length),set:v=>{sel.start=v}});
+Object.defineProperty(input,'selectionEnd',{get:()=>Math.min(sel.end,input.value.length),set:v=>{sel.end=v}});
+input.setSelectionRange=(a,b=a)=>{sel={start:a,end:b}};
+input.setRangeText=(s,a,b,mode)=>{const v=input.value;input.value=v.slice(0,a)+s+v.slice(b);sel.start=sel.end=a+s.length;};
+input.focus=()=>{};
+const events={alerts:[],requests:[]};let sendReply=null;
+const ctxHosts={console,Math,JSON,Date,Promise,ArrayBuffer,String,Object,Number,Error,RegExp,Set,Map,encodeURIComponent,decodeURIComponent,parseInt,isNaN,performance,
+  localStorage:{getItem:k=>local[k]??null,setItem:(k,v)=>local[k]=String(v),removeItem:k=>delete local[k]},
+  sessionStorage:{getItem:k=>sessions[k]??null,setItem:(k,v)=>sessions[k]=String(v),removeItem:k=>delete sessions[k]},
+  alert:t=>events.alerts.push(String(t)),confirm:()=>true,setInterval:()=>1,clearInterval:()=>{},clearTimeout:()=>{},setTimeout:(f,t)=>{return 0;},
+  location:{reload:()=>{}},FileReader:class{},fetch:async()=>({json:async()=>({ok:true})}),document,window:null,self:null,globalThis:null,
+  Event:class{constructor(type){this.type=type}},encodeURIComponent,decodeURIComponent,parseInt,isNaN,performance};
+ctxHosts.window=ctxHosts;ctxHosts.self=ctxHosts;ctxHosts.globalThis=ctxHosts;
+const ctx=vm.createContext(ctxHosts);
+vm.runInContext(script,ctx,{timeout:3000});
+const run=s=>vm.runInContext(s,ctx), get=s=>run(s);
+const jget=expr=>JSON.parse(run(`JSON.stringify(${expr})`));
+run(`load=async function(){}; syncMuteStatus=async function(){}; loadGroups=async function(){}; checkAuth=async function(){};`);
+run(`let __fakeApi=async function(url,opt){window.__events.requests.push({url:url.split('?')[0],body:opt&&opt.body?JSON.parse(opt.body):null}); if(url.indexOf('/api/send')===0) return window.__sendReply(); return {ok:true, groups:[], messages:[]};}; api=__fakeApi;`);
+ctxHosts.__events=events;ctxHosts.__sendReply=()=>({ok:true});
+ctxHosts.__setSendReply=f=>{ctxHosts.__sendReply=f;};
+run(`var __input=document.getElementById('sendText');`);
+const setVal=(v,start=v.length,end=start)=>{run(`__input.value=${JSON.stringify(v)}; __input.setSelectionRange(${start},${end}); lastInputValue=${JSON.stringify(v)};`);};
+const typeInput=(v,start=v.length,end=start)=>{run(`__input.value=${JSON.stringify(v)}; __input.setSelectionRange(${start},${end}); syncMentions();`);};
+const OID='ROBOT1.0_FULL_MEMBER_OPENID_0123456789a/tail==', OID2='MEMBER2_FULL_OPEN_ID_ABCDEFGHIJKLMNOPQRSTUVWX';
+run(`currentGroup='101'; currentGroupOpenid='OPENID_A'; atList=[]; lastInputValue=''; drafts={};`);
+// 1) Cursor insertion, multiple mentions, and edits shifting spans.
+setVal('你好世界',2,2);
+run(`atMember({dataset:{oid:${JSON.stringify(OID)},nick:'小红'}})`);
+assert.equal(input.value,'你好@小红世界'); assert.equal(get('atList.length'),1);
+assert.equal(get('atList[0].start'),2); assert.equal(get('atList[0].end'),5);
+run(`__input.setSelectionRange(2,2); lastInputValue=__input.value; atMember({dataset:{oid:${JSON.stringify(OID2)},nick:'小蓝'}})`);
+assert.equal(input.value,'你好@小蓝@小红世界'); assert.deepEqual(jget('atList.map(a=>a.oid)'),[OID2,OID]);
+assert.deepEqual(jget('atList.map(a=>[a.start,a.end])'),[[2,5],[5,8]]);
+// insert before mentions shifts both
+typeInput('前你好@小蓝@小红世界',0,0);
+assert.deepEqual(jget('atList.map(a=>[a.start,a.end])'),[[3,6],[6,9]]);
+// insert between mentions shifts second
+typeInput('前你好@小蓝X@小红世界',6,6);
+assert.deepEqual(jget('atList.map(a=>[a.start,a.end])'),[[3,6],[7,10]]);
+// delete the first @mention token -> only that mention removed
+typeInput('前你好X@小红世界',3,6);
+assert.deepEqual(jget('atList.map(a=>a.oid)'),[OID]);
+assert.deepEqual(jget('atList.map(a=>[a.start,a.end])'),[[4,7]]);
+assert.equal(input.value[get('atList[0].start')],'@');
+// ordinary text edit does not clear mention
+typeInput('前你好X@小红世界!',7,7);
+assert.equal(get('atList.length'),1);
+// 2) Draft isolation keyed by group_openid even if numeric group_id collides.
+run(`atList=[]; setSelection=null; __input.value='A 草稿'; __input.setSelectionRange(4,4); lastInputValue='A 草稿'; atMember({dataset:{oid:${JSON.stringify(OID)},nick:'小红'}})`);
+run('saveDraft()');
+run(`selectGroup('101','OPENID_B')`); // same numeric group_id, different openid
+assert.equal(input.value,''); assert.equal(get('atList.length'),0);
+typeInput('B 草稿'); run('saveDraft()');
+run(`selectGroup('101','OPENID_A')`);
+assert.equal(input.value,'A 草稿@小红'); assert.equal(get('atList.length'),1);
+run(`selectGroup('101','OPENID_B')`); assert.equal(input.value,'B 草稿');
+// 3) Async send success clears only the originating group's draft, not currently viewed group.
+let releaseSend; const sendPromise=new Promise(r=>releaseSend=r);
+ctxHosts.__sendReply=()=>sendPromise;
+run(`selectGroup('101','OPENID_A'); atList=[]; __input.value='A 待发送'; lastInputValue='A 待发送';`);
+const pending=run('doSend()');
+assert.equal(get('sending'),true);
+run(`selectGroup('101','OPENID_B')`); typeInput('B 新草稿');
+assert.equal(input.value,'B 新草稿');
+releaseSend({ok:true});
+pending.then(async()=>{
+  assert.equal(input.value,'B 新草稿');
+  run(`selectGroup('101','OPENID_A')`); assert.equal(input.value,''); assert.equal(get('atList.length'),0);
+  // 4) Error maps + recall failure/success update only on r.ok.
+  assert.match(run("mapRecallErrorToMessage('err_code=40064004')"),/超/);
+  assert.match(run("mapRecallErrorToMessage('err_code=40064010')"),/已撤回/);
+  assert.match(run("mapRecallErrorToMessage('err_code=40062003')"),/无权限/);
+  assert.match(run("mapErrorToMessage('HTTP 403 err_code=40034105')"),/群未开启机器人主动发言权限/);
+  run(`var __recalled=false, __tag=[], __fakeBtn={disabled:false,textContent:'撤回',dataset:{gid:'101',goid:'OPENID_A',mid:'M1'},
+    closest:()=>({classList:{add:k=>{if(k==='recalled')__recalled=true;}}}),
+    parentElement:{querySelectorAll:()=>[],insertAdjacentHTML:(p,h)=>__tag.push(h)}};
+    __recallReply={ok:false,error:'HTTP 400 [11244] err_code=40064004 timeout'};
+    api=async function(url,opt){return window.__recallReply;};`);
+  await run('recall(__fakeBtn)');
+  assert.equal(get('__recalled'),false); assert.equal(get('__fakeBtn.disabled'),false);
+  assert.match(events.alerts.at(-1),/40064004/);
+  run(`__recallReply={ok:true};`);
+  await run('recall(__fakeBtn)');
+  assert.equal(get('__recalled'),true); assert.equal(get('__fakeBtn.disabled'),true); assert.equal(get('__fakeBtn.textContent'),'已撤回');
+  console.log('UI LOGIC CHECKS PASSED');
+  console.log(JSON.stringify({mentioned_after_edit:[OID],draft_b_after_a_send:'B 新草稿'}));
+}).catch(e=>{console.error(e.stack);process.exitCode=1});

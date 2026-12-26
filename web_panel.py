@@ -21,6 +21,7 @@ import time
 import base64
 import secrets
 import threading
+import inspect
 import queue
 import asyncio
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -75,8 +76,11 @@ _avatar_cache_lock = threading.Lock()
 # 图像URL→本地路径映射（用户图像/机器人图像/头像，重启后从文件恢复，供网页加载）
 _image_url_map = {}
 _image_url_map_lock = threading.Lock()
-_openid_name_map = {}   # member_openid -> nickname（供前端把 @openid 渲染成 @昵称）
+_openid_name_map = {}   # member_openid -> nickname；由会话记录同步，不截断 OpenID
 _openid_name_lock = threading.Lock()
+_pending_bots = []      # [群缓存锁, entry, ...]，仅 commit_bot_messages 揭示整批回执
+_bot_lock = threading.RLock()
+_bot_order = __import__("collections").deque(maxlen=MAX_MESSAGES)  # 批次顺序，支持同秒等值窗口的时间戳
 _recalled_ids = set()   # 已撤回的 msg_id 集合（持久化到 data/recalled.json，重启/刷新后仍为已撤回）
 _recalled_lock = threading.Lock()
 _openid_avatar_map = {}   # member_openid -> 头像URL/本地路径（供前端历史消息头像渲染）
@@ -446,6 +450,46 @@ def _load_history_from_log(limit=LOG_HISTORY_LINES):
         return 0
 
 
+def _append_bot_entry(entry):
+    if entry.get("history_key") is not None:
+        with _recalled_lock:
+            entry["recalled"] = bool(entry["recalled"] or entry.get("msg_id") in _recalled_ids)
+    with _lock:
+        if _msgs:
+            _last = _msgs[-1]
+            _same_time = _last.get("time") == entry["time"]
+            _same_grp = _last.get("group_id") == entry["group_id"]
+            _same_bot = bool(_last.get("is_bot")) == entry["is_bot"]
+            _same_txt = _last.get("text") == entry["text"]
+            _same_mid = bool(entry["msg_id"]) and str(_last.get("msg_id")) == str(entry["msg_id"])
+            if _same_time and _same_grp and _same_bot and _same_txt and (_same_mid or _same_bot):
+                return
+        _msgs.append(entry)
+        if len(_msgs) > MAX_MESSAGES:
+            del _msgs[:len(_msgs) - MAX_MESSAGES]
+        for _i, _m in enumerate(_msgs):
+            if _m.get("is_bot") and _m.get("msg_id") == entry.get("msg_id") and _m.get("history_key") == entry["history_key"]:
+                _m["recalled"] = bool(_m.get("recalled") or entry.get("recalled"))
+                _m["history_key"] = entry["history_key"]
+                if entry.get("images"):
+                    _m["images"] = entry["images"]
+                    _m["local_paths"] = entry["local_paths"]
+                if entry.get("text"):
+                    _m["text"] = entry["text"]
+                    _msgs[_i] = _m
+                if entry.get("mentions"):
+                    _m["mentions"] = entry["mentions"]
+                    _msgs[_i] = _m
+
+
+def commit_bot_messages():
+    """仅在完整成功批次落盘后发布缓存，按原发送顺序加入历史。"""
+    with _bot_lock:
+        while _pending_bots:
+            _, _entry = _pending_bots.pop(0)
+            _append_bot_entry(_entry)
+
+
 def _parse_log_line(raw):
     """解析一行日志为消息 entry（与 _store_message 同构，供前端渲染）。
     日志结构字段：群=假群号 | 群openid=真实 | 发送者=nick(uid) | 成员openid=真实 | 消息id=... | 内容=...
@@ -465,12 +509,20 @@ def _parse_log_line(raw):
         msg_id = ""
         sender = ""
         avatar = ""
+        mentions, atts = [], []
         is_bot = False
         intercepted = False
         # 用 key= 前缀识别各字段（兼容旧日志缺字段）
         _content_parts = []
-        for _p in parts[1:]:
-            if _p.startswith("群="):
+        _in_content = False
+        for _i, _p in enumerate(parts[1:]):
+            if _in_content:
+                _content_parts.append(_p)
+                continue
+            if _p.startswith("内容="):
+                _content_parts.append(_p)
+                _in_content = True
+            elif _p.startswith("群="):
                 grp = _p[2:].strip()
             elif _p.startswith("群openid="):
                 group_openid = _p[len("群openid="):].strip()
@@ -486,11 +538,27 @@ def _parse_log_line(raw):
                 intercepted = ("是" in _p[len("拦截="):].strip())
             elif _p.startswith("头像="):
                 avatar = _p[len("头像="):].strip()
+            elif _p.startswith("提及="):
+                try:
+                    _partials = json.loads(_p[len("提及="):])
+                    if isinstance(_partials, list):
+                        mentions = [{"openid": m.get("openid") or m.get("member_openid"), "member_openid": m.get("member_openid") or m.get("openid"), "nickname": m.get("nickname", "")}
+                                    for m in _partials if isinstance(m, dict) and (m.get("member_openid") or m.get("openid"))]
+                except (ValueError, TypeError):
+                    pass
+            elif _p.startswith("段="):
+                try:
+                    _partials = json.loads(_p[2:])
+                    if isinstance(_partials, list):
+                        atts = [a for a in _partials if isinstance(a, dict)]
+                except (ValueError, TypeError):
+                    pass
             else:
                 _content_parts.append(_p)
         content = "|".join(_content_parts)
         if content.startswith("内容="):
             content = content[len("内容="):]
+            content = content.replace("\\n", "\n")
         # 发送者 nick(uid)
         uid = ""
         m_uid = _re.search(r"\((\d+)\)\s*$", sender)
@@ -527,6 +595,11 @@ def _parse_log_line(raw):
                 files.append({"name": seg.split()[0] if seg else "文件", "size": 0, "url": u})
         for mm in _re.finditer(r"\[(图片|视频|语音|文件)\]\s*([^\[]+)", content):
             _push(mm.group(1), mm.group(2))
+        for _m in mentions:
+            _oid = _m.get("member_openid") or _m.get("openid")
+            if _oid:
+                _m["member_openid"] = _oid
+                _m["openid"] = _oid
         text = _re.sub(r"\[(图片|视频|语音|文件)\]\s*[^\[]+", "", content).strip()
         mtype = "text"
         if voices:
@@ -569,6 +642,9 @@ def _parse_log_line(raw):
             "intercepted": intercepted,
             "is_bot": is_bot,
             "forwards": forwards,
+            "mentions": mentions,
+            "mentioned_openids": [m.get("member_openid") or m.get("openid") for m in mentions if m.get("member_openid") or m.get("openid")],
+            "attachments": atts,
         }
     except Exception:
         return None
@@ -590,7 +666,8 @@ def push_message(onebot: dict):
 
 def push_bot_message(text: str, group_id: str, group_openid: str = "", nickname: str = "云朵",
                      media_url: str = "", media_type: str = "", media_file: str = "", msg_id: str = "",
-                     intercepted: bool = False):
+                     intercepted: bool = False, text_override: str = None, caption_once: bool = False,
+                     batch_commit: bool = False):
     """机器人发送成功回调：把机器人自己发出的消息写入网页消息缓存。
     供主程序统一发送函数发送成功后调用，标记 sender 为机器人/云朵，前端显示 Bot 标签。
     media_url/media_type/media_file：若有媒体(图片/视频/语音)，传 URL 或本地文件路径及类型。
@@ -639,9 +716,16 @@ def push_bot_message(text: str, group_id: str, group_openid: str = "", nickname:
             "_bot_media_url": _media_url,
             "_bot_media_type": _media_type,
             "_bot_media_file": _media_file,
-            "_bot_text": _clean,   # 纯文本（去 CQ 码；媒体消息为 ""，避免 CQ 码被当文本渲染）
+            "_bot_text": _re.sub(r'\[CQ:[^\]]+\]', '', text_override).strip() if text_override is not None else _clean,
+            "_caption_once": caption_once,
+            "_batch_commit": batch_commit,
         }
-        _queue.put(onebot)
+        if batch_commit:
+            with _bot_lock:
+                _queue.put(onebot)
+                _store_message(onebot, pending_only=True)
+        else:
+            _queue.put(onebot)
         print(f"[中控台] 🤖 机器人发送已记录: group={group_id} type={_media_type or 'text'} text={_clean[:20]!r} media={_media_url[:40]!r} msgid={str(msg_id)[:24]!r}")
     except Exception:
         pass
@@ -651,6 +735,8 @@ def _consume_queue():
     while True:
         try:
             onebot = _queue.get(timeout=1)
+            if onebot.get("_batch_commit"):
+                continue
             _store_message(onebot)
         except queue.Empty:
             continue
@@ -721,7 +807,7 @@ def _parse_msg_elements(msg_elements):
         return []
 
 
-def _store_message(onebot: dict):
+def _store_message(onebot: dict, pending_only: bool = False):
     try:
         sender = onebot.get("sender") or {}
         msg = onebot.get("message")
@@ -761,6 +847,8 @@ def _store_message(onebot: dict):
                         msg_type = "video"
         elif isinstance(msg, str):
             text_parts.append(msg)
+        if msg_type == "image" and text_parts:
+            text = "".join(text_parts)
         # ===== 官方 attachments 精确分类（content_type: image/voice/video/file）=====
         # 语音用 voice_wav_url 播放 + asr_refer_text 文案，绝不当作图片；文件显示文件名/大小/下载链接
         _atts_full = onebot.get("_attachments") or []
@@ -807,12 +895,24 @@ def _store_message(onebot: dict):
         _bmt = str(onebot.get("_bot_media_type") or "").lower()
         _bmu = str(onebot.get("_bot_media_url") or "")
         _bmf = str(onebot.get("_bot_media_file") or "")
-        if _bmt:
+        _explicit_media = bool(
+            onebot.get("_caption_once") and _bmt or
+            (onebot.get("_bot_media_url") or onebot.get("_bot_media_file") or _bmt))
+        if onebot.get("_batch_commit") and _bmt == "image":
+            # New mixed-send receipts may carry media and body; don't discard received URLs.
+            images = []
+            local_paths = []
+            msg_type = "text"
+        if _bmt and _explicit_media:
             if _bmt == "image":
                 if _bmu:
-                    images.append(_bmu)
+                    if not images:
+                        images.append(_bmu)
                 if _bmf:
-                    local_paths.append(_bmf)
+                    if not local_paths:
+                        local_paths.append(_bmf)
+                    if not images:
+                        images.append(_bmf)
                 msg_type = "image"
             elif _bmt == "voice":
                 voices.append({"url": _bmu, "duration": 0})
@@ -849,6 +949,10 @@ def _store_message(onebot: dict):
             for _p in _lp:
                 if isinstance(_p, str) and _p.strip():
                     local_paths.append(_p)
+                elif isinstance(_p, (list, tuple)):
+                    local_paths = [str(x) for x in _p if x][:6]
+        if len(images) < len(local_paths) and len(images) == 1:
+            images = local_paths[:6]
         # ===== 合并转发：message_type=103 或 msg_elements 非空 → 展开内部消息，不当整段纯文本 =====
         forwards = []
         _mt = onebot.get("_message_type")
@@ -864,8 +968,8 @@ def _store_message(onebot: dict):
             _msg_seq[0] += 1
             _seq_id = f"local_{_msg_seq[0]}"
         # ===== 成员昵称映射：member_openid -> nickname，供前端把 @openid 渲染成 @昵称 =====
+        _mid_open = str(onebot.get("_official_user_openid") or "")
         try:
-            _mid_open = str(onebot.get("_official_user_openid") or "")
             _nick = str(sender.get("nickname") or sender.get("card") or "")
             if _mid_open and _nick:
                 with _openid_name_lock:
@@ -894,8 +998,24 @@ def _store_message(onebot: dict):
                 pass
         # 写入用户/机器人图片URL→本地路径到 image_urls.json（images 与 local_paths 按序配对）
         for _ui, _u in enumerate(images[:6]):
-            _l = local_paths[_ui] if _ui < len(local_paths) else ""
+            _l = local_paths[_ui] if _ui < len(local_paths) and len(local_paths) == len(images) else ""
             _save_image_url_mapping(_u, _l)
+        _bot_raw_mentions = onebot.get("_official_mentions")
+        _old_nicknames = {str(m.get("openid") or m.get("member_openid")): m.get("nickname", "")
+                          for m in (_bot_raw_mentions if isinstance(_bot_raw_mentions, list) else []) if isinstance(m, dict)}
+        _official_mentions = [{"openid": m.get("openid") or m.get("member_openid"),
+                               "member_openid": m.get("member_openid") or m.get("openid"),
+                               "nickname": m.get("nickname", "")}
+                              for m in (_bot_raw_mentions if isinstance(_bot_raw_mentions, list) else [])
+                              if isinstance(m, dict) and (m.get("openid") or m.get("member_openid"))]
+        if not _official_mentions:
+            _official_mentions = [{"openid": m.group(1) or m.group(2), "member_openid": m.group(1) or m.group(2)}
+                                  for m in __import__("re").finditer(r"<@([^>]+)>|\[CQ:at,qq=([^\]]+)\]", str(onebot.get("_bot_text", "")))]
+        with _openid_name_lock:
+            for _mention in _official_mentions:
+                _oid = _mention["member_openid"]
+                _mention["nickname"] = _mention.get("nickname") or _old_nicknames.get(_oid) or _openid_name_map.get(_oid, "")
+        _recalled = _seq_id in _recalled_ids
         entry = {
             "time": time.strftime("%H:%M:%S"),
             "group_id": str(onebot.get("group_id", "")),
@@ -914,33 +1034,43 @@ def _store_message(onebot: dict):
             "videos": videos[:3],
             "files": files[:6],
             "msg_id": _seq_id,
-            "recalled": (_seq_id in _recalled_ids),
+            "recalled": _recalled,
             "intercepted": bool(onebot.get("_bot_intercepted") or False),
             "forwards": forwards,
+            "mentions": _official_mentions,
+            "mentioned_openids": [m["member_openid"] for m in _official_mentions if m.get("member_openid")],
         }
-        with _lock:
-            # 去重窗口：同秒 + 同群 + 同 is_bot + 同文本 + 同官方msgid → 视为重复，丢弃避免缓存双记
-            _dup = False
-            if _msgs:
-                _last = _msgs[-1]
-                _same_time = (_last.get("time") == entry["time"])
-                _same_grp = (_last.get("group_id") == entry["group_id"])
-                _same_bot = (bool(_last.get("is_bot")) == entry["is_bot"])
-                _same_txt = (_last.get("text") == entry["text"])
-                _same_mid = (str(_last.get("msg_id")) == str(entry["msg_id"])) and entry["msg_id"]
-                if _same_time and _same_grp and _same_bot and _same_txt and (_same_mid or _same_bot):
-                    _dup = True
-            if not _dup:
-                _msgs.append(entry)
-                if len(_msgs) > MAX_MESSAGES:
-                    del _msgs[:len(_msgs) - MAX_MESSAGES]
-    except Exception:
-        pass
+        entry["history_key"] = time.time_ns()
+        if not _msgs and _msg_seq[0]:
+            _bot_order.clear()
+        if onebot.get("_batch_commit"):
+            # Keep both parts of one rich send adjacent even if the clock resolves backwards.
+            with _lock:
+                _history_ceiling = max([m.get("history_key", 0) for m in _msgs] + list(_bot_order) + [0])
+                entry["history_key"] = max(entry["history_key"], _history_ceiling + 2)
+                _bot_order.append(entry["history_key"])
+        entry["local_paths_trusted"] = bool(_explicit_media)
+        _persist_mid = str(onebot.get("_official_msg_id") or "")
+        entry["_persist_key"] = f"{time.time_ns()}::{_persist_mid}" if onebot.get("_batch_commit") else _persist_mid
+        if onebot.get("_batch_commit"):
+            entry["_batch_commit"] = True
+            entry["_persist_key"] = f"{time.time_ns()}::{_persist_mid}"
+        if pending_only:
+            with _lock:
+                _pending_bots.append((_lock, entry))
+        else:
+            _append_bot_entry(entry)
+    except Exception as _store_error:
+        print(f"[中控台] ⚠️ 缓存消息失败: {type(_store_error).__name__}: {_store_error}")
 
 
 def get_messages(limit=200, group_filter="", search=""):
     with _lock:
         data = list(_msgs)
+        data.sort(key=lambda _m: _m.get("history_key", ""))
+        data = [dict(m) for m in data]
+        for _m in data:
+            _m["local_paths"] = list(_m.get("local_paths") or []) if _m.get("local_paths_trusted") or len(_m.get("local_paths") or []) == len(_m.get("images") or []) else []
     if group_filter:
         data = [m for m in data if m["group_id"] == group_filter]
     if search:
@@ -966,32 +1096,49 @@ def _get_persist_lock():
 
 
 def _build_bot_log_line(text, group_id, group_openid, nickname, media_url, media_type, media_file,
-                        msg_id, is_bot, intercepted):
+                        msg_id, is_bot, intercepted, mentions=None):
     """构造一条机器人消息的日志行（与 logger.群消息日志 同构，供 _parse_log_line 恢复）。
     格式：时间 | 群=xx | 群openid=xx | 发送者=xx | 成员openid= | 消息id=xx | 发送者类型=bot | 拦截=是/否 | 内容=...
     """
     import re as _re
     # 去掉 CQ 码保留纯文本
     _clean = _re.sub(r'\[CQ:[^\]]+\]', '', str(text or "")).strip()
+    _clean = _re.sub(r'(?<![A-Za-z0-9_-])@([A-Za-z][A-Za-z0-9_-]{20,})', r'@<\1>', _clean)
+    _mentions = []
+    for _m in _re.finditer(r'<@([^>]+)>|\[CQ:at,qq=([^\]]+)\]', _clean):
+        _oid = _m.group(1) or _m.group(2)
+        _entry = {"openid": _oid, "member_openid": _oid}
+        if _entry not in _mentions:
+            _mentions.append(_entry)
+    if mentions:
+        _mentions = mentions
+    # 为每条日志保留可显示的昵称，不替换正文中的完整标识；渲染端仍用昵称，原标识见 提及=。
+    with _openid_name_lock:
+        for _mm in _mentions:
+            _oid = _mm.get("member_openid") or _mm.get("openid")
+            if not _oid:
+                continue
+            _mm.setdefault("nickname", _openid_name_map.get(_oid, ""))
     # 构造内容：优先用媒体段，否则纯文本
     _seg = []
-    if media_type == "image":
-        if media_url:
-            _seg.append(f"[图片] {media_url}")
-        elif media_file:
-            _seg.append(f"[图片] {media_file}")
-    elif media_type == "voice":
-        _seg.append(f"[语音] {media_url or media_file}")
-    elif media_type in ("video", "file"):
-        _seg.append(f"[视频] {media_file or media_url}")
+    # 所有媒体路径均保留路径完整内容；路径不含 "|" 或换行，文本最后由独立字段还原。
+    if media_type in ("image", "voice", "video", "file"):
+        _seg.append(f"[{ {'image':'图片','voice':'语音','video':'视频','file':'视频'}[media_type] }] {media_url or media_file}")
     if _clean:
         _seg.insert(0, _clean)
-    _content = (" ".join(_seg) if _seg else "（空消息）")
+    if not _seg:
+        _seg = ["（空消息）"]
+    _has_media = _seg[0] != "（空消息）"
     _t = time.strftime("%Y-%m-%d %H:%M:%S")
     _sender = nickname or "云朵"
+    _meta = f" | 提及={json.dumps(_mentions, ensure_ascii=False)}" if _mentions else ""
+    _content = ("\n".join(_seg) if _has_media else _clean.replace("\n", "\\n")).replace("\n", "\\n")
+    _atts = [{"url": media_url or media_file, "type": media_type}] if _has_media else []
+    if _atts:
+        _meta += f" | 段={json.dumps(_atts, ensure_ascii=False)}"
     return (f"{_t} | 群={str(group_id)} | 群openid={str(group_openid)} "
             f"| 发送者={_sender} | 成员openid= | 消息id={str(msg_id)} "
-            f"| 发送者类型=bot | 拦截={'是' if intercepted else '否'} | 内容={_content}")
+            f"| 发送者类型=bot | 拦截={'是' if intercepted else '否'}{_meta} | 内容={_content}")
 
 
 def _write_bot_log_line(line: str):
@@ -1000,6 +1147,9 @@ def _write_bot_log_line(line: str):
         _dir = os.path.dirname(LOG_FILE)
         if not os.path.isdir(_dir):
             os.makedirs(_dir, exist_ok=True)
+        if not os.path.exists(LOG_FILE):
+            with open(LOG_FILE, "a", encoding="utf-8"):
+                pass
         with open(LOG_FILE, "a", encoding="utf-8") as f:
             f.write(line + "\n")
     except Exception as e:
@@ -1008,18 +1158,28 @@ def _write_bot_log_line(line: str):
 
 async def persist_bot_message(text: str, group_id: str, group_openid: str = "", nickname: str = "云朵",
                               media_url: str = "", media_type: str = "", media_file: str = "",
-                              msg_id: str = "", intercepted: bool = False):
+                              msg_id: str = "", intercepted: bool = False, text_override: str = None,
+                              caption_once: bool = False, batch_commit: bool = False):
     """异步把机器人发送的消息写入持久化日志（带 asyncio.Lock，不阻塞主线程）。
     由主程序统一发送出口 send_message_official 在发送成功后调用。"""
     try:
-        _line = _build_bot_log_line(text, group_id, group_openid, nickname, media_url, media_type,
-                                    media_file, msg_id, True, intercepted)
-        _lock = _get_persist_lock()
-        if isinstance(_lock, asyncio.Lock):
-            async with _lock:
+        _text = text_override if text_override is not None else text
+        # 入群两段由统一出口分别持久化，正文不能带只有图片的 CQ 码；其他图文按最终回执保留。
+        _mentions = None
+        if batch_commit:
+            with _lock:
+                _mentions = [m for m in _msgs if m.get("is_bot") and m.get("msg_id") == str(msg_id)
+                             and m.get("_persist_key") == str(msg_id)]
+                if _mentions:
+                    _mentions = list(_mentions[-1].get("mentions") or [])
+        _line = _build_bot_log_line(_text, group_id, group_openid, nickname, media_url, media_type,
+                                    media_file, msg_id, True, intercepted, mentions=_mentions)
+        _persist_lock = _get_persist_lock()
+        if isinstance(_persist_lock, asyncio.Lock):
+            async with _persist_lock:
                 await asyncio.to_thread(_write_bot_log_line, _line)
         else:
-            with _lock:
+            with _persist_lock:
                 await asyncio.to_thread(_write_bot_log_line, _line)
     except Exception as _e:
         print(f"[中控台] ⚠️ 机器人消息持久化异常: {_e}")
@@ -1085,12 +1245,23 @@ def _read_last_send_error() -> str:
     """读取主程序 send_message_official 记录的最近一次失败原因（官方 code+message）。"""
     try:
         import sys as _sys
+        _found = ""
         for _modname in ("__main__", "云朵主程序彩色日志版"):
             _m = _sys.modules.get(_modname)
             if _m is not None and hasattr(_m, "LAST_SEND_ERROR"):
                 _v = str(getattr(_m, "LAST_SEND_ERROR") or "")
                 if _v:
                     return _v
+        # 兼容主程序被以其它模块名加载（测试/打包入口）；只接受明确的主程序文件。
+        _target = os.path.normcase(os.path.abspath(os.path.join(os.path.dirname(__file__), "云朵主程序彩色日志版.py")))
+        for _m in list(_sys.modules.values()):
+            _f = getattr(_m, "__file__", None)
+            if _f and os.path.normcase(os.path.abspath(_f)) == _target:
+                _v = str(getattr(_m, "LAST_SEND_ERROR", "") or "")
+                if _v:
+                    _found = _v
+                    break
+        return _found
     except Exception:
         pass
     return ""
@@ -1167,7 +1338,7 @@ def _resolve_member_openid(user_or_openid: str) -> str:
     return _v
 
 
-def do_recall(group_id: str, msg_id: str, admin: str = ""):
+async def do_recall(group_id: str, msg_id: str, admin: str = ""):
     if not msg_id:
         return False, "缺少消息 ID", {}
     goid = _resolve_group_openid(group_id)
@@ -1176,7 +1347,9 @@ def do_recall(group_id: str, msg_id: str, admin: str = ""):
     if _recall_fn is None:
         return False, "撤回回调未注册", {}
     # _run_coro 返回 (ok, err, meta) 或 ((ok, err), "", {})（内层是回调返回值）；兼容旧 (ok, err) 或裸 bool
-    _r = _run_coro(_recall_fn(goid, msg_id, admin))
+    _r = await _recall_fn(goid, msg_id, admin)
+    if inspect.isawaitable(_r):
+        _r = await _r
     _meta = {}
     if isinstance(_r, tuple):
         _ok = _r[0]
@@ -1189,6 +1362,8 @@ def do_recall(group_id: str, msg_id: str, admin: str = ""):
                 _err = _inner[1]
         else:
             _ok = bool(_ok)
+        if not _ok and not _err:
+            _err = "撤回失败"
         if len(_r) >= 3 and isinstance(_r[2], dict):
             _meta = _r[2]
     else:
@@ -1199,13 +1374,17 @@ def do_recall(group_id: str, msg_id: str, admin: str = ""):
             for _m in _msgs:
                 if _m.get("msg_id") == msg_id:
                     _m["recalled"] = True
+        await asyncio.to_thread(_write_recalled_result, msg_id)
+    return _ok, _err, _meta
+
+
+def _write_recalled_result(msg_id):
+    try:
         with _recalled_lock:
             _recalled_ids.add(str(msg_id))
-        try:
-            _persist_recalled_file()  # 写 data/recalled.json，重启/刷新后仍为已撤回
-        except Exception:
-            pass
-    return _ok, _err, _meta
+        _persist_recalled_file()
+    except Exception as exc:
+        print(f"[中控台] ⚠️ 已撤回状态持久化失败: {exc}")
 
 
 def _is_bot_openid(member_openid: str) -> bool:
@@ -1300,7 +1479,7 @@ def _msg_actually_sent(group_openid: str, text: str, within_sec: float = 30.0) -
     return False
 
 
-def do_send(group_id_or_openid: str, text: str, at_openids=None):
+async def do_send(group_id_or_openid: str, text: str, at_openids=None):
     if not text or not text.strip():
         return False, "发送内容为空", {}
     # group_id_or_openid 可为数字假群号 或 真实 group_openid
@@ -1322,11 +1501,11 @@ def do_send(group_id_or_openid: str, text: str, at_openids=None):
             _ao = str(_a or "").strip()
             if _ao:
                 _ats.append(_ao)
-    try:
-        _r = _run_coro(_send_fn(text, group_openid=goid, at_openids=_ats))
-    except TypeError:
-        # 旧回调签名不支持 at_openids → 降级只发文本
-        _r = _run_coro(_send_fn(text, group_openid=goid))
+    from inspect import signature, Parameter
+    _supports_ats = "at_openids" in signature(_send_fn).parameters
+    _r = _send_fn(text, group_openid=goid, **({"at_openids": _ats} if _supports_ats else {}))
+    if inspect.isawaitable(_r):
+        _r = await _r
     # 规整 (ok, err) 或 (ok, err, meta)
     _meta = {}
     if isinstance(_r, tuple):
@@ -1335,21 +1514,18 @@ def do_send(group_id_or_openid: str, text: str, at_openids=None):
             _meta = _r[2]
     else:
         _ok, _err = bool(_r), ""
-    # 主程序 send_message_official 失败只返回 bool，具体错误存 LAST_SEND_ERROR
-    if not _ok and not _err:
+    # 兼容旧式回调：优先读新结构里的本次错误；旧 bool 才查主程序。
+    if not _ok and not _err and not isinstance(_r, tuple):
         _err = _read_last_send_error()
-    # 超时：不能直接判失败，先确认消息是否已实际发送/已记入中控台
-    if not _ok and _meta.get("timed_out"):
-        if _msg_actually_sent(goid, text):
-            return True, "已发送（响应超时）", {"timed_out": True, "sent": True}
-        return False, "发送超时，可能未发送（请检查后重试）", {"timed_out": True, "sent": False}
-    # 40034105 = 群未开启机器人主动发言权限
-    if not _ok and _err and "40034105" in str(_err):
-        return False, "该群未开启机器人主动发言权限", {}
-    return _ok, (_err or ("发送成功" if _ok else "发送失败")), {}
+    _err = str(_err or "")
+    if not _ok:
+        if "发送超时" in _err or "Timed out" in _err:
+            _meta = {"timed_out": True, "sent": False}
+        _err = _err or "发送失败"
+    return _ok, (_err or "发送成功"), _meta
 
 
-def do_send_image(group_id_or_openid: str, image_dataurl: str, filename: str = "image.png",
+async def do_send_image(group_id_or_openid: str, image_dataurl: str, filename: str = "image.png",
                   at_openids=None):
     """发送粘贴/选择的图片：把 base64 图存为临时文件，走统一出口发送，成功后在网页中控台记录 type=image。
     返回 (ok, err, meta)。"""
@@ -1378,9 +1554,12 @@ def do_send_image(group_id_or_openid: str, image_dataurl: str, filename: str = "
     _dir = "data/temp_images"
     _os.makedirs(_dir, exist_ok=True)
     _tmp = _os.path.join(_dir, f"webpaste_{int(time.time())}_{len(_data)}_{_fname.replace(' ', '_')}")
+    _tmp = os.path.abspath(_tmp)
     try:
-        with open(_tmp, "wb") as _f:
-            _f.write(_data)
+        def _write_paste():
+            with open(_tmp, "wb") as _f:
+                _f.write(_data)
+        await asyncio.to_thread(_write_paste)
     except Exception:
         return False, "图片临时文件写入失败", {}
     # 统一出口发送（bypass_check=True 人工消息不走 AI 安全气囊）
@@ -1390,10 +1569,11 @@ def do_send_image(group_id_or_openid: str, image_dataurl: str, filename: str = "
             _ao = str(_a or "").strip()
             if _ao:
                 _ats.append(_ao)
-    try:
-        _r = _run_coro(_send_fn(f"[CQ:image,file=file:///{_tmp}]", group_openid=goid, at_openids=_ats))
-    except TypeError:
-        _r = _run_coro(_send_fn(f"[CQ:image,file=file:///{_tmp}]", group_openid=goid))
+    from inspect import signature
+    _r = _send_fn(f"[CQ:image,file=file:///{_tmp}]", group_openid=goid,
+                  **({"at_openids": _ats} if "at_openids" in signature(_send_fn).parameters else {}))
+    if inspect.isawaitable(_r):
+        _r = await _r
     _meta = {}
     if isinstance(_r, tuple):
         _ok, _err = (bool(_r[0]), _r[1]) if len(_r) >= 2 else (bool(_r[0]), "")
@@ -1401,15 +1581,12 @@ def do_send_image(group_id_or_openid: str, image_dataurl: str, filename: str = "
             _meta = _r[2]
     else:
         _ok, _err = bool(_r), ""
-    if not _ok and not _err:
+    if not _ok and not _err and not isinstance(_r, tuple):
         _err = _read_last_send_error()
-    if not _ok and _meta.get("timed_out"):
-        if _msg_actually_sent(goid, f"[CQ:image,file=file:///{_tmp}]"):
-            return True, "已发送（响应超时）", {"timed_out": True, "sent": True}
-        return False, "发送超时，可能未发送", {"timed_out": True, "sent": False}
-    if not _ok and _err and "40034105" in str(_err):
-        return False, "该群未开启机器人主动发言权限", {}
-    return _ok, (_err or ("发送成功" if _ok else "发送失败")), {}
+    _err = str(_err or "")
+    if not _ok and ("发送超时" in _err or "Timed out" in _err):
+        _meta = {"timed_out": True, "sent": False}
+    return _ok, (_err or ("发送成功" if _ok else "发送失败")), _meta
 
 
 # ==================== HTTP Handler ====================
@@ -1431,7 +1608,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (ConnectionAbortedError, ConnectionResetError):
+            pass
 
     def _read_body(self, size=1 << 20):
         length = int(self.headers.get("Content-Length") or 0)
@@ -1745,6 +1925,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/recall":
             _admin = str(body.get("admin", "") or "")
             _r = do_recall(str(body.get("group_id", "")), str(body.get("msg_id", "")), _admin)
+            if inspect.isawaitable(_r):
+                _r = asyncio.run(_r)
             if isinstance(_r, tuple):
                 _ok = bool(_r[0])
                 _err = _r[1] if len(_r) >= 2 else ""
@@ -1761,6 +1943,8 @@ class Handler(BaseHTTPRequestHandler):
             _gt = str(body.get("group_openid", "") or body.get("group_id", "") or "")
             _at = body.get("at_openids") or body.get("mentions") or []
             _r = do_send(_gt, str(body.get("text", "")), at_openids=_at)
+            if inspect.isawaitable(_r):
+                _r = asyncio.run(_r)
             if isinstance(_r, tuple):
                 _ok = bool(_r[0])
                 _err = _r[1] if len(_r) >= 2 else ""
@@ -1773,6 +1957,8 @@ class Handler(BaseHTTPRequestHandler):
             _gt = str(body.get("group_openid", "") or body.get("group_id", "") or "")
             _at = body.get("at_openids") or body.get("mentions") or []
             _r = do_send_image(_gt, str(body.get("image", "")), str(body.get("filename", "image.png")), at_openids=_at)
+            if inspect.isawaitable(_r):
+                _r = asyncio.run(_r)
             if isinstance(_r, tuple):
                 _ok = bool(_r[0])
                 _err = _r[1] if len(_r) >= 2 else ""
@@ -2034,7 +2220,7 @@ input,select{font-family:inherit}
       <button class="btn" id="btnPasteImg" title="粘贴图片发送（Ctrl+V）" onclick="pickImage()">🖼️ 粘贴</button>
       <input type="file" id="fileImg" accept="image/*" style="display:none" onchange="fileToSendImage(this)">
       <span id="imgPreviews" style="display:inline-flex;align-items:center;gap:6px;margin-right:6px"></span>
-      <input type="text" id="sendText" placeholder="发送到当前群..." oninput="saveDraft()" onkeydown="if(event.key==='Enter')doSend()">
+      <input type="text" id="sendText" placeholder="发送到当前群..." oninput="syncMentions(event)" onkeydown="if(event.key==='Enter')doSend()">
       <button class="btn-green" onclick="doSend()">发送</button>
       <span id="sendMsg"></span>
     </div>
@@ -2173,18 +2359,22 @@ function fileToSendImage(input){
 var currentGroup='';          // 当前查看的群 group_id（数字假群号）
 var currentGroupOpenid='';    // 当前群的真实 group_openid
 var unreadCounts={};          // group_id -> 未读数
-var drafts={};                // group_id(数字群号) -> 输入框草稿（按群独立）
+var drafts={};                // group_openid -> {text, atList}，草稿与提及绑定同一群
+var inputHistory={};          // group_openid -> 最近输入；异步发送成功时只清对应群
 var draftsKey='wp_send_drafts';
 var refreshTimer=null;        // 0.3 秒局部刷新定时器
 var authFailed=false;         // 未登录标志：停止轮询并跳登录框
 var lastGroupsHash='';        // 群列表哈希，避免每0.3s全量重绘
 var lastGroupCounts={};       // group_id -> 上次消息数，用于非当前群未读累计
 var lastFilterGroup='';       // 消息区当前渲染所属群
+var lastRenderSeq=0;          // 丢弃切群前发出的过期消息响应
 var renderedIds={};           // 当前群已渲染 msg_id 集合
 var forceScrollNext=false;    // 发送后强制滚到底的时间戳(ms)；在窗口内持续滚到底，收到新消息才停
-var atList=[];                // 已@成员 {oid, nick}
+var atList=[];                // 当前群已@成员 {oid, nick, placeholder, start, end}
+var lastInputValue='';        // 最近一次同步的当前群输入，供编辑时维护 @ 范围
 var sending=false;           // 发送在途锁：防止 Enter 自动重复/双击 重复发送同一条消息
-var recalling=false;         // 撤回在途锁：防止双击/刷新重建后重复撤回同一条消息
+var recallingIds=new Set();  // 按消息 ID 避免重复撤回
+var sentDraftChanged=null;   // 仅提交当前异步发送请求的草稿
 var muteInfo={}, muteTicker=null;
 var DEFAULT_AVATAR='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 // 图片加载失败时的占位图（内联 SVG，避免空白裂图）
@@ -2196,23 +2386,30 @@ function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'
 function renderAtText(t){
   if(!t) return '';
   return String(t)
-    .replace(/<@([A-Za-z0-9_-]+)>/g, function(m, oid){ return '@'+((openidNameMap[oid]&&openidNameMap[oid].trim())?openidNameMap[oid].trim():('...'+oid.slice(-6))); })
+    .replace(/<@([^>]+)>/g, function(m, oid){ return '@'+((openidNameMap[oid]&&openidNameMap[oid].trim())?openidNameMap[oid].trim():oid); })
     .replace(/\\[CQ:at,qq=([^\\]]+)\\]/g, function(m, oid){ return '@'+((openidNameMap[oid]&&openidNameMap[oid].trim())?openidNameMap[oid].trim():('...'+oid.slice(-6))); });
 }
 var openidNameMap={};   // member_openid -> 昵称（后端 _store_message 填充，前端查询）
 var imageUrlMap={};     // 图像URL -> 本地路径（后端 image_urls.json 恢复，供加载历史图片/头像）
 var openidAvatarMap={}; // member_openid -> 头像URL/本地路径（供历史消息头像渲染）
+var renderedMessageSig={}; // msg_id -> 可变的提及/撤回渲染指纹
 // 从 /api/messages 返回的条目中同步昵称映射
+function applyMessageState(box, m){
+  const el=box.querySelector('.msg[data-msgid="'+m.msg_id+'"]');
+  if(!el) return;
+  const sig=JSON.stringify([m.recalled, m.mentioned_openids||[], m.text||'', m.images||[]]);
+  if(renderedMessageSig[m.msg_id]!==sig) el.outerHTML=renderMsg(m);
+}
 function mapRecallErrorToMessage(err){
   if(!err) return '撤回失败';
   var s=String(err);
   // 常见撤回错误码 → 明确提示
-  if(s.indexOf('40064004')>=0) return '该消息已超过撤回时限，无法撤回';
-  if(s.indexOf('40064010')>=0) return '该消息已被本机器人撤回，无需重复操作';
-  if(s.indexOf('40062003')>=0) return '无操作权限，无法撤回（40062003）';
+  if(s.indexOf('40064004')>=0) return '该消息已超过撤回时限，无法撤回（40064004）';
+  if(s.indexOf('40064010')>=0) return '该消息已撤回（40064010），无需重复操作';
+  if(s.indexOf('40062003')>=0) return '无权限撤回该消息（40062003）';
   if(s.indexOf('40103004')>=0) return '不能操作该成员（目标为管理员/群主/机器人）';
   if(s.indexOf('40054005')>=0) return '消息已被去重，请勿重复操作';
-  if(s.indexOf('40034105')>=0) return '该群未开启机器人主动发言权限';
+  if(s.indexOf('40034105')>=0) return '群未开启机器人主动发言权限（40034105）';
   // 其它：原样返回（含 code + message）
   return s;
 }
@@ -2221,8 +2418,8 @@ function mapErrorToMessage(err){
   var s=String(err);
   // 常见官方错误码 → 明确提示（11293/40034101=机器人非群成员；40034105=未开主动发言 等）
   if(s.indexOf('11293')>=0 || s.indexOf('40034101')>=0 || s.indexOf('机器人非群成员')>=0) return '你当前不在这个群聊';
-  if(s.indexOf('40034105')>=0) return '该群未开启机器人主动发言权限，请群主在机器人资料卡中开启"主动在群聊内发言"开关';
-  if(s.indexOf('40062003')>=0) return '操作失败：接口内部错误(40062003)，请稍后重试';
+  if(s.indexOf('40034105')>=0) return '群未开启机器人主动发言权限（40034105）';
+  if(s.indexOf('40062003')>=0) return '无权限撤回该消息（40062003）';
   if(s.indexOf('40103004')>=0) return '不能操作该成员（目标为管理员/群主/机器人）';
   if(s.indexOf('40034005')>=0) return '消息发送过于频繁，请稍后重试';
   if(s.indexOf('40054005')>=0) return '该消息已被去重，请勿重复发送';
@@ -2234,6 +2431,9 @@ function mapErrorToMessage(err){
 function syncOpenidNames(msgs){
   (msgs||[]).forEach(function(m){
     if(m.member_openid && m.nickname) openidNameMap[m.member_openid]=m.nickname;
+    (m.mentions||[]).forEach(function(t){
+      if(t && (t.member_openid||t.openid) && t.nickname) openidNameMap[t.member_openid||t.openid]=t.nickname;
+    });
     if(m.member_openid && m.avatar && (m.avatar.indexOf('http')===0||m.avatar.indexOf('static/')===0)) openidAvatarMap[m.member_openid]=m.avatar;
   });
 }
@@ -2284,31 +2484,44 @@ async function showApp(){
 }
 function collapseAllFwd(){ document.querySelectorAll('.fwd-msgs').forEach(function(e){e.classList.add('collapsed');}); }
 function fwdToggle(el){ const box=el.nextElementSibling; if(box){ box.classList.toggle('collapsed'); } }
-// ===== 草稿按群独立（存 sessionStorage，刷新页面也保留）=====
+// ===== 草稿与 mention 按 group_openid 独立（sessionStorage 可恢复）=====
+function currentDraftKey(){
+  const gid=currentGroupOpenid||'';
+  return gid?('o:'+gid):(currentGroup?('g:'+currentGroup):'');
+}
+function restoreDraftStorageText(text){
+  try{sessionStorage.setItem(draftsKey,JSON.stringify(drafts));}catch(e){}
+}
 function saveDraft(){
-  if(!currentGroup) return;
-  drafts[currentGroup]=document.getElementById('sendText').value;
+  const key=currentDraftKey();
+  if(!key) return;
+  drafts[key]={text:document.getElementById('sendText').value, atList:atList.map(function(a){return Object.assign({},a);})};
   try{ sessionStorage.setItem(draftsKey, JSON.stringify(drafts)); }catch(e){}
 }
-function loadDraft(gid){
-  var d='';
-  if(gid && drafts[gid]!=null) d=drafts[gid];
-  document.getElementById('sendText').value=d;
+function loadDraft(gid, goid){
+  const key=goid?('o:'+goid):(gid?('g:'+gid):'');
+  var d=key && drafts[key];
+  if(typeof d==='string') d={text:d, atList:[]};
+  document.getElementById('sendText').value=d&&typeof d.text==='string'?d.text:'';
+  atList=d&&Array.isArray(d.atList)?d.atList.filter(function(a){return a&&/[A-Za-z]/.test(a.oid||'')&&a.placeholder;}).map(function(a){return Object.assign({},a);}):[];
+  lastInputValue=document.getElementById('sendText').value;
   document.getElementById('sendMsg').textContent='';
+  return d&&typeof d.text==='string'?d:{text:'', atList:[]};
 }
 function restoreDrafts(){
-  try{ var s=sessionStorage.getItem(draftsKey); if(s) drafts=JSON.parse(s)||{}; }catch(e){ drafts={}; }
+  try{ var s=sessionStorage.getItem(draftsKey); var v=s?JSON.parse(s):null; drafts=v&&typeof v==='object'&&!Array.isArray(v)?v:{}; }catch(e){ drafts={}; }
+  Object.keys(drafts).forEach(function(k){
+    if(k.indexOf('o:')!==0 && k.indexOf('g:')!==0) drafts['g:'+k]=drafts[k];
+  });
 }
 function selectGroup(gid, goid){
-  saveDraft();  // 先把当前群草稿存起来
+  saveDraft();
   currentGroup=gid||''; currentGroupOpenid=goid||'';
-  unreadCounts[gid]=0;              // 打开该群 → 未读清零
-  lastFilterGroup='';               // 强制全量重绘该群消息
-  // 高亮侧栏
+  unreadCounts[gid]=0;
+  lastFilterGroup='';
   document.querySelectorAll('.group-item').forEach(function(e){ e.classList.toggle('active', e.dataset.gid===gid); });
-  loadDraft(gid);  // 显示该群自己的草稿（无则清空输入框，不把上个群带过去）
-  load();  // 加载该群消息
-  // 手机端：选中群后自动收起群列表
+  loadDraft(gid, goid);
+  load();
   try{
     if(window.innerWidth<=768){
       var sb=document.getElementById('sidebar');
@@ -2318,6 +2531,7 @@ function selectGroup(gid, goid){
     }
   }catch(e){}
 }
+
 // 群名/头像/最后消息/未读 → 左侧会话列表
 async function loadGroups(force){
   const q=(document.getElementById('gsearch').value||'').trim().toLowerCase();
@@ -2357,8 +2571,10 @@ async function loadGroups(force){
 }
 async function load(){
   if(!currentGroup){ document.getElementById('curName').textContent='未选择群'; return; }
+  const requestedGroup=currentGroup, renderSeq=++lastRenderSeq;
   const box=document.getElementById('msgs');
   const r=await api('/api/messages?limit=200&group='+encodeURIComponent(currentGroup));
+  if(requestedGroup!==currentGroup||renderSeq!==lastRenderSeq||!r.ok) return;
   if(!r.ok){ if(r.error==='未登录'){ location.reload(); return; } return; }
   const msgs=r.messages||[];
   syncOpenidNames(msgs);  // 同步 member_openid -> 昵称，供 @ 渲染
@@ -2401,11 +2617,7 @@ async function load(){
       if(!renderedIds[m.msg_id]) continue;
       const el=box.querySelector('.msg[data-msgid="'+m.msg_id+'"]');
       if(!el) continue;
-      if(m.recalled && !el.classList.contains('recalled')){
-        el.classList.add('recalled');
-        const mt=el.querySelector('.m-meta');
-        if(mt && !el.querySelector('.rec-tag')) mt.insertAdjacentHTML('afterbegin','<span class="rec-tag">[已撤回]</span>');
-      }
+      applyMessageState(box,m);
     }
   }
 }
@@ -2510,6 +2722,9 @@ function renderForward(fwds){
 }
 // 渲染单条消息（气泡：群友在左，机器人在右）
 function renderMsg(m){
+  renderedMessageSig[m.msg_id]=JSON.stringify([m.recalled, m.mentioned_openids||[], m.text||'', m.images||[]]);
+  const banner=m.is_bot&&m.mentioned_openids&&m.mentioned_openids.length&&String(m.text||'').indexOf('<@')<0
+    ?'<div class="at-preview">'+m.mentioned_openids.map(function(oid){return esc('@'+(openidNameMap[oid]||oid));}).join(' ')+'</div>':'';
   const local=(m.local_paths||[]);
   // 缩略图绑定点击事件：点击打开 Lightbox 预览原图；多图可切换
   const imgSrcList=(m.images||[]).map(function(u,i){ return imgSrc(u,local[i]); });
@@ -2565,13 +2780,12 @@ function renderMsg(m){
     ? '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+mid+'" data-msgid="'+esc(m.msg_id)+'" onclick="mute(this)">禁言</button>'
     : '<button class="btn-red" disabled title="'+(m.is_bot?'不能禁言机器人自己':'历史记录缺少 OpenID')+'">禁言</button>';
   // 撤回：需真实官方 msg_id；机器人消息带官方 id 也可撤回；超时限禁用并提示可能失败
-  const canRecall=!noOpenid && !noRecMsgId && !/^(local_|hist_)/.test(m.msg_id||'') && !recallExpired;
+  const canRecall=!m.recalled && !noOpenid && !noRecMsgId && !/^(local_|hist_)/.test(m.msg_id||'') && !recallExpired;
   const recallBtn=canRecall
-    ? '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+esc(m.msg_id)+'" onclick="recall(this)">撤回</button>'
-    : '<button class="btn-red" disabled title="'+(recallExpired?'已超过撤回时限，可能无法撤回':(noOpenid||noRecMsgId?'历史记录缺少 OpenID':'无法撤回'))+'">撤回</button>';
-  // @人按钮：仅当有完整 member_openid(32位) 才可@；机器人自己/缺真实OpenID则禁用
-  // 不能传昵称或假QQ，否则后端 mentions 无法命中官方 openid 导致 @ 不生效
-  const canAt=!m.is_bot && !!m.member_openid && /^[A-Za-z0-9_-]{30,}$/.test(m.member_openid||'');
+    ? '<button class="btn-red recall-btn" data-gid="'+esc(m.group_id)+'" data-goid="'+esc(m.group_openid)+'" data-mid="'+esc(m.msg_id)+'" onclick="recall(this)">撤回</button>'
+    : '<button class="btn-red recall-btn" disabled title="'+(m.recalled?'已撤回':(recallExpired?'已超过撤回时限，可能无法撤回':(noOpenid||noRecMsgId?'历史记录缺少 OpenID':'无法撤回')))+'">'+(m.recalled?'已撤回':'撤回')+'</button>';
+  // 仅检查真实成员 openid；不按 30 位截断或限制。不能 @ 机器人自身。
+  const canAt=!m.is_bot && !!m.member_openid && /[A-Za-z]/.test(m.member_openid||'');
   const atBtn=canAt
     ? '<button class="btn" data-nick="'+esc(m.nickname)+'" data-oid="'+esc(m.member_openid)+'" onclick="atMember(this)">@</button>'
     : '<button class="btn" disabled title="'+(m.is_bot?'不能@机器人自己':(!m.member_openid?'缺少完整 member_openid，无法@':'缺少真实 OpenID，无法@'))+'">@</button>';
@@ -2587,12 +2801,12 @@ function renderMsg(m){
   return '<div class="msg '+(isBot?'bot':'member')+(m.recalled?' recalled':'')+'" data-msgid="'+esc(m.msg_id)+'" data-member="'+esc(mid)+'">'+
     '<img class="m-avatar" src="'+esc(avtSrc)+'" data-fb="'+DEFAULT_AVATAR+'" loading="lazy" onerror="avatarFail(this)">'+
     '<div class="m-bubble">'+
-      '<div class="m-head">'+botTag+'<span class="m-nick">'+esc(m.nickname)+'</span>'+
+      '<div class="m-head">'+botTag+'<span class="m-nick">'+esc(m.nickname)+'</span>'+banner+
         (m.user_id?'<span class="m-id">('+esc(m.user_id)+')</span>':'')+
         '<span class="m-type">'+esc(m.type||'text')+'</span>'+
         '<span class="m-time">'+esc(m.time)+'</span></div>'+
       body+
-      '<div class="m-meta">'+recTag+icTag+initMuteBadge+'<span class="m-id">ID: '+esc(m.msg_id)+'</span>'+
+      '<div class="m-meta">'+recMetal+icTag+initMuteBadge+'<span class="m-id">ID: '+esc(m.msg_id)+'</span>'+
         atBtn+recallBtn+muteDurControl(m)+muteBtn+'</div>'+
     '</div></div>';
 }
@@ -2671,30 +2885,27 @@ async function syncMuteStatus(){
   }catch(e){}
 }
 async function recall(btn){
-  // 在途锁：防止双击/0.3s刷新重建节点后重复撤回同一条消息
-  if(recalling){ return; }
-  recalling=true;
-  const gid=btn.dataset.gid, mid=btn.dataset.mid;
+  const gid=btn.dataset.gid, goid=btn.dataset.goid||gid, mid=btn.dataset.mid;
+  if(!mid||recallingIds.has(mid)||btn.disabled){return;}
+  if(!confirm('确认撤回？'))return;
+  recallingIds.add(mid);
+  btn.disabled=true;btn.textContent='撤回中...';
   try{
-    if(!mid){alert('该消息无ID');return;}
-    if(!confirm('确认撤回？'))return;
-    btn.disabled=true;btn.textContent='撤回中...';
-    const r=await api('/api/recall',{method:'POST',body:JSON.stringify({group_id:gid,msg_id:mid,admin:adminLabel()})});
-    btn.disabled=false;btn.textContent='撤回';
+    const r=await api('/api/recall',{method:'POST',body:JSON.stringify({group_id:gid,group_openid:goid,msg_id:mid,admin:adminLabel()})});
     if(r.ok){
-      const msgEl=btn.closest('.msg');
-      if(msgEl) msgEl.classList.add('recalled');
-      // 后端明确成功（含 40064010 已撤回幂等）→ 标记已撤回并禁用/隐藏撤回按钮
-      btn.parentElement.innerHTML='<span class="rec-tag">'+(r.error&&r.error.indexOf('该消息已被')>=0?'[该消息已被撤回]':(r.error&&r.error.indexOf('该消息已')>=0?'[该消息已撤回]':'[已撤回]'))+'</span>';
+      btn.textContent='已撤回';btn.disabled=true;
+      const msgEl=btn.closest('.msg');if(msgEl)msgEl.classList.add('recalled');
+      btn.parentElement.querySelectorAll('.rec-tag').forEach(function(e){e.remove();});
+      btn.parentElement.insertAdjacentHTML('afterbegin','<span class="rec-tag">[已撤回]</span>');
+      if(currentGroup===gid)load();
+    }else{
+      btn.disabled=false;btn.textContent='撤回'; // 失败不锁定按钮也不标已撤回，允许重试
+      alert(mapRecallErrorToMessage(r.error));
     }
-    else if(r.timed_out){
-      // 后端超时：不能标已撤回，提示未知并建议稍后刷新确认（不重复误标）
-      btn.parentElement.insertAdjacentHTML('beforeend','<span class="rec-tag" style="color:#d29922">[撤回结果未知，请稍后刷新确认]</span>');
-      setTimeout(function(){ btn.parentElement.querySelector('.rec-tag') && btn.parentElement.querySelector('.rec-tag').remove(); }, 4000);
-    }
-    else alert(mapRecallErrorToMessage(r.error));
+  }catch(e){
+    btn.disabled=false;btn.textContent='撤回';alert('撤回请求异常：'+(e&&e.message?e.message:e));
   } finally {
-    recalling=false;
+    recallingIds.delete(mid);
   }
 }
 function adminLabel(){
@@ -2753,118 +2964,129 @@ function isRecallExpired(m){
   if(diff<0) diff+=86400; // 跨天
   return diff>120;  // 超过 2 分钟
 }
+function rememberInput(key, value){
+  if(!key) return;
+  if(value) inputHistory[key]=value; else delete inputHistory[key];
+  const key2=currentDraftKey();
+  if(key===key2){
+    drafts[key]={text:value,atList:atList.map(function(a){return Object.assign({},a);})};
+    try{ sessionStorage.setItem(draftsKey,JSON.stringify(drafts)); }catch(e){}
+  }
+}
+function syncMentions(ev){
+  const value=document.getElementById('sendText').value;
+  if(value===lastInputValue) return;
+  const previous=lastInputValue;
+  // 比较修改前后字符串，精确得到被替换区间；删除/改写 @占位符才同步移除 mention。
+  let prefix=0;
+  while(prefix<previous.length && prefix<value.length && previous[prefix]===value[prefix]) prefix++;
+  let suffix=0;
+  while(suffix<previous.length-prefix && suffix<value.length-prefix && previous[previous.length-1-suffix]===value[value.length-1-suffix]) suffix++;
+  const editStart=prefix, editEnd=previous.length-suffix, delta=value.length-previous.length;
+  const keep=[];
+  for(const a of atList){
+    if(editEnd<=a.start){
+      a.start+=delta; a.end+=delta;
+    }else if(editStart<a.end){
+      if(!(editStart===editEnd && (editStart===a.start||editStart===a.end))) continue;
+      if(editStart===a.start){a.start+=delta;a.end+=delta;}
+    }
+    if(a.start>=0&&a.end<=value.length&&value.slice(a.start,a.end)===a.placeholder) keep.push(a);
+  }
+  atList=keep.sort(function(a,b){return a.start-b.start;});
+  lastInputValue=value;
+  rememberInput(currentDraftKey(),value);
+}
 function atMember(btn){
   const oid=btn.dataset.oid||'', nick=btn.dataset.nick||'';
-  if(!oid){ alert('缺少 OpenID，无法@'); return; }
-  // 生成唯一占位符（昵称相同时加序号），支持同屏多个 @ 不互相覆盖
-  var placeholder='@'+nick;
-  var dupCount=1;
-  while(atList.some(function(a){ return a.placeholder===placeholder; })){
-    dupCount++;
-    placeholder='@'+nick+'('+dupCount+')';
-  }
-  if(!atList.some(function(a){ return a.oid===oid; })){
-    atList.push({oid:oid, nick:nick, placeholder:placeholder});
-  } else {
-    // 已存在该 openid：更新其占位符（如果换了一批显示）
-    var idx=atList.findIndex(function(a){ return a.oid===oid; });
-    atList[idx].placeholder=placeholder;
-    atList[idx].nick=nick;
-  }
+  if(!/[A-Za-z]/.test(oid)){alert('缺少完整 member_openid，无法@');return;}
   const input=document.getElementById('sendText');
-  // 在光标处插入占位符，保留原有内容与光标后的文本
-  const start=input.selectionStart||input.value.length;
-  const end=input.selectionEnd||input.value.length;
-  const before=input.value.substring(0, start);
-  const after=input.value.substring(end);
-  input.value=before+placeholder+after;
-  // 光标移到占位符末尾
-  const newPos=start+placeholder.length;
-  input.setSelectionRange(newPos, newPos);
-  input.focus();
-  saveDraft();  // @ 后同步保存当前群草稿
-}
-// 发送前一致性校验：文本里没有该占位符 → 丢弃对应 openid（用户删除 @ 后不再发送残留 mention）
-function syncAtListWithText(text){
-  const t=text||'';
-  const kept=atList.filter(function(a){
-    return t.indexOf(a.placeholder)>=0;
+  const start=Number.isInteger(input.selectionStart)?input.selectionStart:input.value.length;
+  const end=Number.isInteger(input.selectionEnd)?Math.max(start,input.selectionEnd):input.value.length;
+  let placeholder='@'+(nick||oid);
+  let seq=2;
+  while(input.value.indexOf(placeholder)>=0 || atList.some(function(a){return a.placeholder===placeholder;})) placeholder='@'+(nick||oid)+'('+(seq++)+')';
+  const delta=placeholder.length-(end-start);
+  atList=atList.filter(function(a){
+    if(a.end<=start) return true;
+    if(a.start>=end){ a.start+=delta; a.end+=delta; return true; }
+    return false;   // 被新插入文本覆盖的旧 @ 已不是原占位符，丢弃 mention
   });
-  const removed=atList.filter(function(a){ return kept.indexOf(a)<0; });
-  if(removed.length){
-    console.log('[中控台] 已从@列表移除(文本中删除):', removed.map(function(a){return a.nick;}).join(','));
-  }
-  atList=kept;
-  return atList;
+  input.value=input.value.slice(0,start)+placeholder+input.value.slice(end);
+  atList.push({oid:oid,nick:nick,placeholder:placeholder,start:start,end:start+placeholder.length});
+  atList.sort(function(a,b){return a.start-b.start;});
+  input.setSelectionRange(start+placeholder.length,start+placeholder.length);
+  function setSelection(s,e){ const i=document.getElementById('sendText'); if(typeof i.setRangeText==='function' && !i.disabled) return i.setRangeText(s,i.selectionStart,i.selectionEnd,'end'); const st=i.selectionStart||0, en=Math.max(st,i.selectionEnd??st); i.value=i.value.slice(0,st)+s+i.value.slice(en); i.setSelectionRange(st+s.length,st+s.length); }
+  function insertAtCursor(s){ setSelection(s,s.length); }
+  function removeMention(i){ const d=atList[i].end-atList[i].start; document.getElementById('sendText').setSelectionRange(atList[i].start,atList[i].end); setSelection('', ''); }
+  lastInputValue=input.value;
+  saveDraft();
+  input.focus();
 }
+function syncAtListWithText(text){ return atList.filter(function(a){return a.start>=0&&a.end<=text.length&&a.end>a.start&&text.slice(a.start,a.end)===a.placeholder;});}
 async function doSend(){
-  // 在途锁：上一次 /api/send 尚未返回时，忽略重复触发（Enter 自动重复/双击/按钮连点）
-  if(sending){ return; }
-  sending=true;
-  const btn=document.querySelector('.sendbar .btn-green');
-  const input=document.getElementById('sendText');
+  if(sending) return;
   const msg=document.getElementById('sendMsg');
-  const origBtn=btn?btn.textContent:'';
-  if(btn){ btn.disabled=true; btn.textContent='发送中...'; }  // 进入 loading：禁用按钮防重复点
+  const btn=document.querySelector('.sendbar .btn-green'), origBtn=btn?btn.textContent:'';
+  const input=document.getElementById('sendText'), goid=currentGroupOpenid||currentGroup;
+  if(!currentGroup||!goid){msg.textContent='请先在左侧选择群';msg.style.color='var(--red)';return;}
+  const text=input.value;
+  if(!text.trim()&&!pendingImages.length){msg.textContent='请输入发送内容或粘贴图片（可先@人再输入文字）';msg.style.color='var(--red)';return;}
+  const items=pendingImages.slice();
+  let draft=loadDraft(currentGroup,currentGroupOpenid);
+  const origin=atList.filter(function(a){return a.end<=text.length&&text.slice(a.start,a.end)===a.placeholder;});
+  const clean=origin.reduce(function(t,a){return t.split(a.placeholder).join('');},text).replace(/^\\s+|\\s+$/g,'');
+  const atOids=origin.map(function(a){return a.oid;});
+  sending=true;
+  if(btn){btn.disabled=true;btn.textContent='发送中...';}
   try{
-    const text=input.value;
-    if(!currentGroup){ msg.textContent='请先在左侧选择群'; msg.style.color='var(--red)'; return; }
-    // ===== 发送前一致性校验：以输入框实际保留的 @ 为准，被删除的 @ 不残留 mention =====
-    syncAtListWithText(text);
-    const atOids=atList.map(function(a){return a.oid;});
-    // 用占位符剔除（可能含 @昵称(2) 等重复区分），保留实际输入文本
-    const placeholders=atList.map(function(a){return a.placeholder;});
-    let clean=text;
-    for(let i=0;i<placeholders.length;i++){ clean=clean.split(placeholders[i]).join(''); }
-    clean=clean.replace(/^\\s+|\\s+$/g,'');
-    if(!clean && !pendingImages.length){ msg.textContent='请输入发送内容或粘贴图片（可先@人再输入文字）'; msg.style.color='var(--red)'; return; }
-    const goid=currentGroupOpenid||currentGroup;
-    // ===== 有粘贴/选择图片：先发所有图片（一起上传），再发文字（如有）=====
-    if(pendingImages.length){
-      // 逐张经 /api/send_image 保存临时文件并走统一出口发送；有一张失败则提示并跳过（其余继续）
-      var imgOk=0, imgFailCnt=0, imgErrMsg='';
-      for(var pi=0; pi<pendingImages.length; pi++){
-        const im=pendingImages[pi];
-        try{
-          const ir=await api('/api/send_image',{method:'POST',body:JSON.stringify({group_openid:goid, image: im.dataUrl, filename: im.filename, at_openids:atOids})});
-          if(ir && ir.ok){ imgOk++; }
-          else{ imgFailCnt++; if(ir && ir.error && !imgErrMsg){ imgErrMsg=mapErrorToMessage(ir.error); } }
-        }catch(e){ imgFailCnt++; if(!imgErrMsg){ imgErrMsg='网络错误'; } }
-      }
-      var imgText='';
-      if(imgOk>0){ imgText='已发送 '+imgOk+' 张图片'; } else { imgText='图片发送失败'; }
-      if(imgFailCnt>0){ imgText+='，'+imgFailCnt+' 张失败'; }
-      if(imgFailCnt>0 && imgErrMsg){ imgText+='：'+imgErrMsg; }  // 保留并显示具体原因（如 11293 非群成员）
-      msg.textContent=imgText;
-      msg.style.color=imgOk?'var(--green)':'var(--red)';
-      if(imgOk>0){ clearImgPreviews(); }  // 有成功发送才清空；全失败保留图片以便重试
-      if(!clean){ /* 纯图片无文字 */ forceScrollNext=Date.now(); load(); if(btn){ btn.disabled=false; btn.textContent=origBtn; } sending=false; return; }
-      // 有文字：继续发文字
+    let imageError='';
+    if(items.length){
+      const results=await Promise.all(items.map(async function(im){
+        try{return await api('/api/send_image',{method:'POST',body:JSON.stringify({group_openid:goid,image:im.dataUrl,filename:im.filename})});}
+        catch(e){return {ok:false,error:'网络错误'};}
+      }));
+      const ok=results.filter(function(r){return r.ok;}).length;
+      if(ok){pendingImages=pendingImages.filter(function(i){return !items.some(function(x){return x.id===i.id;});});renderImgPreviews();}
+      if(ok!==items.length) imageError='已发送 '+ok+' 张，'+(items.length-ok)+' 张失败：'+(results.find(function(r){return !r.ok;}).error||'发送失败');
     }
-    const r=await api('/api/send',{method:'POST',body:JSON.stringify({group_openid:goid,text:clean,at_openids:atOids})});
+    if(!clean){
+      msg.textContent=imageError||'已发送图片到原群';msg.style.color=imageError?'var(--red)':'var(--green)';
+      if(imageError&&items.length) { const e=results.find(function(r){return !r.ok;});if(e&&e.timed_out){msg.textContent+='（响应超时，请刷新确认）';alert(msg.textContent);} }
+      return;
+    }
+    let r;
+    sentDraftChanged=function(){if(inputHistory[goid]===text)delete inputHistory[goid];};
+    try{
+      r=await api('/api/send',{method:'POST',body:JSON.stringify({group_openid:goid,text:clean,at_openids:atOids})});
+    }finally{sentDraftChanged=null;}
+    if(r&&!r.ok&&r.error==='网络错误'){
+      try{sessionStorage.setItem(draftsKey,JSON.stringify(drafts));}catch(e){}
+    }
+    if(r&&r.ok){
+      if(currentDraftKey()==='o:'+goid){input.value='';atList=[];lastInputValue='';}
+      draft={text:'',atList:[]};
+      drafts['o:'+goid]=draft;
+      delete inputHistory[goid];
+    }
+    msg.textContent=(imageError?imageError+'；':'')+(r&&r.ok?'已发送到当前群'+(r.timed_out?'（响应超时）':''):mapErrorToMessage(r&&r.error));
+    msg.style.color=r.ok&&!imageError?'var(--green)':'var(--red)';
     if(r.ok){
-      msg.textContent=(r.sent?'':'')+'已发送'+(r.timed_out?'（响应超时）':'到当前群');
-      msg.style.color='var(--green)';
-      input.value='';   // 清空当前群输入框 + 该群草稿
-      drafts[currentGroup]='';
-      atList=[];
-      forceScrollNext=Date.now();  // 记录发送时间，窗口内持续滚到底
-      load();  // 立即刷新当前群消息区，显示机器人新消息
+      restoreDraftStorageText(draft.text);
+      forceScrollNext=Date.now();
+      if(currentDraftKey()==='o:'+goid)load();
+    }else if(r&&r.timed_out){
+      alert(mapErrorToMessage(r.error)+'，请刷新后确认是否已发送');
     }
-    else{
-      // 失败：显示官方具体原因（40034105/40062003/40103004 等映射为明确提示），不显示笼统"发送失败"
-      msg.textContent=mapErrorToMessage(r.error);
-      msg.style.color='var(--red)';
-      if(r.timed_out){
-        // 超时但未确认发送：保留草稿，仅提示，不重发
-        alert(mapErrorToMessage(r.error)+'，请稍后刷新确认');
-      }
-    }
-  } finally {
+  }catch(e){
+    msg.textContent='发送异常：'+(e&&e.message?e.message:e);msg.style.color='var(--red)';
+  }finally{
+    sentDraftChanged=null;
     sending=false;
-    if(btn){ btn.disabled=false; btn.textContent=origBtn; }  // 解除 loading
+    if(btn){btn.disabled=false;btn.textContent=origBtn;}
   }
 }
+/* SEND_FINAL_REVIEW */
 (async function init(){ checkAuth(); })();
 </script>
 </body>
