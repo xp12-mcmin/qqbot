@@ -253,6 +253,18 @@ pending.then(async()=>{
   // 6d) A file-type record without files list still shows the [文件] placeholder, not plain text.
   const renderedFileEmpty=run(`renderMsg({msg_id:'FILEMSG3',group_id:'101',group_openid:'OPENID_A',nickname:'云朵',time:new Date().toTimeString().slice(0,8),type:'file',text:'',is_bot:true,recalled:false,files:[],images:[],voices:[],videos:[]})`);
   assert(renderedFileEmpty.includes('📎 [文件] 文件'),'file type without entries needs a [文件] placeholder');
+  // 6e) Video message renders "[视频] 标题/文件名" + source link, never empty text or a broken image.
+  const renderedVideo=run(`renderMsg({msg_id:'VIDMSG1',group_id:'101',group_openid:'OPENID_A',nickname:'云朵',time:new Date().toTimeString().slice(0,8),type:'video',text:'',is_bot:true,recalled:false,videos:[{url:'',link:'https://www.bilibili.com/video/BV1xx411c7mD',title:'【B站】测试视频标题',file:'BV1xx411c7mD.mp4',size:1048576,duration:0}],images:[],files:[],voices:[]})`);
+  const vd=parseHTML('<div>'+renderedVideo+'</div>').document;
+  assert(vd.querySelector('.voice'), 'video placeholder should render');
+  const vt=vd.querySelector('.voice').textContent;
+  assert(vt.includes('🎬 [视频] 【B站】测试视频标题'), 'video label must include [视频] title, got: '+vt);
+  assert(vt.includes('1.0MB'), 'video size shown: '+vt);
+  const va=vd.querySelector('.voice a.vid-link');
+  assert(va && va.getAttribute('href')==='https://www.bilibili.com/video/BV1xx411c7mD', 'video source link should be a direct link');
+  assert.equal(vd.querySelectorAll('.imgs img').length,0,'video must not render a broken image');
+  const renderedVideoEmpty=run(`renderMsg({msg_id:'VIDMSG2',group_id:'101',group_openid:'OPENID_A',nickname:'云朵',time:new Date().toTimeString().slice(0,8),type:'video',text:'',is_bot:true,recalled:false,videos:[]})`);
+  assert(renderedVideoEmpty.includes('🎬 [视频]'),'video type without entries still shows placeholder');
   // 7) Unexpected send exceptions show a friendly message, log the real stack, and keep the draft.
   typeInput('异常测试',4,4);
   run(`window.__errLogs=[]; console.error=function(){window.__errLogs.push(Array.prototype.map.call(arguments,function(x){return String(x);}).join(' '));};

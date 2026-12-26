@@ -5503,7 +5503,8 @@ async def _mp4含视频流(路径: str) -> tuple:
     return True, "无法判定轨道类型，保守放行"
 
 
-async def 发送视频(群openid: str, 触发事件id: str, mp4路径: str, 标题: str = "", user_id: str = "") -> bool:
+async def 发送视频(群openid: str, 触发事件id: str, mp4路径: str, 标题: str = "", user_id: str = "",
+                视频链接: str = "") -> bool:
     """官方模式「两段式」发送 B站视频：文本提示 → 视频。
 
     B站视频解析**不需要封面预览图**，只有点歌模块保留封面。
@@ -5596,7 +5597,8 @@ async def 发送视频(群openid: str, 触发事件id: str, mp4路径: str, 标�
         print(f"[B站发送] 📤 ② 上传视频: {_fname} ({_size_mb:.2f} MB) "
               f"msg_id={_mid[:24] if _mid else '-'} msg_seq={_seq_bili2}")
         _ok, _err = await _oba.send_video_official_group(
-            _gid, _data, _fname, msg_id=(_mid or None), msg_seq=_seq_bili2)
+            _gid, _data, _fname, msg_id=(_mid or None), msg_seq=_seq_bili2,
+            title=_title, source_url=str(视频链接 or ""), local_path=_path)
         if _ok:
             print(f"[B站发送] ✅ ② 视频发送成功 seq={_seq_bili2}")
             return True
@@ -13890,7 +13892,8 @@ class MessageHandler:
                                             _mid, _调用来源="强制下载-超文件")
                         return
                     # 发送视频（被动回复，用 发送视频 上传并发送，绝不发文本代替）
-                    _ok_send_v = await 发送视频(_g_open, _mid, mp4_path, str(title), str(user_id))
+                    _ok_send_v = await 发送视频(_g_open, _mid, mp4_path, str(title), str(user_id),
+                                                视频链接=f"https://www.bilibili.com/video/{bvid}")
                     if not _ok_send_v:
                         print(f"[强制下载] ⚠️ 官方发送视频失败，降级发链接")
                         await 安全发送群文本(_g_open,
@@ -14061,7 +14064,8 @@ class MessageHandler:
                 print(f"[B站视频] 发送视频，模式: {'官方' if is_official else 'OneBot'} path={mp4_path}")
 
                 if is_official and _g_open:
-                    _ok = await 发送视频(_g_open, _orig_mid, mp4_path, str(title), str(user_id))
+                    _ok = await 发送视频(_g_open, _orig_mid, mp4_path, str(title), str(user_id),
+                                        视频链接=str(link or (f"https://www.bilibili.com/video/{bvid}" if bvid else "")))
                     if not _ok:
                         print(f"[B站视频] ❌ 官方发送视频失败（上传已内部重试3次），降级发链接: {mp4_path}")
                         # 【兜底】视频实在发不出去，至少把链接给用户，别让人干等

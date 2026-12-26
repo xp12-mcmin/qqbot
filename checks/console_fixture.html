@@ -786,12 +786,16 @@ function fmtSize(n){
 function videoPlaceholder(vs){
   var items=(vs||[]).map(function(v){
     var label='🎬 [视频]';
+    var vname=(v&&(v.title||v.file))||'';
+    if(vname) label+=' '+esc(vname);
     if(v && v.duration){ var d=v.duration; if(d>=1000) d=Math.round(d/1000); label+=' '+d+'秒'; }
     var sz=fmtSize(v&&v.size);
     if(sz) label+=' '+sz;
+    var vlinks='';
     // 下载经 /api/download 代理：响应头带 Content-Disposition attachment 直接保存，避免 qqdownload 临时名
-    if(v && v.url) return '<span class="voice">'+label+' <a class="vid-link" href="'+esc(downloadSrc(v.url, v.file||'video.mp4'))+'" download="'+(v.file||'video.mp4')+'" rel="noopener">点击预览/下载</a></span>';
-    return '<span class="voice">'+label+'</span>';
+    if(v && v.url) vlinks+=' <a class="vid-link" href="'+esc(downloadSrc(v.url, v.file||'video.mp4'))+'" download="'+esc(v.file||'video.mp4')+'" rel="noopener">点击预览/下载</a>';
+    if(v && v.link) vlinks+=' <a class="vid-link" href="'+esc(v.link)+'" target="_blank" rel="noopener">原链接</a>';
+    return '<span class="voice">'+label+vlinks+'</span>';
   }).join('');
   return items||'<span class="voice">🎬 [视频]</span>';
 }

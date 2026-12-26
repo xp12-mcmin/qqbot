@@ -576,7 +576,8 @@ async def record_bot_sent(text: str = "", group_id: str = "", group_openid: str 
                           media_url: str = "", media_type: str = "", media_file: str = "", media_urls=None,
                           media_name: str = "", media_size: int = 0, media_duration: int = 0,
                           intercepted: bool = False, text_override: str = None,
-                          caption_once: bool = False, source: str = ""):
+                          caption_once: bool = False, source: str = "",
+                          title: str = "", link: str = "", local_path: str = ""):
     """【机器人发送消息统一记录入口】所有发送出口（文本/图片/文件/语音/入群欢迎/抽奖签到等）都调用这里。
     - 成功：写入中控台内存缓存（type=text/image/file/voice/video、文件名/大小/本地路径或 URL、真实 msgid、时间），
       并异步持久化到群消息历史日志（重启后仍可看到机器人自己的消息）。
@@ -611,7 +612,10 @@ async def record_bot_sent(text: str = "", group_id: str = "", group_openid: str 
         "text": _plain_text,
         "filename": _fname,
         "size": _fsize,
-        "media": str(media_url or media_file or ""),
+        "media": str(media_url or media_file or link or local_path or ""),
+        "title": str(title or ""),
+        "link": str(link or ""),
+        "local_path": str(local_path or ""),
         "msg_id": str(msg_id or ""),
         "success": bool(success),
         "error": str(error or ""),
@@ -640,13 +644,18 @@ async def record_bot_sent(text: str = "", group_id: str = "", group_openid: str 
                          media_url=media_url or "", media_type=_mtype, media_file=_eff_media_file,
                          msg_id=msg_id or "", intercepted=bool(intercepted), text_override=text_override,
                          caption_once=bool(caption_once), batch_commit=True, media_urls=media_urls,
-                         media_name=media_name or "", media_size=_fsize, media_duration=media_duration or 0)
+                         media_name=media_name or "", media_size=_fsize,
+                         media_duration=media_duration or 0,
+                         media_title=title or "", media_link=link or "")
         try:
             await persist_bot_message(text or "", _gid, group_openid=_goid, nickname=nickname or "云朵",
                                       media_url=media_url or "", media_type=_mtype,
                                       media_file=_eff_media_file, msg_id=msg_id or "",
                                       intercepted=bool(intercepted), text_override=text_override,
-                                      caption_once=bool(caption_once), batch_commit=True)
+                                      caption_once=bool(caption_once), batch_commit=True,
+                                      media_name=_fname, media_size=_fsize,
+                                      media_duration=media_duration or 0,
+                                      media_title=title or "", media_link=link or "")
         except Exception as _pe:
             print(f"[中控台] ⚠️ 机器人发送历史持久化失败: {type(_pe).__name__}: {_pe}")
         commit_bot_messages()
@@ -772,6 +781,25 @@ def _parse_log_line(raw):
                 files.append(_make_file_entry(seg.split()[0] if seg else "文件", 0, u))
         for mm in _re.finditer(r"\[(图片|视频|语音|文件)\]\s*([^\[]+)", content):
             _push(mm.group(1), mm.group(2))
+        # 视频日志的 段= 元数据里有标题/链接/文件名/大小；恢复时补回，重启后仍显示 [视频] 标题
+        _vatt = [a for a in atts if isinstance(a, dict) and a.get("type") == "video"]
+        for _vi, _v in enumerate(videos):
+            if _vi >= len(_vatt):
+                break
+            _a = _vatt[_vi]
+            if _a.get("title"):
+                _v["title"] = str(_a.get("title"))
+            if _a.get("link"):
+                _v["link"] = str(_a.get("link"))
+            if _a.get("name"):
+                _v["file"] = str(_a.get("name"))
+            try:
+                _v["size"] = int(_a.get("size") or _v.get("size") or 0)
+                _v["duration"] = int(_a.get("duration") or _v.get("duration") or 0)
+            except Exception:
+                pass
+            if "url" in _a:
+                _v["url"] = str(_a.get("url") or "")
         for _m in mentions:
             _oid = _m.get("member_openid") or _m.get("openid")
             if _oid:
@@ -799,6 +827,7 @@ def _parse_log_line(raw):
         if forwards:
             mtype = "forward"
             text = f"[群聊的聊天记录] {len(forwards)} 条消息"[:2000]
+        _vf0 = (videos[0] if videos else {})
         return {
             "time": t,
             "group_id": grp,
@@ -815,10 +844,12 @@ def _parse_log_line(raw):
             "voices": voices[:3],
             "videos": videos[:3],
             "files": files[:6],
-            "filename": (files[0].get("filename") if files else ""),
-            "size": (files[0].get("size") if files else 0),
-            "url": (files[0].get("url") if files else ""),
-            "media": (files[0].get("media") if files else ""),
+            "filename": (files[0].get("filename") if files else (_vf0.get("file") or "")),
+            "size": (files[0].get("size") if files else int(_vf0.get("size") or 0)),
+            "url": (files[0].get("url") if files else (_vf0.get("url") or "")),
+            "media": (files[0].get("media") if files else (_vf0.get("link") or _vf0.get("url") or _vf0.get("file") or "")),
+            "title": (_vf0.get("title") or ""),
+            "link": (_vf0.get("link") or ""),
             "msg_id": msg_id,
             "recalled": False,
             "intercepted": intercepted,
@@ -850,7 +881,8 @@ def push_bot_message(text: str, group_id: str, group_openid: str = "", nickname:
                      media_url: str = "", media_type: str = "", media_file: str = "", msg_id: str = "",
                      intercepted: bool = False, text_override: str = None, caption_once: bool = False,
                      batch_commit: bool = False, media_urls=None, media_name: str = "",
-                     media_size: int = 0, media_duration: int = 0):
+                     media_size: int = 0, media_duration: int = 0,
+                     media_title: str = "", media_link: str = ""):
     """机器人发送成功回调：把机器人自己发出的消息写入网页消息缓存。
     供主程序统一发送函数发送成功后调用，标记 sender 为机器人/云朵，前端显示 Bot 标签。
     media_url/media_type/media_file：若有媒体(图片/视频/语音)，传 URL 或本地文件路径及类型。
@@ -913,6 +945,8 @@ def push_bot_message(text: str, group_id: str, group_openid: str = "", nickname:
             "_bot_media_name": str(media_name or ""),
             "_bot_media_size": int(media_size or 0),
             "_bot_media_duration": int(media_duration or 0),
+            "_bot_media_title": str(media_title or ""),
+            "_bot_media_link": str(media_link or ""),
             "_bot_text": _re.sub(r'\[CQ:[^\]]+\]', '', text_override).strip() if text_override is not None else _clean,
             "_caption_once": caption_once,
             "_batch_commit": batch_commit,
@@ -1138,7 +1172,19 @@ def _store_message(onebot: dict, pending_only: bool = False):
                 files.append(_make_file_entry(_fname, _fsize, _bmu or ""))
                 msg_type = "file"
             elif _bmt == "video":
-                videos.append({"url": _bmu or _bmf, "duration": 0, "size": 0, "file": _bmf})
+                try:
+                    _vsize = int(onebot.get("_bot_media_size") or 0)
+                except Exception:
+                    _vsize = 0
+                try:
+                    _vdur = int(onebot.get("_bot_media_duration") or 0)
+                except Exception:
+                    _vdur = 0
+                _vtitle = str(onebot.get("_bot_media_title") or "")
+                _vlink = str(onebot.get("_bot_media_link") or "")
+                _vfile = str(onebot.get("_bot_media_name") or _bmf or "")
+                videos.append({"url": (_bmu or _bmf), "link": _vlink, "duration": _vdur,
+                               "size": _vsize, "file": _vfile, "title": _vtitle})
                 msg_type = "video"
         # 机器人发送的消息优先用 _bot_text（纯文本，去 CQ 码）；否则 raw_message；再否则拼接段文本
         _bot_clean = str(onebot.get("_bot_text") or "")
@@ -1270,6 +1316,22 @@ def _store_message(onebot: dict, pending_only: bool = False):
             entry["media"] = _f0.get("media") or _f0.get("url") or entry["filename"]
             if not entry.get("type") or entry.get("type") == "text":
                 entry["type"] = "file"
+        # 视频消息顶层也带标题/链接/文件名/大小，前端渲染 [视频] 标题及原链接
+        if videos:
+            _v0 = videos[0]
+            for _vk, _vv in (("title", _v0.get("title") or ""), ("link", _v0.get("link") or ""),
+                             ("url", _v0.get("url") or ""), ("filename", _v0.get("file") or "")):
+                if not entry.get(_vk):
+                    entry[_vk] = _vv
+            if not entry.get("size"):
+                try:
+                    entry["size"] = int(_v0.get("size") or 0)
+                except Exception:
+                    pass
+            if not entry.get("media"):
+                entry["media"] = _v0.get("link") or _v0.get("url") or _v0.get("file") or ""
+            if not entry.get("type") or entry.get("type") == "text":
+                entry["type"] = "video"
         entry["history_key"] = time.time_ns()
         if not _msgs and _msg_seq[0]:
             _bot_order.clear()
@@ -1356,7 +1418,8 @@ def _get_persist_lock():
 
 
 def _build_bot_log_line(text, group_id, group_openid, nickname, media_url, media_type, media_file,
-                        msg_id, is_bot, intercepted, mentions=None):
+                        msg_id, is_bot, intercepted, mentions=None,
+                        media_name="", media_size=0, media_duration=0, media_title="", media_link=""):
     """构造一条机器人消息的日志行（与 logger.群消息日志 同构，供 _parse_log_line 恢复）。
     格式：时间 | 群=xx | 群openid=xx | 发送者=xx | 成员openid= | 消息id=xx | 发送者类型=bot | 拦截=是/否 | 内容=...
     """
@@ -1383,7 +1446,10 @@ def _build_bot_log_line(text, group_id, group_openid, nickname, media_url, media
     _seg = []
     # 所有媒体路径均保留路径完整内容；路径不含 "|" 或换行，文本最后由独立字段还原。
     if media_type in ("image", "voice", "video", "file"):
-        _seg.append(f"[{ {'image':'图片','voice':'语音','video':'视频','file':'文件'}[media_type] }] {media_url or media_file}")
+        _seg_body = media_url or media_file
+        if media_type == "video":
+            _seg_body = media_title or media_name or media_url or media_file or "视频"
+        _seg.append(f"[{ {'image':'图片','voice':'语音','video':'视频','file':'文件'}[media_type] }] {_seg_body}")
     if _clean:
         _seg.insert(0, _clean)
     if not _seg:
@@ -1394,6 +1460,10 @@ def _build_bot_log_line(text, group_id, group_openid, nickname, media_url, media
     _meta = f" | 提及={json.dumps(_mentions, ensure_ascii=False)}" if _mentions else ""
     _content = ("\n".join(_seg) if _has_media else _clean.replace("\n", "\\n")).replace("\n", "\\n")
     _atts = [{"url": media_url or media_file, "type": media_type}] if _has_media else []
+    if _has_media and media_type == "video":
+        _atts[0].update({"title": media_title or "", "link": media_link or "",
+                         "name": media_name or media_file or "", "size": int(media_size or 0),
+                         "duration": int(media_duration or 0)})
     if _atts:
         _meta += f" | 段={json.dumps(_atts, ensure_ascii=False)}"
     return (f"{_t} | 群={str(group_id)} | 群openid={str(group_openid)} "
@@ -1419,7 +1489,9 @@ def _write_bot_log_line(line: str):
 async def persist_bot_message(text: str, group_id: str, group_openid: str = "", nickname: str = "云朵",
                               media_url: str = "", media_type: str = "", media_file: str = "",
                               msg_id: str = "", intercepted: bool = False, text_override: str = None,
-                              caption_once: bool = False, batch_commit: bool = False):
+                              caption_once: bool = False, batch_commit: bool = False,
+                              media_name: str = "", media_size: int = 0, media_duration: int = 0,
+                              media_title: str = "", media_link: str = ""):
     """异步把机器人发送的消息写入持久化日志（带 asyncio.Lock，不阻塞主线程）。
     由主程序统一发送出口 send_message_official 在发送成功后调用。"""
     try:
@@ -1433,7 +1505,10 @@ async def persist_bot_message(text: str, group_id: str, group_openid: str = "", 
                 if _mentions:
                     _mentions = list(_mentions[-1].get("mentions") or [])
         _line = _build_bot_log_line(_text, group_id, group_openid, nickname, media_url, media_type,
-                                    media_file, msg_id, True, intercepted, mentions=_mentions)
+                                    media_file, msg_id, True, intercepted, mentions=_mentions,
+                                    media_name=media_name, media_size=media_size,
+                                    media_duration=media_duration, media_title=media_title,
+                                    media_link=media_link)
         _persist_lock = _get_persist_lock()
         if isinstance(_persist_lock, asyncio.Lock):
             async with _persist_lock:
@@ -3951,12 +4026,16 @@ function fmtSize(n){
 function videoPlaceholder(vs){
   var items=(vs||[]).map(function(v){
     var label='🎬 [视频]';
+    var vname=(v&&(v.title||v.file))||'';
+    if(vname) label+=' '+esc(vname);
     if(v && v.duration){ var d=v.duration; if(d>=1000) d=Math.round(d/1000); label+=' '+d+'秒'; }
     var sz=fmtSize(v&&v.size);
     if(sz) label+=' '+sz;
+    var vlinks='';
     // 下载经 /api/download 代理：响应头带 Content-Disposition attachment 直接保存，避免 qqdownload 临时名
-    if(v && v.url) return '<span class="voice">'+label+' <a class="vid-link" href="'+esc(downloadSrc(v.url, v.file||'video.mp4'))+'" download="'+(v.file||'video.mp4')+'" rel="noopener">点击预览/下载</a></span>';
-    return '<span class="voice">'+label+'</span>';
+    if(v && v.url) vlinks+=' <a class="vid-link" href="'+esc(downloadSrc(v.url, v.file||'video.mp4'))+'" download="'+esc(v.file||'video.mp4')+'" rel="noopener">点击预览/下载</a>';
+    if(v && v.link) vlinks+=' <a class="vid-link" href="'+esc(v.link)+'" target="_blank" rel="noopener">原链接</a>';
+    return '<span class="voice">'+label+vlinks+'</span>';
   }).join('');
   return items||'<span class="voice">🎬 [视频]</span>';
 }

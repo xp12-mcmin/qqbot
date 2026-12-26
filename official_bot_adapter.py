@@ -1187,7 +1187,9 @@ async def _put_video_part_with_retry(
             attempt += 1
 
 async def send_video_official_group(group_openid: str, video_data: bytes, filename: str = "video.mp4",
-                                    msg_id: str = None, msg_seq: int = None) -> tuple:
+                                    msg_id: str = None, msg_seq: int = None,
+                                    title: str = None, source_url: str = None,
+                                    local_path: str = None) -> tuple:
     """官方 API 群聊发送视频（上传 + 发 msg_type=7 富媒体消息）。返回 (success, error)
 
     msg_seq: 可选，显式指定被动回复序号（同一 msg_id 下多条消息必须递增，否则 40054005 去重）；
@@ -1225,7 +1227,8 @@ async def send_video_official_group(group_openid: str, video_data: bytes, filena
                     await _adapter_record_bot_sent(
                         success=True, source="send_video_official_group", group_openid=group_openid,
                         msg_type="video", msg_id=_提取发送回执msgid(resp_body),
-                        media_name=filename, media_size=len(video_data or b""), media_type="video")
+                        media_name=filename, media_size=len(video_data or b""), media_type="video",
+                        title=(title or ""), link=(source_url or ""), local_path=(local_path or ""))
                     return True, None
                 else:
                     print(f"[官方适配] ❌ 群聊视频发送失败(完整): HTTP {resp.status} - {resp_body}")
