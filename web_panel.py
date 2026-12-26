@@ -822,6 +822,11 @@ def _parse_log_line(raw):
                 group_openid = (_oba.group_id_map or {}).get(str(grp), "")
             except Exception:
                 pass
+        if not group_openid and grp:
+            try:
+                group_openid = str(_resolve_group_openid(str(grp)) or "")
+            except Exception:
+                group_openid = ""
         # 合并转发/群聊记录结构化解析
         forwards = _parse_merged_forward(content)
         if forwards:
@@ -1195,6 +1200,12 @@ def _store_message(onebot: dict, pending_only: bool = False):
             text = str(onebot.get("raw_message") or "")
             if not text:
                 text = " ".join(text_parts) or ""
+        # 文件 URI / CQ 码不是普通文本：媒体按 files/images/voices/videos 字段渲染，文本中清掉
+        if text and ("file:///" in text or "[CQ:" in text):
+            import re as _re_clean
+            text = _re_clean.sub(r"\[CQ:[^\]]*\]", "", text)
+            text = _re_clean.sub(r"file:///\S+", "", text)
+            text = _re_clean.sub(r"[ \t]{2,}", " ", text).strip()
         # 图片附件：_attachment_image_urls 是明确的图片 url；语音消息不把附件当图片渲染
         # 若已从 _attachments 精确分类则不再重复追加（避免图片双渲染）
         _att_only_img = [] if _atts_processed else (onebot.get("_attachment_image_urls") or [])
@@ -1282,10 +1293,23 @@ def _store_message(onebot: dict, pending_only: bool = False):
                 _oid = _mention["member_openid"]
                 _mention["nickname"] = _mention.get("nickname") or _old_nicknames.get(_oid) or _openid_name_map.get(_oid, "")
         _recalled = _seq_id in _recalled_ids
+        # 每条历史消息都必须带 group_openid：缺失时用群号反查，避免只能靠数字群号过滤而串群
+        _gid_entry = str(onebot.get("group_id", "") or onebot.get("_official_group_id", "") or "")
+        _go_entry = str(onebot.get("_official_group_openid") or onebot.get("group_openid") or "").strip()
+        if not _go_entry and _gid_entry:
+            try:
+                _go_entry = str(_resolve_group_openid(_gid_entry) or "")
+            except Exception:
+                _go_entry = ""
+        if not _gid_entry and _go_entry:
+            try:
+                _gid_entry = str(_group_id_for_openid(_go_entry) or "")
+            except Exception:
+                _gid_entry = ""
         entry = {
             "time": time.strftime("%H:%M:%S"),
-            "group_id": str(onebot.get("group_id", "")),
-            "group_openid": onebot.get("_official_group_openid", ""),
+            "group_id": _gid_entry,
+            "group_openid": _go_entry,
             "user_id": str(onebot.get("user_id", "")),
             "member_openid": str(onebot.get("_official_user_openid") or ""),
             "avatar": _avatar_local,
@@ -1358,7 +1382,7 @@ def _store_message(onebot: dict, pending_only: bool = False):
         print(f"[中控台] ⚠️ 缓存消息失败: {type(_store_error).__name__}: {_store_error}")
 
 
-def get_messages(limit=200, group_filter="", search=""):
+def get_messages(limit=200, group_filter="", search="", group_openid_filter=""):
     try:
         with _lock:
             cleaned = []
@@ -1389,8 +1413,12 @@ def get_messages(limit=200, group_filter="", search=""):
             data = [dict(m) for m in data]
             for _m in data:
                 _m["local_paths"] = list(_m.get("local_paths") or []) if _m.get("local_paths_trusted") or len(_m.get("local_paths") or []) == len(_m.get("images") or []) else []
-        if group_filter:
-            data = [m for m in data if m.get("group_id") == group_filter]
+        # 严格按群过滤：优先 group_openid（不同群可能共用/缺失数字群号，不能只靠 group_id）
+        if group_openid_filter:
+            _go_needle = str(group_openid_filter)
+            data = [m for m in data if str(m.get("group_openid") or "") == _go_needle]
+        elif group_filter:
+            data = [m for m in data if str(m.get("group_id") or "") == str(group_filter)]
         if search:
             _needle = str(search).lower()
             data = [m for m in data if _needle in str(m.get("text") or "").lower()]
@@ -2916,8 +2944,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/messages":
             limit = int(query.get("limit", ["200"])[0]) if query.get("limit") else 200
             group_filter = query.get("group", [""])[0] if query.get("group") else ""
+            group_openid_filter = ((query.get("group_openid") or [""])[0] if query.get("group_openid") else "") \
+                or ((query.get("goid") or [""])[0] if query.get("goid") else "")
             search = query.get("q", [""])[0] if query.get("q") else ""
-            self._send_json({"ok": True, "messages": get_messages(limit, group_filter, search)})
+            self._send_json({"ok": True, "messages": get_messages(limit, group_filter, search,
+                                                                  group_openid_filter=group_openid_filter)})
         elif path == "/api/groups":
             # 会话列表：每个群返回 group_id / group_openid / 群名 / 最后消息时间与预览 / 未读数
             # 未读数由前端按"当前查看群"计算后传回（读状态在前端维护），后端这里仅给分组统计
@@ -3015,7 +3046,11 @@ class Handler(BaseHTTPRequestHandler):
             self._serve_download(_url, _name)
         elif path == "/api/mute/status":
             # 禁言状态：当前禁言中的成员及剩余时间（供消息列表/禁言管理面板同步）
-            self._send_json({"ok": True, "mutes": get_mute_status()})
+            _mutes = get_mute_status()
+            _go_mute = ((query.get("group_openid") or [""])[0] if query.get("group_openid") else "")
+            if _go_mute:
+                _mutes = [m for m in _mutes if str(m.get("group_openid") or "") == str(_go_mute)]
+            self._send_json({"ok": True, "mutes": _mutes})
         else:
             self._send_json({"ok": False, "error": "not found"}, 404)
 
@@ -3514,6 +3549,7 @@ document.addEventListener('keydown', function(ev){
   if(ev.key==='Escape'){ closeLightbox(); }
 });
 var pendingImages=[];   // 待发送图片数组：[{dataUrl, filename, id}] 粘贴/选择暂存，发送时一起上传
+var pendingImagesByGroup={}; // 图片草稿按群（currentDraftKey）隔离：切群不串图
 var pendingImgSeq=0;    // 图片 id 递增，用于预览删除
 // 全局粘贴事件：Ctrl+V 带图片时捕获全部文件，存入数组（支持多图）
 document.addEventListener('paste', function(ev){
@@ -3571,6 +3607,9 @@ function clearImgPreviews(){
   pendingImages=[];
   pendingImgSeq=0;
   renderImgPreviews();
+}
+function _savePendingImagesForCurrent(){
+  try{ var _k=currentDraftKey(); if(_k) pendingImagesByGroup[_k]=pendingImages.slice(); }catch(e){}
 }
 // 手机端：折叠/展开群列表（左侧中间箭头）
 function toggleSidebar(){
@@ -3712,7 +3751,7 @@ var lastInputValue='';        // 最近一次同步的当前群输入，供编�
 var sending=false;           // 发送在途锁：防止 Enter 自动重复/双击 重复发送同一条消息
 var recallingIds=new Set();  // 按消息 ID 避免重复撤回
 var sentDraftChanged=null;   // 仅提交当前异步发送请求的草稿
-var muteInfo={}, muteTicker=null;
+var muteInfo={}, muteTicker=null, muteGroupOpenid='';
 var DEFAULT_AVATAR='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 // 图片加载失败时的占位图（内联 SVG，避免空白裂图）
 var DEFAULT_PLACEHOLDER_IMG='data:image/svg+xml;charset=utf-8,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100"><rect width="160" height="100" rx="8" fill="#1c2129"/><text x="80" y="48" font-size="12" text-anchor="middle" fill="#8b949e">图片无法显示</text><text x="80" y="66" font-size="10" text-anchor="middle" fill="#6e7681">加载失败</text></svg>');
@@ -3854,11 +3893,20 @@ function restoreDrafts(){
 }
 function selectGroup(gid, goid){
   saveDraft();
+  _savePendingImagesForCurrent();
   currentGroup=gid||''; currentGroupOpenid=goid||'';
   unreadCounts[gid]=0;
   lastFilterGroup='';
+  renderedIds={};
+  lastRenderSeq++;   // 让切群前还在途的 load 响应作废，不能写进新群的 DOM
+  muteInfo={}; muteGroupOpenid='';
+  // 切换群立即清空消息区并显示加载占位，不等接口返回，旧群消息/媒体不得残留
+  var _box=document.getElementById('msgs');
+  if(_box){ _box.innerHTML='<div class="empty">正在加载该群消息...</div>'; _box.scrollTop=0; }
   document.querySelectorAll('.group-item').forEach(function(e){ e.classList.toggle('active', e.dataset.gid===gid); });
   loadDraft(gid, goid);
+  pendingImages=(pendingImagesByGroup[currentDraftKey()]||[]).slice();
+  renderImgPreviews();
   load();
   try{
     if(window.innerWidth<=768){
@@ -3908,13 +3956,24 @@ async function loadGroups(force){
   }).join('');
 }
 async function load(){
-  if(!currentGroup){ document.getElementById('curName').textContent='未选择群'; return; }
-  const requestedGroup=currentGroup, renderSeq=++lastRenderSeq;
+  if(!currentGroup && !currentGroupOpenid){ document.getElementById('curName').textContent='未选择群'; return; }
+  const requestedGroup=currentGroup, requestedGoid=currentGroupOpenid||'', renderSeq=++lastRenderSeq;
   const box=document.getElementById('msgs');
-  const r=await api('/api/messages?limit=200&group='+encodeURIComponent(currentGroup));
-  if(requestedGroup!==currentGroup||renderSeq!==lastRenderSeq||!r.ok) return;
-  if(!r.ok){ if(r.error==='未登录'){ location.reload(); return; } return; }
-  const msgs=r.messages||[];
+  // 按当前群的 group_openid 请求历史；没有 openid 的旧群才退回数字群号
+  let _msgUrl='/api/messages?limit=200';
+  if(requestedGoid) _msgUrl+='&group_openid='+encodeURIComponent(requestedGoid);
+  else _msgUrl+='&group='+encodeURIComponent(requestedGroup);
+  const r=await api(_msgUrl);
+  if(requestedGroup!==currentGroup||requestedGoid!==(currentGroupOpenid||'')||renderSeq!==lastRenderSeq||!r||!r.ok){
+    if(r&&!r.ok&&r.error==='未登录'&&renderSeq===lastRenderSeq) location.reload();
+    return;
+  }
+  // 前端双重保险：只保留属于当前 group_openid 的消息（后端严格过滤，这里再挡其他群泄漏）
+  const msgs=(r.messages||[]).filter(function(m){
+    if(!m) return false;
+    if(requestedGoid) return String(m.group_openid||'')===String(requestedGoid);
+    return String(m.group_id||'')===String(requestedGroup);
+  });
   syncOpenidNames(msgs);  // 同步 member_openid -> 昵称，供 @ 渲染
   // 顶部当前群信息
   document.getElementById('curName').textContent=currentGroup;
@@ -3923,13 +3982,14 @@ async function load(){
   // 倒序：最新在下，聊天室顺序
   const rev=msgs.slice();
   let newMsgs=[];
-  const needFull=(currentGroup!==lastFilterGroup || Object.keys(renderedIds).length===0);
+  const _groupKey=requestedGoid||requestedGroup;
+  const needFull=(_groupKey!==lastFilterGroup || Object.keys(renderedIds).length===0);
   if(needFull){
     renderedIds={};
     if(!rev.length){ box.innerHTML='<div class="empty">该群暂无消息</div>'; }
     else box.innerHTML=rev.map(renderMsg).join('');
     for(let i=0;i<rev.length;i++){ if(rev[i].msg_id) renderedIds[rev[i].msg_id]=true; }
-    lastFilterGroup=currentGroup;
+    lastFilterGroup=_groupKey;
     // 切换群/首载 → 直接滚到底部
     if(rev.length) box.scrollTop=box.scrollHeight;
   } else {
@@ -4104,6 +4164,20 @@ function copyMsgId(btn){
   }
 }
 // 渲染单条消息（气泡：群友在左，机器人在右）
+function cleanDisplayText(t){
+  var s=String(t||'');
+  if(s.indexOf('file:///')<0 && s.indexOf('[CQ:')<0) return s;
+  try{ s=s.replace(/\\[CQ:[^\\]]*\\]/g,' '); }catch(e){}
+  var parts=s.split(/\\s+/), out=[];
+  for(var i=0;i<parts.length;i++){
+    var w=parts[i];
+    if(!w) continue;
+    // file:/// URI 属于媒体内容，不能当普通文本显示（图片/文件/语音由各自媒体字段按类型渲染）
+    if(w.indexOf('file:///')===0) continue;
+    out.push(w);
+  }
+  return out.join(' ');
+}
 function renderMsg(m){
   renderedMessageSig[m.msg_id]=JSON.stringify([m.recalled, m.mentioned_openids||[], m.text||'', m.images||[]]);
   const hasAtTag=String(m.text||'').indexOf('<@')>=0||String(m.text||'').indexOf('<qqbot-at-user')>=0;
@@ -4123,7 +4197,7 @@ function renderMsg(m){
   let body='';
   // 先文本后媒体：文字+图片混合时两样都显示（QQ 习惯）；纯图片/无有效文字时不显示"（空消息）"占位
   const hasMedia=(m.images&&m.images.length)||(m.voices&&m.voices.length)||(m.videos&&m.videos.length)||(m.files&&m.files.length)||(m.type==='forward')||(m.forwards&&m.forwards.length);
-  const _txt=(m.text||'').trim();
+  const _txt=cleanDisplayText(m.text||'');
   const txtHtml=(_txt && (!hasMedia || _txt!=='（空消息）'))?'<div class="t">'+esc(renderAtText(_txt))+'</div>':'';
   if(m.type==='forward' || (m.forwards&&m.forwards.length)){
     body=renderForward(m.forwards);
@@ -4260,17 +4334,22 @@ function updateMuteBadges(){
 }
 async function syncMuteStatus(){
   try{
-    var r=await api('/api/mute/status');
+    var goid=currentGroupOpenid||'';
+    if(!goid){ muteInfo={}; muteGroupOpenid=''; updateMuteBadges(); return; }
+    var r=await api('/api/mute/status?group_openid='+encodeURIComponent(goid));
     if(!r.ok || !r.mutes) return;
+    if((currentGroupOpenid||'')!==goid) return;   // 请求返回时已切群 → 丢弃旧群禁言状态
     var next={};
     var now=Date.now();
     for(var i=0;i<r.mutes.length;i++){
       var m=r.mutes[i];
+      if(String(m.group_openid||'')!==String(goid)) continue;
       if(m.remaining_seconds>0 && m.member_openid){
         next[m.member_openid]={remaining:m.remaining_seconds, until:now+m.remaining_seconds*1000};
       }
     }
     muteInfo=next;
+    muteGroupOpenid=goid;
     updateMuteBadges();
   }catch(e){}
 }

@@ -274,6 +274,7 @@ document.addEventListener('keydown', function(ev){
   if(ev.key==='Escape'){ closeLightbox(); }
 });
 var pendingImages=[];   // 待发送图片数组：[{dataUrl, filename, id}] 粘贴/选择暂存，发送时一起上传
+var pendingImagesByGroup={}; // 图片草稿按群（currentDraftKey）隔离：切群不串图
 var pendingImgSeq=0;    // 图片 id 递增，用于预览删除
 // 全局粘贴事件：Ctrl+V 带图片时捕获全部文件，存入数组（支持多图）
 document.addEventListener('paste', function(ev){
@@ -331,6 +332,9 @@ function clearImgPreviews(){
   pendingImages=[];
   pendingImgSeq=0;
   renderImgPreviews();
+}
+function _savePendingImagesForCurrent(){
+  try{ var _k=currentDraftKey(); if(_k) pendingImagesByGroup[_k]=pendingImages.slice(); }catch(e){}
 }
 // 手机端：折叠/展开群列表（左侧中间箭头）
 function toggleSidebar(){
@@ -472,7 +476,7 @@ var lastInputValue='';        // 最近一次同步的当前群输入，供编�
 var sending=false;           // 发送在途锁：防止 Enter 自动重复/双击 重复发送同一条消息
 var recallingIds=new Set();  // 按消息 ID 避免重复撤回
 var sentDraftChanged=null;   // 仅提交当前异步发送请求的草稿
-var muteInfo={}, muteTicker=null;
+var muteInfo={}, muteTicker=null, muteGroupOpenid='';
 var DEFAULT_AVATAR='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 // 图片加载失败时的占位图（内联 SVG，避免空白裂图）
 var DEFAULT_PLACEHOLDER_IMG='data:image/svg+xml;charset=utf-8,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100"><rect width="160" height="100" rx="8" fill="#1c2129"/><text x="80" y="48" font-size="12" text-anchor="middle" fill="#8b949e">图片无法显示</text><text x="80" y="66" font-size="10" text-anchor="middle" fill="#6e7681">加载失败</text></svg>');
@@ -614,11 +618,20 @@ function restoreDrafts(){
 }
 function selectGroup(gid, goid){
   saveDraft();
+  _savePendingImagesForCurrent();
   currentGroup=gid||''; currentGroupOpenid=goid||'';
   unreadCounts[gid]=0;
   lastFilterGroup='';
+  renderedIds={};
+  lastRenderSeq++;   // 让切群前还在途的 load 响应作废，不能写进新群的 DOM
+  muteInfo={}; muteGroupOpenid='';
+  // 切换群立即清空消息区并显示加载占位，不等接口返回，旧群消息/媒体不得残留
+  var _box=document.getElementById('msgs');
+  if(_box){ _box.innerHTML='<div class="empty">正在加载该群消息...</div>'; _box.scrollTop=0; }
   document.querySelectorAll('.group-item').forEach(function(e){ e.classList.toggle('active', e.dataset.gid===gid); });
   loadDraft(gid, goid);
+  pendingImages=(pendingImagesByGroup[currentDraftKey()]||[]).slice();
+  renderImgPreviews();
   load();
   try{
     if(window.innerWidth<=768){
@@ -668,13 +681,24 @@ async function loadGroups(force){
   }).join('');
 }
 async function load(){
-  if(!currentGroup){ document.getElementById('curName').textContent='未选择群'; return; }
-  const requestedGroup=currentGroup, renderSeq=++lastRenderSeq;
+  if(!currentGroup && !currentGroupOpenid){ document.getElementById('curName').textContent='未选择群'; return; }
+  const requestedGroup=currentGroup, requestedGoid=currentGroupOpenid||'', renderSeq=++lastRenderSeq;
   const box=document.getElementById('msgs');
-  const r=await api('/api/messages?limit=200&group='+encodeURIComponent(currentGroup));
-  if(requestedGroup!==currentGroup||renderSeq!==lastRenderSeq||!r.ok) return;
-  if(!r.ok){ if(r.error==='未登录'){ location.reload(); return; } return; }
-  const msgs=r.messages||[];
+  // 按当前群的 group_openid 请求历史；没有 openid 的旧群才退回数字群号
+  let _msgUrl='/api/messages?limit=200';
+  if(requestedGoid) _msgUrl+='&group_openid='+encodeURIComponent(requestedGoid);
+  else _msgUrl+='&group='+encodeURIComponent(requestedGroup);
+  const r=await api(_msgUrl);
+  if(requestedGroup!==currentGroup||requestedGoid!==(currentGroupOpenid||'')||renderSeq!==lastRenderSeq||!r||!r.ok){
+    if(r&&!r.ok&&r.error==='未登录'&&renderSeq===lastRenderSeq) location.reload();
+    return;
+  }
+  // 前端双重保险：只保留属于当前 group_openid 的消息（后端严格过滤，这里再挡其他群泄漏）
+  const msgs=(r.messages||[]).filter(function(m){
+    if(!m) return false;
+    if(requestedGoid) return String(m.group_openid||'')===String(requestedGoid);
+    return String(m.group_id||'')===String(requestedGroup);
+  });
   syncOpenidNames(msgs);  // 同步 member_openid -> 昵称，供 @ 渲染
   // 顶部当前群信息
   document.getElementById('curName').textContent=currentGroup;
@@ -683,13 +707,14 @@ async function load(){
   // 倒序：最新在下，聊天室顺序
   const rev=msgs.slice();
   let newMsgs=[];
-  const needFull=(currentGroup!==lastFilterGroup || Object.keys(renderedIds).length===0);
+  const _groupKey=requestedGoid||requestedGroup;
+  const needFull=(_groupKey!==lastFilterGroup || Object.keys(renderedIds).length===0);
   if(needFull){
     renderedIds={};
     if(!rev.length){ box.innerHTML='<div class="empty">该群暂无消息</div>'; }
     else box.innerHTML=rev.map(renderMsg).join('');
     for(let i=0;i<rev.length;i++){ if(rev[i].msg_id) renderedIds[rev[i].msg_id]=true; }
-    lastFilterGroup=currentGroup;
+    lastFilterGroup=_groupKey;
     // 切换群/首载 → 直接滚到底部
     if(rev.length) box.scrollTop=box.scrollHeight;
   } else {
@@ -864,6 +889,20 @@ function copyMsgId(btn){
   }
 }
 // 渲染单条消息（气泡：群友在左，机器人在右）
+function cleanDisplayText(t){
+  var s=String(t||'');
+  if(s.indexOf('file:///')<0 && s.indexOf('[CQ:')<0) return s;
+  try{ s=s.replace(/\[CQ:[^\]]*\]/g,' '); }catch(e){}
+  var parts=s.split(/\s+/), out=[];
+  for(var i=0;i<parts.length;i++){
+    var w=parts[i];
+    if(!w) continue;
+    // file:/// URI 属于媒体内容，不能当普通文本显示（图片/文件/语音由各自媒体字段按类型渲染）
+    if(w.indexOf('file:///')===0) continue;
+    out.push(w);
+  }
+  return out.join(' ');
+}
 function renderMsg(m){
   renderedMessageSig[m.msg_id]=JSON.stringify([m.recalled, m.mentioned_openids||[], m.text||'', m.images||[]]);
   const hasAtTag=String(m.text||'').indexOf('<@')>=0||String(m.text||'').indexOf('<qqbot-at-user')>=0;
@@ -883,7 +922,7 @@ function renderMsg(m){
   let body='';
   // 先文本后媒体：文字+图片混合时两样都显示（QQ 习惯）；纯图片/无有效文字时不显示"（空消息）"占位
   const hasMedia=(m.images&&m.images.length)||(m.voices&&m.voices.length)||(m.videos&&m.videos.length)||(m.files&&m.files.length)||(m.type==='forward')||(m.forwards&&m.forwards.length);
-  const _txt=(m.text||'').trim();
+  const _txt=cleanDisplayText(m.text||'');
   const txtHtml=(_txt && (!hasMedia || _txt!=='（空消息）'))?'<div class="t">'+esc(renderAtText(_txt))+'</div>':'';
   if(m.type==='forward' || (m.forwards&&m.forwards.length)){
     body=renderForward(m.forwards);
@@ -1020,17 +1059,22 @@ function updateMuteBadges(){
 }
 async function syncMuteStatus(){
   try{
-    var r=await api('/api/mute/status');
+    var goid=currentGroupOpenid||'';
+    if(!goid){ muteInfo={}; muteGroupOpenid=''; updateMuteBadges(); return; }
+    var r=await api('/api/mute/status?group_openid='+encodeURIComponent(goid));
     if(!r.ok || !r.mutes) return;
+    if((currentGroupOpenid||'')!==goid) return;   // 请求返回时已切群 → 丢弃旧群禁言状态
     var next={};
     var now=Date.now();
     for(var i=0;i<r.mutes.length;i++){
       var m=r.mutes[i];
+      if(String(m.group_openid||'')!==String(goid)) continue;
       if(m.remaining_seconds>0 && m.member_openid){
         next[m.member_openid]={remaining:m.remaining_seconds, until:now+m.remaining_seconds*1000};
       }
     }
     muteInfo=next;
+    muteGroupOpenid=goid;
     updateMuteBadges();
   }catch(e){}
 }
