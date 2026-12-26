@@ -884,7 +884,10 @@ function renderForward(fwds){
 function renderQuoteBlock(m){
   if(!m) return '';
   var q=m.quoted;
-  if(!q || typeof q!=='object') return '';
+  // 只有确实存在有效引用才渲染引用块：quoted 必须显式标记 is_quote，
+  // 且要么有可展示内容（available/正文/媒体），要么确实匹配到本地原文。
+  // 普通消息没有引用字段 → 永远不显示引用块，也不显示"引用消息不可用"。
+  if(!q || typeof q!=='object' || !q.is_quote) return '';
   // 有 ref_msg_idx/msgid 时先查本地历史原文（后端带 quotedIndex 时用，否则用 messagesById）
   var src=null, srcLabel='引用';
   try{
@@ -893,6 +896,8 @@ function renderQuoteBlock(m){
     if(refId && messagesById[refId]) src=messagesById[refId];
     else if(refIdx && messagesById[refIdx]) src=messagesById[refIdx];
   }catch(e){ src=null; }
+  // ref_msg_idx 与自身 msg_idx 相同 → 引用的是自己，不算引用，不渲染
+  if(!src && q.ref_msg_idx && q.msg_idx && String(q.ref_msg_idx)===String(q.msg_idx)) return '';
   if(src){
     var s=msgSenderLabel(src);
     if(s) srcLabel='引用 '+s;
@@ -917,8 +922,10 @@ function renderQuoteBlock(m){
     if(q.sender) srcLabel='引用 '+esc(String(q.sender));
   }
   var hasAny=!!(txt||imgs.length||files.length||voices.length||videos.length||(atts&&atts.length));
-  var head='<div class="quote-head">🔗 '+ (hasAny? srcLabel : '引用消息') +(q.ref_msg_idx?(' · ref='+esc(String(q.ref_msg_idx))):'')+'</div>';
+  // 不显示原始 ref=REFIDX_... 长串；内部关联键只保留在数据里（必要时可在详情查看）
+  var head='<div class="quote-head">🔗 '+ (hasAny? srcLabel : '引用消息') +'</div>';
   if(!hasAny){
+    // 真引用但解析不到原文（已撤回/已过期）→ 明确提示，不是空壳
     return '<div class="quote-block">'+head+'<div class="quote-text quote-empty">引用消息不可用（已撤回/已过期）</div></div>';
   }
   var html='';

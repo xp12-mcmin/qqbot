@@ -1891,28 +1891,42 @@ def _解析引用元素(msg_elements):
 
 
 def _parse_quote_message(d, content_text=""):
-    """解析官方全量群消息里的引用（message_type==103 或存在 msg_elements/引用结构）。
-    返回 quoted dict（不可用时 available=False）；同时解析 message_reference / message_scene.ext
-    的 ref_msg_idx/msg_idx 作为辅助关联键（不稳定，仅辅助，不作为唯一依据）。绝不抛异常。"""
+    """解析官方全量群消息里的引用，返回 quoted dict；**不是真引用时返回空 dict {}**。
+    判定真引用（满足任一）：
+      · message_reference 有效（含 msg_id/content/attachments 等实质内容）
+      · message_type==103 且 msg_elements 里解析出被引用正文/媒体（合并转发 group_msg_elements 不算）
+      · ref_msg_idx 存在且与自身 msg_idx 不同（说明引用了别的消息）
+    message_scene.ext 的 ref_msg_idx/msg_idx 仅作辅助关联键；只有 msg_idx（自身序号）不算引用。
+    绝不抛异常。"""
+    _empty = {}
     _q = {"text": "", "images": [], "local_paths": [], "voices": [], "videos": [], "files": [],
           "attachments": [], "sender": "", "msgid": "", "ref_msg_idx": "", "msg_idx": "",
-          "available": False, "raw_count": 0}
+          "available": False, "is_quote": False, "raw_count": 0}
     try:
         if not isinstance(d, dict):
-            return _q
+            return _empty
         _mt = d.get("message_type")
-        # 引用消息的正文通常是被引用内容，主消息正文可能在 content 里
         _me = d.get("msg_elements")
-        _has_quote = (str(_mt) == "103") or (isinstance(_me, list) and len(_me) > 0) \
-            or bool(d.get("message_reference")) or bool((d.get("message_scene") or {}).get("ext") if isinstance(d.get("message_scene"), dict) else None)
-        if not _has_quote:
-            return _q
-        if isinstance(_me, list) and _me:
-            # msg_elements 里可能同时含“被引用消息”和主消息；全量解析后合并
-            _q = _解析引用元素(_me)
-        # message_reference：官方字段，可能含 msg_id / message_type / content
+        # 合并转发(群聊记录)：msg_elements 元素里带 group_msg_elements，不是引用
+        _is_forward = bool(
+            isinstance(_me, list) and any(isinstance(_e, dict) and _e.get("group_msg_elements") for _e in _me)
+        )
+        # ① message_reference 是否实质有效
         _ref = d.get("message_reference")
+        _ref_valid = False
         if isinstance(_ref, dict):
+            _ref_valid = bool(
+                str(_ref.get("msg_id") or _ref.get("id") or _ref.get("message_id") or "").strip()
+                or _collect_quote_text(_ref.get("content") or "").strip()
+                or (isinstance(_ref.get("attachments"), list) and _ref.get("attachments"))
+            )
+        # ② 解析 msg_elements（103 引用/普通消息都可能带）
+        if isinstance(_me, list) and _me and not _is_forward:
+            _q = _解析引用元素(_me)
+        _has_content = bool(_q.get("text") or _q.get("attachments"))
+        # ③ message_reference 内容补进 quoted
+        # message_reference：官方字段，可能含 msg_id / message_type / content
+        if isinstance(_ref, dict) and _ref_valid:
             _rid = str(_ref.get("msg_id") or _ref.get("id") or _ref.get("message_id") or "")
             if _rid and not _q.get("msgid"):
                 _q["msgid"] = _rid
@@ -1920,7 +1934,6 @@ def _parse_quote_message(d, content_text=""):
                 _rc = _collect_quote_text(_ref.get("content") or "")
                 if _rc:
                     _q["text"] = _rc[:2000]
-                    _q["available"] = True
             _ratts = _ref.get("attachments")
             if isinstance(_ratts, list) and _ratts and not _q.get("attachments"):
                 _q2 = _解析引用元素([{"content": "", "attachments": _ratts}])
@@ -1930,8 +1943,7 @@ def _parse_quote_message(d, content_text=""):
                 _q["voices"] = _q2["voices"]
                 _q["videos"] = _q2["videos"]
                 _q["files"] = _q2["files"]
-                if _q2["attachments"]:
-                    _q["available"] = True
+            _has_content = bool(_q.get("text") or _q.get("attachments"))
         # message_scene.ext：msg_idx=... ref_msg_idx=...（不稳定，仅辅助关联键）
         _scene = d.get("message_scene")
         _ext = _scene.get("ext") if isinstance(_scene, dict) else None
@@ -1953,18 +1965,32 @@ def _parse_quote_message(d, content_text=""):
             _m2 = __import__("re").search(r"(?<!ref_)msg_idx\s*=\s*(\S+)", _ext)
             if _m2:
                 _q["msg_idx"] = _m2.group(1).strip().strip(";,")
-        # 顶层 attachments / 引用图片也可能只在主消息附件里
-        if not _q.get("attachments"):
-            _tatts = d.get("attachments")
-            if isinstance(_tatts, list) and _tatts and (str(_mt) == "103"):
-                _q2 = _解析引用元素([{"content": "", "attachments": _tatts}])
-                _q.update({k: _q2[k] for k in ("attachments", "images", "local_paths", "voices", "videos", "files")})
-                if _q2["attachments"]:
-                    _q["available"] = True
-        if _q.get("available") and not _q.get("text") and not _q.get("attachments") and content_text:
-            _q["text"] = str(content_text)[:2000]
+        # ref_msg_idx 与自身 msg_idx 不同才说明引用了别的消息；缺自身 msg_idx 时也视为引用
+        _idx_ref = bool(_q.get("ref_msg_idx")) and str(_q.get("ref_msg_idx")) != str(_q.get("msg_idx") or "")
+        # ===== 是否真引用 =====
+        _is_quote = bool(
+            _ref_valid
+            or (_has_content and not _is_forward)
+            or (str(_mt) == "103" and _has_content)
+            or _idx_ref
+        )
+        if not _is_quote:
+            return _empty
+        _q["is_quote"] = True
+        # available 表示"有可展示的被引用内容"；解析不到（已撤回/过期）时为 False，前端据此提示
+        _q["available"] = bool(_has_content)
+        # 引用正文/媒体都解析不到（例如已被撤回/过期）→ 保留 is_quote 供前端提示，但清掉噪声键
+        if not _has_content:
+            _q["text"] = ""
+            _q["attachments"] = []
+            _q["images"] = []
+            _q["local_paths"] = []
+            _q["voices"] = []
+            _q["videos"] = []
+            _q["files"] = []
     except Exception as _e:
         print(f"[官方适配] ⚠️ 引用消息解析异常（降级）: {type(_e).__name__}: {_e}")
+        return _empty
     return _q
 
 
@@ -2202,10 +2228,10 @@ def convert_official_to_onebot(data, openid_map=None, save_map_callback=None):
                 # 【透传原始附件】保留 content_type/filename，供防撤回与日志精确解析
                 "attachments": _raw_attachments,
                 # 合并转发/引用透传：message_type=103 时用 msg_elements 展开；引用内容解析成 _quoted
+                # 非真引用时 _parse_quote_message 返回 {}，前端绝不会渲染空引用块
                 "_message_type": d.get("message_type") or 0,
                 "_msg_elements": d.get("msg_elements") or [],
-                "_quoted": (_parse_quote_message(d, raw_text) if (str(d.get("message_type")) == "103"
-                            or d.get("msg_elements") or d.get("message_reference")) else {}),
+                "_quoted": _parse_quote_message(d, raw_text),
             }
             if _local_image_paths:
                 _ret["_local_image_paths"] = _local_image_paths

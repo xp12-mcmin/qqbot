@@ -212,7 +212,7 @@ const txt=()=>box().textContent;
     messagesById['ORIG_1001']=window.__origMsg;
     return renderMsg({msg_id:'Q_LOCAL',group_id:'101',group_openid:'GO_A',nickname:'小明',time:new Date().toTimeString().slice(0,8),
       type:'text',text:'我也觉得',is_bot:false,recalled:false,images:[],local_paths:[],files:[],voices:[],videos:[],
-      quoted:{text:'quoted兜底文本',ref_msg_idx:'ORIG_1001',msg_idx:'1002',available:true,images:[],files:[],voices:[],videos:[]}});
+      quoted:{is_quote:true,text:'quoted兜底文本',ref_msg_idx:'ORIG_1001',msg_idx:'1002',available:true,images:[],files:[],voices:[],videos:[]}});
   })()`);
   const {document:qd1}=parseHTML('<div>'+qLocal+'</div>');
   assert(qd1.querySelector('.quote-block'),'quote block must render for quoted message');
@@ -225,7 +225,7 @@ const txt=()=>box().textContent;
     messagesById={};
     return renderMsg({msg_id:'Q_FALLBACK',group_id:'101',group_openid:'GO_A',nickname:'小明',time:new Date().toTimeString().slice(0,8),
       type:'text',text:'看这个',is_bot:false,recalled:false,images:[],local_paths:[],files:[],voices:[],videos:[],
-      quoted:{text:'被引用的正文',ref_msg_idx:'NOPE_9999',msg_idx:'1003',available:true,
+      quoted:{is_quote:true,text:'被引用的正文',ref_msg_idx:'NOPE_9999',msg_idx:'1003',available:true,
         images:[${JSON.stringify(QIMG)}],local_paths:[],
         files:[{type:'file',name:'报告.pdf',filename:'报告.pdf',size:2048,url:'https://x/f.pdf'}],
         voices:[],videos:[],attachments:[]}});
@@ -240,7 +240,7 @@ const txt=()=>box().textContent;
   // 8c) 都无法解析 → 显示"引用消息不可用（已撤回/已过期）"，不留空壳
   const qEmpty=run(`renderMsg({msg_id:'Q_EMPTY',group_id:'101',group_openid:'GO_A',nickname:'小明',time:new Date().toTimeString().slice(0,8),
     type:'text',text:'引用了个不存在的',is_bot:false,recalled:false,images:[],local_paths:[],files:[],voices:[],videos:[],
-    quoted:{text:'',ref_msg_idx:'GONE',msg_idx:'',available:false,images:[],files:[],voices:[],videos:[],attachments:[]}})`);
+    quoted:{is_quote:true,text:'',ref_msg_idx:'GONE',msg_idx:'',available:false,images:[],files:[],voices:[],videos:[],attachments:[]}})`);
   const {document:qd3}=parseHTML('<div>'+qEmpty+'</div>');
   assert(qd3.querySelector('.quote-block'),'unavailable quote still shows a quote block');
   assert((qd3.documentElement.textContent||'').includes('引用消息不可用'),'unavailable quote must say so: '+(qd3.documentElement.textContent||'').slice(0,200));
@@ -251,16 +251,40 @@ const txt=()=>box().textContent;
     type:'text',text:'普通消息',is_bot:false,recalled:false,images:[],local_paths:[],files:[],voices:[],videos:[]})`);
   assert(!plain.includes('quote-block'),'plain message must not render a quote block');
 
+  // 8d-2) 普通消息带 quoted={}（后端普通消息形态）绝不显示引用块/不可用提示
+  const plainEmptyQ=run(`renderMsg({msg_id:'PLAIN_2',group_id:'101',group_openid:'GO_A',nickname:'小红',time:new Date().toTimeString().slice(0,8),
+    type:'text',text:'普通一句话',is_bot:false,recalled:false,images:[],local_paths:[],files:[],voices:[],videos:[],quoted:{}})`);
+  assert(!plainEmptyQ.includes('quote-block'),'quoted={} must not render a quote block');
+  assert(!plainEmptyQ.includes('引用消息不可用'),'quoted={} must not show unavailable text');
+
+  // 8d-3) 非真引用（无 is_quote，只有 ref_msg_idx 辅助键）也不显示引用块，且不泄露 ref=REFIDX…
+  const notRealQuote=run(`renderMsg({msg_id:'NOTQ_1',group_id:'101',group_openid:'GO_A',nickname:'小红',time:new Date().toTimeString().slice(0,8),
+    type:'text',text:'普通一句话',is_bot:false,recalled:false,images:[],local_paths:[],files:[],voices:[],videos:[],
+    quoted:{ref_msg_idx:'REFIDX_ABCDEF1234567890',msg_idx:'REFIDX_ABCDEF1234567890',available:false}})`);
+  assert(!notRealQuote.includes('quote-block'),'non-quote must not render a quote block');
+  assert(!notRealQuote.includes('REFIDX_'),'raw ref index must never leak into the DOM');
+  assert(!notRealQuote.includes('引用消息不可用'),'non-quote must not show unavailable text');
+
+  // 8d-4) 真引用 + 有内容：不显示原始 ref=REFIDX…，只显示原文
+  const realQuote=run(`renderMsg({msg_id:'RQ_1',group_id:'101',group_openid:'GO_A',nickname:'小明',time:new Date().toTimeString().slice(0,8),
+    type:'text',text:'我也觉得',is_bot:false,recalled:false,images:[],local_paths:[],files:[],voices:[],videos:[],
+    quoted:{is_quote:true,text:'被引用正文',ref_msg_idx:'REFIDX_SECRET99',msg_idx:'1003',available:true,images:[],files:[],voices:[],videos:[],attachments:[]}})`);
+  assert(realQuote.includes('quote-block'),'real quote must render a quote block');
+  assert(realQuote.includes('被引用正文'),'real quote must show the quoted text');
+  assert(!realQuote.includes('REFIDX_'),'raw ref index must not be displayed for real quotes either');
+  const {document:rqd}=parseHTML('<div>'+realQuote+'</div>');
+  assert((rqd.documentElement.textContent||'').includes('被引用正文'),'real quote text in DOM');
+
   // 8e) 0.3s 局部刷新：同一引用消息重复 load()/applyMessageState 不得重建引用块（不闪烁/不重复）
   box().insertAdjacentHTML('beforeend',run(`renderMsg({msg_id:'Q_STABLE',group_id:'101',group_openid:'GO_A',nickname:'小明',time:new Date().toTimeString().slice(0,8),
     type:'text',text:'引用回复',is_bot:false,recalled:false,images:[],local_paths:[],files:[],voices:[],videos:[],
-    quoted:{text:'被引用正文',ref_msg_idx:'NOPE',msg_idx:'',available:true,images:[],files:[],voices:[],videos:[],attachments:[]}})`));
+    quoted:{is_quote:true,text:'被引用正文',ref_msg_idx:'NOPE',msg_idx:'',available:true,images:[],files:[],voices:[],videos:[],attachments:[]}})`));
   const qElBefore=document.querySelector('.msg[data-msgid="Q_STABLE"]');
   const blockBefore=qElBefore.querySelector('.quote-block');
   ctxHosts.__qRef=blockBefore;
   run(`applyMessageState(document.getElementById('msgs'), {msg_id:'Q_STABLE',group_id:'101',group_openid:'GO_A',nickname:'小明',time:new Date().toTimeString().slice(0,8),
     type:'text',text:'引用回复',is_bot:false,recalled:false,images:[],local_paths:[],files:[],voices:[],videos:[],
-    quoted:{text:'被引用正文',ref_msg_idx:'NOPE',msg_idx:'',available:true,images:[],files:[],voices:[],videos:[],attachments:[]}})`);
+    quoted:{is_quote:true,text:'被引用正文',ref_msg_idx:'NOPE',msg_idx:'',available:true,images:[],files:[],voices:[],videos:[],attachments:[]}})`);
   const blockAfter=document.querySelector('.msg[data-msgid="Q_STABLE"] .quote-block');
   assert(ctxHosts.__qRef===blockAfter,'0.3s refresh must not rebuild the quote block (no flicker)');
   assert((blockAfter.documentElement?blockAfter.documentElement.textContent:blockAfter.textContent||'').includes('被引用正文'),'quote content kept after refresh');

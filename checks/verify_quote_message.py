@@ -56,6 +56,7 @@ def test_parse_quote_text_reference():
     }
     q = adapter._parse_quote_message(d, d["content"])
     assert q["available"] is True, q
+    assert q.get("is_quote") is True, q
     assert "今天天气真好" in q["text"], q["text"]
     assert q["ref_msg_idx"] == "1001", q
     assert q["msg_idx"] == "1002", q
@@ -76,6 +77,7 @@ def test_parse_quote_flattened_image_and_file():
     }
     q = adapter._parse_quote_message(d, d["content"])
     assert q["available"] is True, q
+    assert q.get("is_quote") is True, q
     assert IMG_URL in q["images"], q["images"]
     assert q["files"] and q["files"][0]["filename"] == "报告.pdf", q["files"]
     assert q["files"][0]["size"] == 2048, q["files"][0]
@@ -101,15 +103,75 @@ def test_parse_quote_attachments_and_nested():
     }
     q = adapter._parse_quote_message(d, "")
     assert q["available"] is True, q
+    assert q.get("is_quote") is True, q
     assert "嵌套的被引用文字" in q["text"], q["text"]
     assert IMG_URL in q["images"], q["images"]
     assert q["voices"] and "voice.silk" in q["voices"][0]["url"], q["voices"]
     print('PASS 引用附件结构化 + 嵌套 msg_elements 递归解析（图片/语音分类正确）')
 
 
+def test_non_quote_messages_are_not_quotes():
+    """普通消息绝不能被判为引用（否则前端会显示"引用消息不可用"空壳）。"""
+    # 1) 完全普通：无 message_type/msg_elements/message_reference/message_scene
+    q = adapter._parse_quote_message({"content": "今天天气不错", "group_openid": A}, "今天天气不错")
+    assert q == {}, f"普通消息必须返回空 dict，实际: {q}"
+
+    # 2) 普通文本消息，message_scene.ext 只有自身 msg_idx（没有 ref_msg_idx）→ 不是引用
+    q = adapter._parse_quote_message(
+        {"content": "普通一句话", "message_type": 0, "message_scene": {"ext": ["msg_idx=5001"]}},
+        "普通一句话")
+    assert q == {}, f"只有自身 msg_idx 不是引用，实际: {q}"
+
+    # 3) message_type=103 但 msg_elements 是被引用消息之外的自身回显（ref==msg_idx）→ 不是引用
+    q = adapter._parse_quote_message(
+        {"content": "我自己的话", "message_type": 0, "message_scene": {"ext": ["msg_idx=6001", "ref_msg_idx=6001"]}},
+        "我自己的话")
+    assert q == {}, f"ref_msg_idx==msg_idx 不是引用，实际: {q}"
+
+    # 4) 合并转发（group_msg_elements）不是引用
+    q = adapter._parse_quote_message(
+        {"content": "", "message_type": 103,
+         "msg_elements": [{"sender": "小明", "group_msg_elements": [
+             {"element_type": "text", "element_content": {"text": "转发内部消息"}}]}]},
+        "")
+    assert q == {}, f"合并转发不是引用，实际: {q}"
+
+    # 5) 图片-only 普通消息（只有顶层 attachments，无引用结构）→ 不是引用
+    q = adapter._parse_quote_message(
+        {"content": "", "message_type": 0, "attachments": [{"content_type": "image/png", "url": IMG_URL}]},
+        "")
+    assert q == {}, f"普通图片消息不是引用，实际: {q}"
+
+    # 6) message_reference 为空 dict / 只有空 msg_id → 不是引用
+    for _ref in ({}, {"msg_id": ""}, {"content": ""}, {"msg_id": "   "}):
+        q = adapter._parse_quote_message({"content": "普通", "message_reference": _ref}, "普通")
+        assert q == {}, f"空 message_reference 不是引用: {_ref} -> {q}"
+    print('PASS 普通消息/自引用/合并转发/空 message_reference 都不被判为引用（返回空 dict）')
+
+
+def test_plain_message_has_empty_quoted_in_cache():
+    """真正普通的消息进缓存后 quoted 必须是 {}，前端不会渲染引用块。"""
+    reset()
+    onebot = {
+        "post_type": "message", "message_type": "group",
+        "user_id": "99999", "group_id": "888", "message": "普通一句话", "raw_message": "普通一句话",
+        "message_id": "PLAIN_MSG_1", "self_id": "4010985066",
+        "sender": {"user_id": "99999", "nickname": "小红"},
+        "_official_user_openid": MEMBER, "_official_group_openid": A,
+        "_official_msg_id": "PLAIN_MSG_1", "_official_msg_type": "group_silent",
+        "_message_type": 0, "_msg_elements": [],
+    }
+    with redirect_stdout(io.StringIO()):
+        panel._store_message(onebot)
+    msgs = panel.get_messages(50, group_openid_filter=A)
+    assert len(msgs) == 1, msgs
+    assert msgs[0].get("quoted") == {}, msgs[0].get("quoted")
+    assert msgs[0].get("type") == "text" and "普通一句话" in msgs[0].get("text", ""), msgs[0]
+    print('PASS 普通消息缓存 quoted 为 {}，不产生引用块数据')
+
+
 def test_store_message_saves_quoted():
     """web_panel._store_message 保存 quoted 字段。"""
-    reset()
     reset()
     d = {
         "id": "QUOTE_MSG_4",
@@ -198,6 +260,8 @@ async def main():
     test_parse_quote_text_reference()
     test_parse_quote_flattened_image_and_file()
     test_parse_quote_attachments_and_nested()
+    test_non_quote_messages_are_not_quotes()
+    test_plain_message_has_empty_quoted_in_cache()
     test_store_message_saves_quoted()
     test_persist_and_restart_quote()
     print('QUOTE MESSAGE CHECKS PASSED')
