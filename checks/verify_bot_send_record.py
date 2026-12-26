@@ -203,7 +203,7 @@ async def test_restart_history_keeps_bot_messages():
             assert len(log_lines) == 4, log_lines
             assert all('发送者类型=bot' in x for x in log_lines), log_lines
             # simulate restart: clear memory caches and reload history from the persisted log
-            panel._msgs.clear(); panel._pending_bots.clear(); panel._bot_order.clear(); panel._recalled_ids.clear()
+            panel._msgs.clear(); panel._pending_bots.clear(); panel._bot_order.clear(); panel._recalled_ids.clear(); panel._recalled_meta.clear()
             while not panel._queue.empty():
                 panel._queue.get_nowait()
             loaded = panel._load_history_from_log()

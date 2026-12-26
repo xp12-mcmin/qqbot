@@ -85,8 +85,10 @@ body{background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,Segoe UI,M
 .msg-id-full{display:block;flex:1 1 160px;min-width:0;max-width:100%;padding:4px 6px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--fg);font:11px/1.4 ui-monospace,Consolas,monospace;white-space:normal;word-break:break-all;overflow-wrap:anywhere;user-select:all}
 .copy-id-btn{flex:0 0 auto;padding:2px 7px;border-radius:6px;font-size:11px;line-height:1.4}
 .msg.recalled{opacity:.5}
+.msg.recalled .m-text,.msg.recalled .t{color:var(--muted)}
 .bot-tag{display:inline-block;color:var(--green);font-size:11px;padding:0 6px;border:1px solid var(--green);border-radius:6px;margin-right:4px}
 .rec-tag{color:var(--muted);font-size:11px}
+.rec-meta{color:var(--muted);font-size:11px;margin-left:6px}
 .ic-tag{display:inline-block;color:#d29922;font-size:11px;padding:0 6px;border:1px solid #d29922;border-radius:6px;margin-right:4px}
 .mute-badge{display:inline-block;color:var(--green);font-size:11px;padding:1px 6px;background:var(--card);border:1px solid var(--green);border-radius:6px;margin-right:4px}
 .msg .imgs{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}
@@ -499,8 +501,15 @@ var renderedMessageSig={}; // msg_id -> 可变的提及/撤回渲染指纹
 function applyMessageState(box, m){
   const el=box.querySelector('.msg[data-msgid="'+m.msg_id+'"]');
   if(!el) return;
-  const sig=JSON.stringify([m.recalled, m.mentioned_openids||[], m.text||'', m.images||[]]);
-  if(renderedMessageSig[m.msg_id]!==sig) el.outerHTML=renderMsg(m);
+  // 挂数据引用，撤回成功后 recall() 可直接改 el._msg，下一轮 load() 局部更新时保持一致
+  el._msg=m;
+  // 撤回/提及/媒体等状态变化时重渲染该消息节点
+  const sig=JSON.stringify([m.recalled, m.recalled_at||'', m.mentioned_openids||[], m.text||'', m.images||[]]);
+  if(renderedMessageSig[m.msg_id]!==sig){
+    el.outerHTML=renderMsg(m);
+    const el2=box.querySelector('.msg[data-msgid="'+m.msg_id+'"]');
+    if(el2) el2._msg=m;
+  }
 }
 function mapRecallErrorToMessage(err){
   if(!err) return '撤回失败';
@@ -714,6 +723,11 @@ async function load(){
     if(!rev.length){ box.innerHTML='<div class="empty">该群暂无消息</div>'; }
     else box.innerHTML=rev.map(renderMsg).join('');
     for(let i=0;i<rev.length;i++){ if(rev[i].msg_id) renderedIds[rev[i].msg_id]=true; }
+    // 全量渲染后把数据对象挂到每个 .msg 节点，撤回后 load() 局部更新 / recall() 都能改 _msg
+    for(let i=0;i<rev.length;i++){
+      const _el=box.querySelector('.msg[data-msgid="'+rev[i].msg_id+'"]');
+      if(_el) _el._msg=rev[i];
+    }
     lastFilterGroup=_groupKey;
     // 切换群/首载 → 直接滚到底部
     if(rev.length) box.scrollTop=box.scrollHeight;
@@ -726,7 +740,11 @@ async function load(){
       var wasAtBottom=forceScrollNext || (box.scrollHeight-box.scrollTop-box.clientHeight < 60);
       if(box.querySelector('.empty')) box.innerHTML='';
       box.insertAdjacentHTML('beforeend', newMsgs.map(renderMsg).join(''));
-      for(let i=0;i<newMsgs.length;i++){ if(newMsgs[i].msg_id) renderedIds[newMsgs[i].msg_id]=true; }
+      for(let i=0;i<newMsgs.length;i++){
+        if(newMsgs[i].msg_id) renderedIds[newMsgs[i].msg_id]=true;
+        const _el=box.querySelector('.msg[data-msgid="'+newMsgs[i].msg_id+'"]');
+        if(_el) _el._msg=newMsgs[i];
+      }
       if(wasAtBottom){ box.scrollTop=box.scrollHeight; }
     } else if(forceScrollNext && (Date.now()-forceScrollNext < 3000)){
       // 刚发送但新消息还没进缓存（队列异步/图片上传延迟）→ 也保持滚到底，待消息出现
@@ -740,6 +758,7 @@ async function load(){
       if(!renderedIds[m.msg_id]) continue;
       const el=box.querySelector('.msg[data-msgid="'+m.msg_id+'"]');
       if(!el) continue;
+      el._msg=m;
       applyMessageState(box,m);
     }
   }
@@ -904,7 +923,9 @@ function cleanDisplayText(t){
   return out.join(' ');
 }
 function renderMsg(m){
-  renderedMessageSig[m.msg_id]=JSON.stringify([m.recalled, m.mentioned_openids||[], m.text||'', m.images||[]]);
+  // 统一渲染指纹：撤回状态/时间/操作者、提及、文本、媒体，任何一项变化都要重渲染
+  try{ m.__rendered=true; }catch(e){}
+  renderedMessageSig[m.msg_id]=JSON.stringify([m.recalled, m.recalled_at||'', m.mentioned_openids||[], m.text||'', m.images||[]]);
   const hasAtTag=String(m.text||'').indexOf('<@')>=0||String(m.text||'').indexOf('<qqbot-at-user')>=0;
   const banner=m.is_bot&&m.mentioned_openids&&m.mentioned_openids.length&&!hasAtTag
     ?'<div class="at-preview">'+m.mentioned_openids.map(function(oid){return esc('@'+(openidNameMap[oid]||oid));}).join(' ')+'</div>':'';
@@ -915,7 +936,9 @@ function renderMsg(m){
     // 图片列表存 data-list，点击序号存 data-i；onclick 传 this 从 DOM 读取，避免内联引用局部变量失效
     return '<img src="'+esc(imgSrcList[i])+'" data-full="'+esc(imgSrcList[i])+'" data-fb="'+esc(u)+'" data-list="'+esc(JSON.stringify(imgSrcList))+'" data-i="'+i+'" loading="lazy" onerror="imgFail(this)" onclick="openLightbox(null,0,this)" style="cursor:pointer">';
   }).join('');
-  const recTag=m.recalled?'<span class="rec-tag">[已撤回]</span>':'';
+  const _recAt=m.recalled_at||''; const _recBy=m.recalled_by||'';
+  const _recMeta=(_recAt||_recBy)?('<span class="rec-meta" title="撤回时间与操作者">'+esc(_recAt)+((_recBy||'')?' · '+esc(_recBy):'')+'</span>'):'';
+  const recTag=m.recalled?('<span class="rec-tag">[已撤回]</span>'+_recMeta):'';
   const icTag=m.intercepted?'<span class="ic-tag">🛡️ 已拦截/已替换</span>':'';
   const botTag=m.is_bot?'<span class="bot-tag">🤖 Bot</span>':'';
   const mid=esc(m.member_openid||m.user_id||'');
@@ -1086,15 +1109,34 @@ async function recall(btn){
   btn.disabled=true;btn.textContent='撤回中...';
   try{
     const r=await api('/api/recall',{method:'POST',body:JSON.stringify({group_id:gid,group_openid:goid,msg_id:mid,admin:adminLabel()})});
-    if(r.ok){
-      btn.textContent='已撤回';btn.disabled=true;
-      const msgEl=btn.closest('.msg');if(msgEl)msgEl.classList.add('recalled');
-      btn.parentElement.querySelectorAll('.rec-tag').forEach(function(e){e.remove();});
-      btn.parentElement.insertAdjacentHTML('afterbegin','<span class="rec-tag">[已撤回]</span>');
-      if(currentGroup===gid)load();
+    // 成功或官方 40064010（该消息已撤回，幂等）都视为"已撤回"：立即灰显/标[已撤回]，禁用撤回按钮
+    const alreadyRecalled=!!(r&&r.recalled)||String((r&&r.error)||'').indexOf('40064010')>=0;
+    if(r&&r.ok||alreadyRecalled){
+      // 更新数据对象，立即灰显/标"已撤回"并禁用撤回按钮；保留原文/占位
+      var msgEl=btn.closest('.msg');
+      if(msgEl) msgEl.classList.add('recalled');
+      var dataObj=msgEl&&msgEl._msg?msgEl._msg:{msg_id:mid,recalled:false};
+      if(dataObj){
+        dataObj.recalled=true;
+        if(r&&r.recalled_at) dataObj.recalled_at=r.recalled_at;
+        if(r&&r.recalled_by) dataObj.recalled_by=r.recalled_by;
+        if(msgEl) msgEl._msg=dataObj;
+      }
+      // 重渲染该消息节点（含 .recalled 灰显、[已撤回] 标签、时间/操作者 meta）
+      if(msgEl&&msgEl._msg){
+        var box=document.getElementById('msgs');
+        if(box) applyMessageState(box, msgEl._msg);
+        msgEl=box?box.querySelector('.msg[data-msgid="'+mid+'"]'):null;
+      }
+      if(msgEl){
+        var rb=msgEl.querySelector('.recall-btn');
+        if(rb){ rb.disabled=true; rb.textContent='已撤回'; }
+      }
+      btn.disabled=true;btn.textContent='已撤回';
+      if(currentGroup===gid)load();   // 下一轮 load() 仍保持已撤回（后端缓存已同步 recalled/recalled_at/by）
     }else{
       btn.disabled=false;btn.textContent='撤回'; // 失败不锁定按钮也不标已撤回，允许重试
-      alert(mapRecallErrorToMessage(r.error));
+      alert(mapRecallErrorToMessage(r&&r.error));
     }
   }catch(e){
     btn.disabled=false;btn.textContent='撤回';alert('撤回请求异常：'+(e&&e.message?e.message:e));

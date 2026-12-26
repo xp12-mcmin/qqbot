@@ -211,15 +211,15 @@ pending.then(async()=>{
   assert.match(run("mapRecallErrorToMessage('err_code=40064010')"),/已撤回/);
   assert.match(run("mapRecallErrorToMessage('err_code=40062003')"),/无权限/);
   assert.match(run("mapErrorToMessage('HTTP 403 err_code=40034105')"),/群未开启机器人主动发言权限/);
-  run(`var __recalled=false, __tag=[], __fakeBtn={disabled:false,textContent:'撤回',dataset:{gid:'101',goid:'OPENID_A',mid:'M1'},
-    closest:()=>({classList:{add:k=>{if(k==='recalled')__recalled=true;}}}),
+  run(`var __recalled=false, __recMeta='', __tag=[], __fakeBtn={disabled:false,textContent:'撤回',dataset:{gid:'101',goid:'OPENID_A',mid:'M1'},
+    closest:()=>({classList:{add:k=>{if(k==='recalled')__recalled=true;}},_msg:{recalled:false}}),
     parentElement:{querySelectorAll:()=>[],insertAdjacentHTML:(p,h)=>__tag.push(h)}};
     __recallReply={ok:false,error:'HTTP 400 [11244] err_code=40064004 timeout'};
     api=async function(url,opt){return window.__recallReply;};`);
   await run('recall(__fakeBtn)');
   assert.equal(get('__recalled'),false); assert.equal(get('__fakeBtn.disabled'),false);
   assert.match(events.alerts.at(-1),/40064004/);
-  run(`__recallReply={ok:true};`);
+  run(`__recallReply={ok:true}; __fakeBtn.closest=()=>({classList:{add:k=>{if(k==='recalled')__recalled=true;}},_msg:{recalled:true}});`);
   await run('recall(__fakeBtn)');
   assert.equal(get('__recalled'),true); assert.equal(get('__fakeBtn.disabled'),true); assert.equal(get('__fakeBtn.textContent'),'已撤回');
   // 5) Full message ID is collapsed behind a tiny "详情" control; copy only after expansion.

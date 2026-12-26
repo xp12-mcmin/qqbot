@@ -29,6 +29,7 @@ def reset():
     panel._msgs.clear()
     panel._pending_bots.clear()
     panel._recalled_ids.clear()
+    panel._recalled_meta.clear()
     panel._bot_order.clear()
     while not panel._queue.empty():
         panel._queue.get_nowait()

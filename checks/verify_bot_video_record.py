@@ -172,7 +172,7 @@ async def test_video_restart_history():
             lines = Path(panel.LOG_FILE).read_text(encoding='utf-8').splitlines()
             assert len(lines) == 1 and '发送者类型=bot' in lines[0] and 'RESTART_VIDEO_MSG_1' in lines[0], lines
             # simulate restart: clear memory and reload history from persisted log
-            panel._msgs.clear(); panel._pending_bots.clear(); panel._bot_order.clear(); panel._recalled_ids.clear()
+            panel._msgs.clear(); panel._pending_bots.clear(); panel._bot_order.clear(); panel._recalled_ids.clear(); panel._recalled_meta.clear()
             while not panel._queue.empty():
                 panel._queue.get_nowait()
             loaded = panel._load_history_from_log()

@@ -28,6 +28,8 @@ def reset(msgs):
         panel._msgs[:] = msgs
         panel._bot_order.clear()
     panel._msg_seq[0] = 0
+    panel._recalled_ids.clear()
+    panel._recalled_meta.clear()
 
 
 def test_mixed_sort():

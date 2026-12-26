@@ -41,7 +41,7 @@ async def fake_http(handler):
         yield
 
 def reset():
-    panel._msgs.clear(); panel._pending_bots.clear(); panel._recalled_ids.clear(); panel._bot_order.clear()
+    panel._msgs.clear(); panel._pending_bots.clear(); panel._recalled_ids.clear(); panel._recalled_meta.clear(); panel._bot_order.clear()
     while not panel._queue.empty(): panel._queue.get_nowait()
     G['LAST_SEND_ERROR'] = ''; mod.LAST_SEND_ERROR = ''
 
@@ -98,7 +98,45 @@ async def test_recall():
         async with fake_http(lambda *a: (204, {})):
             r = await panel.do_recall('101', 'MID')
             assert r[0] is True and panel._msgs[0]['recalled'] is True and 'MID' in panel._recalled_ids
-            print('PASS confirmed recall success marks recalled')
+            assert panel._msgs[0].get('recalled_at') and panel._msgs[0].get('recalled_by')
+            assert 'MID' in panel._recalled_meta
+            print('PASS confirmed recall success marks recalled with recalled_at/recalled_by')
+        # 40064010 幂等：官方说"该消息已撤回" → 也视为已撤回，缓存与持久化都标
+        panel._msgs[:] = [{'msg_id': 'MID', 'group_id': '101', 'group_openid': A, 'recalled': False}]
+        panel._recalled_ids.discard('MID'); panel._recalled_meta.pop('MID', None)
+        seq40064010 = [400, {'err_code': 40064010, 'message': '该消息已被撤回'}]
+        with patch.object(panel, '_persist_recalled_file', lambda: None):
+            async with fake_http(lambda *a: tuple(seq40064010)):
+                r = await panel.do_recall('101', 'MID')
+                assert r[0] is False and '40064010' in r[1], r
+                assert r[2].get('recalled') is True, r[2]
+                assert panel._msgs[0]['recalled'] is True, panel._msgs[0]
+                assert panel._msgs[0].get('recalled_at') and panel._msgs[0].get('recalled_by')
+                assert 'MID' in panel._recalled_ids and 'MID' in panel._recalled_meta
+                print('PASS 40064010 idempotent -> recalled marked + persisted')
+    # 持久化格式：dict {msg_id: {"at","by"}}，兼容旧 list[str]
+    tmp = ROOT / 'data' / '_chk_recall_reboot.json'
+    panel.RECALLED_FILE = str(tmp)
+    try:
+        panel._msgs[:] = []
+        panel._recalled_ids.clear(); panel._recalled_meta.clear()
+        panel._recalled_ids.add('MID1'); panel._recalled_meta['MID1'] = {'at': '2026-12-26 14:00:00', 'by': 'admin'}
+        panel._persist_recalled_file()
+        data = json.loads(tmp.read_text(encoding='utf-8'))
+        assert isinstance(data, dict) and 'MID1' in data and data['MID1'].get('by') == 'admin', data
+        # 模拟重启：清空内存，从文件恢复
+        panel._recalled_ids.clear(); panel._recalled_meta.clear()
+        panel._load_recalled_file()
+        assert 'MID1' in panel._recalled_ids and panel._recalled_meta.get('MID1', {}).get('by') == 'admin'
+        # 旧 list 格式兼容
+        tmp.write_text(json.dumps(['MID_OLD']), encoding='utf-8')
+        panel._recalled_ids.clear(); panel._recalled_meta.clear()
+        panel._load_recalled_file()
+        assert 'MID_OLD' in panel._recalled_ids
+        print('PASS recalled.json new dict format + old list format both load')
+    finally:
+        try: tmp.unlink()
+        except Exception: pass
 
 async def main():
     await test_errors(); await test_recall(); print('ERROR/RECALL CHECKS PASSED')

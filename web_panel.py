@@ -76,6 +76,9 @@ LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "log
 AVATAR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "avatars")  # 头像本地缓存目录
 IMAGE_URL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "image_urls.json")  # 图像URL→本地路径映射持久化文件
 RECALLED_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "recalled.json")  # 撤回状态持久化文件（msg_id -> true，重启/刷新后仍是已撤回）
+_recalled_ids = set()   # 已撤回的 msg_id 集合（持久化到 data/recalled.json，重启/刷新后仍为已撤回）
+_recalled_meta = {}     # msg_id -> {"at": "YYYY-MM-DD HH:MM:SS", "by": "操作者"}，撤回时间与操作者
+_recalled_lock = threading.Lock()
 AVATAR_MAP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "avatars.json")  # member_openid -> 头像路径 持久化文件（重启后仍能显示历史头像）
 
 # 头像缓存：url-hash -> 本地文件路径（避免重复下载；下载失败/过期回退默认头像）
@@ -89,21 +92,35 @@ _openid_name_lock = threading.Lock()
 _pending_bots = []      # [群缓存锁, entry, ...]，仅 commit_bot_messages 揭示整批回执
 _bot_lock = threading.RLock()
 _bot_order = __import__("collections").deque(maxlen=MAX_MESSAGES)  # 批次顺序，支持同秒等值窗口的时间戳
-_recalled_ids = set()   # 已撤回的 msg_id 集合（持久化到 data/recalled.json，重启/刷新后仍为已撤回）
-_recalled_lock = threading.Lock()
 _openid_avatar_map = {}   # member_openid -> 头像URL/本地路径（供前端历史消息头像渲染）
 
 
 def _load_recalled_file():
-    """启动时读取 data/recalled.json，恢复已撤回状态（重启/刷新后仍显示已撤回）。"""
-    global _recalled_ids
+    """启动时读取 data/recalled.json，恢复已撤回状态（重启/刷新后仍显示已撤回）。
+
+    兼容两种 JSON：
+      - list[str]：[msg_id, ...]（旧格式，meta 缺省）
+      - dict：{msg_id: true | {"at": "...", "by": "..."}}（新格式，带撤回时间与操作者）
+    """
+    global _recalled_ids, _recalled_meta
     try:
         if os.path.exists(RECALLED_FILE):
             with open(RECALLED_FILE, "r", encoding="utf-8") as _f:
                 _data = json.load(_f)
-            if isinstance(_data, list):
-                with _recalled_lock:
-                    _recalled_ids = set(str(x) for x in _data)
+            _meta = {}
+            if isinstance(_data, dict) and _data:
+                for _k, _v in _data.items():
+                    _key = str(_k)
+                    if isinstance(_v, dict):
+                        _meta[_key] = {"at": str(_v.get("at") or ""), "by": str(_v.get("by") or "")}
+                    else:
+                        _meta[_key] = {"at": "", "by": ""}
+            elif isinstance(_data, list):
+                for _x in _data:
+                    _meta[str(_x)] = {"at": "", "by": ""}
+            with _recalled_lock:
+                _recalled_meta = _meta
+                _recalled_ids = set(_meta.keys())
             print(f"[中控台] 📂 已从 recalled.json 恢复 {len(_recalled_ids)} 条已撤回状态")
     except Exception as _e:
         print(f"[中控台] ⚠️ 读取 recalled.json 失败: {_e}")
@@ -141,13 +158,18 @@ def _persist_avatar_map_file():
 
 
 def _persist_recalled_file():
-    """把已撤回 msg_id 集合写入 data/recalled.json（worker 线程内，不阻塞主线程）。"""
+    """把已撤回状态（msg_id -> {"at","by"}）写入 data/recalled.json（worker 线程内，不阻塞主线程）。
+    新格式 dict，旧前端/旧缓存只关心 msg_id 是否存在，读旧 list 也能兼容。"""
     try:
         _dir = os.path.dirname(RECALLED_FILE)
         if not os.path.isdir(_dir):
             os.makedirs(_dir, exist_ok=True)
         with _recalled_lock:
-            _data = sorted(_recalled_ids)
+            _meta = dict(_recalled_meta)
+            _extra = sorted(_recalled_ids - set(_meta.keys()))
+            for _k in _extra:
+                _meta[_k] = {"at": "", "by": ""}
+            _data = {k: _meta[k] for k in sorted(_meta)}
         with open(RECALLED_FILE, "w", encoding="utf-8") as _f:
             json.dump(_data, _f, ensure_ascii=False, indent=2)
     except Exception:
@@ -496,7 +518,12 @@ def _append_bot_entry(entry):
     entry["history_key"] = int(_entry_key)
     if entry.get("history_key") is not None:
         with _recalled_lock:
-            entry["recalled"] = bool(entry["recalled"] or entry.get("msg_id") in _recalled_ids)
+            _recalled_now = entry.get("recalled") or str(entry.get("msg_id") or "") in _recalled_ids
+            _meta_r = _recalled_meta.get(str(entry.get("msg_id") or "")) or {}
+        entry["recalled"] = bool(_recalled_now)
+        if entry["recalled"]:
+            entry.setdefault("recalled_at", str(_meta_r.get("at") or ""))
+            entry.setdefault("recalled_by", str(_meta_r.get("by") or ""))
     with _lock:
         if _msgs:
             _last = _msgs[-1]
@@ -519,6 +546,10 @@ def _append_bot_entry(entry):
         for _i, _m in enumerate(_msgs):
             if _m.get("is_bot") and _m.get("msg_id") == entry.get("msg_id") and _m.get("history_key") == entry["history_key"]:
                 _m["recalled"] = bool(_m.get("recalled") or entry.get("recalled"))
+                if entry.get("recalled_at"):
+                    _m.setdefault("recalled_at", entry["recalled_at"])
+                if entry.get("recalled_by"):
+                    _m.setdefault("recalled_by", entry["recalled_by"])
                 _m["history_key"] = entry["history_key"]
                 if entry.get("images"):
                     _m["images"] = entry["images"]
@@ -857,6 +888,8 @@ def _parse_log_line(raw):
             "link": (_vf0.get("link") or ""),
             "msg_id": msg_id,
             "recalled": False,
+            "recalled_at": "",
+            "recalled_by": "",
             "intercepted": intercepted,
             "is_bot": is_bot,
             "forwards": forwards,
@@ -1293,6 +1326,13 @@ def _store_message(onebot: dict, pending_only: bool = False):
                 _oid = _mention["member_openid"]
                 _mention["nickname"] = _mention.get("nickname") or _old_nicknames.get(_oid) or _openid_name_map.get(_oid, "")
         _recalled = _seq_id in _recalled_ids
+        _recalled_at = ""
+        _recalled_by = ""
+        if _recalled:
+            with _recalled_lock:
+                _meta_r = _recalled_meta.get(str(_seq_id)) or {}
+            _recalled_at = str(_meta_r.get("at") or "")
+            _recalled_by = str(_meta_r.get("by") or "")
         # 每条历史消息都必须带 group_openid：缺失时用群号反查，避免只能靠数字群号过滤而串群
         _gid_entry = str(onebot.get("group_id", "") or onebot.get("_official_group_id", "") or "")
         _go_entry = str(onebot.get("_official_group_openid") or onebot.get("group_openid") or "").strip()
@@ -1326,6 +1366,8 @@ def _store_message(onebot: dict, pending_only: bool = False):
             "files": files[:6],
             "msg_id": _seq_id,
             "recalled": _recalled,
+            "recalled_at": _recalled_at,
+            "recalled_by": _recalled_by,
             "intercepted": bool(onebot.get("_bot_intercepted") or False),
             "forwards": forwards,
             "mentions": _official_mentions,
@@ -1729,23 +1771,54 @@ async def do_recall(group_id: str, msg_id: str, admin: str = ""):
             _err = "撤回失败"
         if len(_r) >= 3 and isinstance(_r[2], dict):
             _meta = _r[2]
-    else:
-        _ok, _err = bool(_r), ""
-    # 撤回成功 → 同步把缓存里该条消息标记为“已撤回”，刷新后仍保持灰显；并持久化撤回状态
-    if _ok and msg_id:
+    # 撤回成功 或 官方 40064010（该消息已撤回，幂等）→ 都视为“已撤回”：
+    # 缓存按 msgid 同步更新（recalled/recalled_at/recalled_by），并异步带锁持久化。
+    _is_already_recalled = (not _ok and msg_id and "40064010" in str(_err))
+    if (_ok and msg_id) or _is_already_recalled:
+        _recalled_by = str(admin or "web_admin")
+        _recalled_at_now = time.strftime("%Y-%m-%d %H:%M:%S")
         with _lock:
+            _existing = None
             for _m in _msgs:
                 if _m.get("msg_id") == msg_id:
                     _m["recalled"] = True
-        await asyncio.to_thread(_write_recalled_result, msg_id)
+                    if _existing is None:
+                        _existing = _m
+                    # 已有 at/by 不覆盖（幂等保留首次）
+                    _m.setdefault("recalled_at", _recalled_at_now)
+                    _m.setdefault("recalled_by", _recalled_by)
+            if _existing is None:
+                # 缓存里没有这条消息（例如重启前已消失），仍写持久化，重启后加载时仍能显示已撤回
+                _existing = {"msg_id": msg_id, "group_id": group_id, "recalled": True,
+                             "recalled_at": _recalled_at_now, "recalled_by": _recalled_by,
+                             "text": "", "is_bot": True, "type": "text"}
+                _msgs.insert(0, _existing)
+                _existing = _msgs[0]
+        await asyncio.to_thread(_write_recalled_result, msg_id, _recalled_by)
+        _meta["recalled"] = True
+        _meta["recalled_meta"] = {
+            "at": _existing.get("recalled_at") or _recalled_at_now,
+            "by": _existing.get("recalled_by") or _recalled_by,
+        }
+        _meta["recalled_at"] = _meta["recalled_meta"]["at"]
+        _meta["recalled_by"] = _meta["recalled_meta"]["by"]
     return _ok, _err, _meta
 
 
-def _write_recalled_result(msg_id):
+def _write_recalled_result(msg_id, by=""):
+    """把撤回结果（msg_id -> {"at", "by"}）写入 data/recalled.json（线程内，不阻塞主线程）。
+    幂等：同一条 msg_id 已记录过则不覆盖已存在 meta（保留最早一次）。"""
     try:
         with _recalled_lock:
-            _recalled_ids.add(str(msg_id))
-        _persist_recalled_file()
+            _key = str(msg_id)
+            _recalled_ids.add(_key)
+            _existing = _recalled_meta.get(_key)
+            if not isinstance(_existing, dict):
+                _recalled_meta[_key] = {
+                    "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "by": str(by or "web_admin"),
+                }
+            _persist_recalled_file()
     except Exception as exc:
         print(f"[中控台] ⚠️ 已撤回状态持久化失败: {exc}")
 
@@ -3123,7 +3196,16 @@ class Handler(BaseHTTPRequestHandler):
                 _meta = _r[2] if len(_r) >= 3 and isinstance(_r[2], dict) else {}
             else:
                 _ok, _err, _meta = bool(_r), "", {}
-            self._send_json({"ok": _ok, "error": _err, "timed_out": bool(_meta.get("timed_out")), "sent": bool(_meta.get("sent", _ok))})
+            # 撤回结果：成功或 40064010 幂等都视为"已撤回"；recalled_at/by 来自缓存同步或持久化
+            _recalled_meta = _meta.get("recalled_meta") or {}
+            self._send_json({
+                "ok": _ok, "error": _err,
+                "timed_out": bool(_meta.get("timed_out")),
+                "sent": bool(_meta.get("sent", _ok)),
+                "recalled": bool(_meta.get("recalled", _ok)),
+                "recalled_at": str(_recalled_meta.get("at") or _meta.get("recalled_at") or ""),
+                "recalled_by": str(_recalled_meta.get("by") or _meta.get("recalled_by") or ""),
+            })
         elif path == "/api/mute":
             _admin = str(body.get("admin", "") or "")
             _dur = str(body.get("duration", "") or body.get("duration_text", "") or "")
@@ -3353,8 +3435,10 @@ body{background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,Segoe UI,M
 .msg-id-full{display:block;flex:1 1 160px;min-width:0;max-width:100%;padding:4px 6px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--fg);font:11px/1.4 ui-monospace,Consolas,monospace;white-space:normal;word-break:break-all;overflow-wrap:anywhere;user-select:all}
 .copy-id-btn{flex:0 0 auto;padding:2px 7px;border-radius:6px;font-size:11px;line-height:1.4}
 .msg.recalled{opacity:.5}
+.msg.recalled .m-text,.msg.recalled .t{color:var(--muted)}
 .bot-tag{display:inline-block;color:var(--green);font-size:11px;padding:0 6px;border:1px solid var(--green);border-radius:6px;margin-right:4px}
 .rec-tag{color:var(--muted);font-size:11px}
+.rec-meta{color:var(--muted);font-size:11px;margin-left:6px}
 .ic-tag{display:inline-block;color:#d29922;font-size:11px;padding:0 6px;border:1px solid #d29922;border-radius:6px;margin-right:4px}
 .mute-badge{display:inline-block;color:var(--green);font-size:11px;padding:1px 6px;background:var(--card);border:1px solid var(--green);border-radius:6px;margin-right:4px}
 .msg .imgs{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}
@@ -3767,8 +3851,15 @@ var renderedMessageSig={}; // msg_id -> 可变的提及/撤回渲染指纹
 function applyMessageState(box, m){
   const el=box.querySelector('.msg[data-msgid="'+m.msg_id+'"]');
   if(!el) return;
-  const sig=JSON.stringify([m.recalled, m.mentioned_openids||[], m.text||'', m.images||[]]);
-  if(renderedMessageSig[m.msg_id]!==sig) el.outerHTML=renderMsg(m);
+  // 挂数据引用，撤回成功后 recall() 可直接改 el._msg，下一轮 load() 局部更新时保持一致
+  el._msg=m;
+  // 撤回/提及/媒体等状态变化时重渲染该消息节点
+  const sig=JSON.stringify([m.recalled, m.recalled_at||'', m.mentioned_openids||[], m.text||'', m.images||[]]);
+  if(renderedMessageSig[m.msg_id]!==sig){
+    el.outerHTML=renderMsg(m);
+    const el2=box.querySelector('.msg[data-msgid="'+m.msg_id+'"]');
+    if(el2) el2._msg=m;
+  }
 }
 function mapRecallErrorToMessage(err){
   if(!err) return '撤回失败';
@@ -3982,6 +4073,11 @@ async function load(){
     if(!rev.length){ box.innerHTML='<div class="empty">该群暂无消息</div>'; }
     else box.innerHTML=rev.map(renderMsg).join('');
     for(let i=0;i<rev.length;i++){ if(rev[i].msg_id) renderedIds[rev[i].msg_id]=true; }
+    // 全量渲染后把数据对象挂到每个 .msg 节点，撤回后 load() 局部更新 / recall() 都能改 _msg
+    for(let i=0;i<rev.length;i++){
+      const _el=box.querySelector('.msg[data-msgid="'+rev[i].msg_id+'"]');
+      if(_el) _el._msg=rev[i];
+    }
     lastFilterGroup=_groupKey;
     // 切换群/首载 → 直接滚到底部
     if(rev.length) box.scrollTop=box.scrollHeight;
@@ -3994,7 +4090,11 @@ async function load(){
       var wasAtBottom=forceScrollNext || (box.scrollHeight-box.scrollTop-box.clientHeight < 60);
       if(box.querySelector('.empty')) box.innerHTML='';
       box.insertAdjacentHTML('beforeend', newMsgs.map(renderMsg).join(''));
-      for(let i=0;i<newMsgs.length;i++){ if(newMsgs[i].msg_id) renderedIds[newMsgs[i].msg_id]=true; }
+      for(let i=0;i<newMsgs.length;i++){
+        if(newMsgs[i].msg_id) renderedIds[newMsgs[i].msg_id]=true;
+        const _el=box.querySelector('.msg[data-msgid="'+newMsgs[i].msg_id+'"]');
+        if(_el) _el._msg=newMsgs[i];
+      }
       if(wasAtBottom){ box.scrollTop=box.scrollHeight; }
     } else if(forceScrollNext && (Date.now()-forceScrollNext < 3000)){
       // 刚发送但新消息还没进缓存（队列异步/图片上传延迟）→ 也保持滚到底，待消息出现
@@ -4008,6 +4108,7 @@ async function load(){
       if(!renderedIds[m.msg_id]) continue;
       const el=box.querySelector('.msg[data-msgid="'+m.msg_id+'"]');
       if(!el) continue;
+      el._msg=m;
       applyMessageState(box,m);
     }
   }
@@ -4172,7 +4273,9 @@ function cleanDisplayText(t){
   return out.join(' ');
 }
 function renderMsg(m){
-  renderedMessageSig[m.msg_id]=JSON.stringify([m.recalled, m.mentioned_openids||[], m.text||'', m.images||[]]);
+  // 统一渲染指纹：撤回状态/时间/操作者、提及、文本、媒体，任何一项变化都要重渲染
+  try{ m.__rendered=true; }catch(e){}
+  renderedMessageSig[m.msg_id]=JSON.stringify([m.recalled, m.recalled_at||'', m.mentioned_openids||[], m.text||'', m.images||[]]);
   const hasAtTag=String(m.text||'').indexOf('<@')>=0||String(m.text||'').indexOf('<qqbot-at-user')>=0;
   const banner=m.is_bot&&m.mentioned_openids&&m.mentioned_openids.length&&!hasAtTag
     ?'<div class="at-preview">'+m.mentioned_openids.map(function(oid){return esc('@'+(openidNameMap[oid]||oid));}).join(' ')+'</div>':'';
@@ -4183,7 +4286,9 @@ function renderMsg(m){
     // 图片列表存 data-list，点击序号存 data-i；onclick 传 this 从 DOM 读取，避免内联引用局部变量失效
     return '<img src="'+esc(imgSrcList[i])+'" data-full="'+esc(imgSrcList[i])+'" data-fb="'+esc(u)+'" data-list="'+esc(JSON.stringify(imgSrcList))+'" data-i="'+i+'" loading="lazy" onerror="imgFail(this)" onclick="openLightbox(null,0,this)" style="cursor:pointer">';
   }).join('');
-  const recTag=m.recalled?'<span class="rec-tag">[已撤回]</span>':'';
+  const _recAt=m.recalled_at||''; const _recBy=m.recalled_by||'';
+  const _recMeta=(_recAt||_recBy)?('<span class="rec-meta" title="撤回时间与操作者">'+esc(_recAt)+((_recBy||'')?' · '+esc(_recBy):'')+'</span>'):'';
+  const recTag=m.recalled?('<span class="rec-tag">[已撤回]</span>'+_recMeta):'';
   const icTag=m.intercepted?'<span class="ic-tag">🛡️ 已拦截/已替换</span>':'';
   const botTag=m.is_bot?'<span class="bot-tag">🤖 Bot</span>':'';
   const mid=esc(m.member_openid||m.user_id||'');
@@ -4354,15 +4459,34 @@ async function recall(btn){
   btn.disabled=true;btn.textContent='撤回中...';
   try{
     const r=await api('/api/recall',{method:'POST',body:JSON.stringify({group_id:gid,group_openid:goid,msg_id:mid,admin:adminLabel()})});
-    if(r.ok){
-      btn.textContent='已撤回';btn.disabled=true;
-      const msgEl=btn.closest('.msg');if(msgEl)msgEl.classList.add('recalled');
-      btn.parentElement.querySelectorAll('.rec-tag').forEach(function(e){e.remove();});
-      btn.parentElement.insertAdjacentHTML('afterbegin','<span class="rec-tag">[已撤回]</span>');
-      if(currentGroup===gid)load();
+    // 成功或官方 40064010（该消息已撤回，幂等）都视为"已撤回"：立即灰显/标[已撤回]，禁用撤回按钮
+    const alreadyRecalled=!!(r&&r.recalled)||String((r&&r.error)||'').indexOf('40064010')>=0;
+    if(r&&r.ok||alreadyRecalled){
+      // 更新数据对象，立即灰显/标"已撤回"并禁用撤回按钮；保留原文/占位
+      var msgEl=btn.closest('.msg');
+      if(msgEl) msgEl.classList.add('recalled');
+      var dataObj=msgEl&&msgEl._msg?msgEl._msg:{msg_id:mid,recalled:false};
+      if(dataObj){
+        dataObj.recalled=true;
+        if(r&&r.recalled_at) dataObj.recalled_at=r.recalled_at;
+        if(r&&r.recalled_by) dataObj.recalled_by=r.recalled_by;
+        if(msgEl) msgEl._msg=dataObj;
+      }
+      // 重渲染该消息节点（含 .recalled 灰显、[已撤回] 标签、时间/操作者 meta）
+      if(msgEl&&msgEl._msg){
+        var box=document.getElementById('msgs');
+        if(box) applyMessageState(box, msgEl._msg);
+        msgEl=box?box.querySelector('.msg[data-msgid="'+mid+'"]'):null;
+      }
+      if(msgEl){
+        var rb=msgEl.querySelector('.recall-btn');
+        if(rb){ rb.disabled=true; rb.textContent='已撤回'; }
+      }
+      btn.disabled=true;btn.textContent='已撤回';
+      if(currentGroup===gid)load();   // 下一轮 load() 仍保持已撤回（后端缓存已同步 recalled/recalled_at/by）
     }else{
       btn.disabled=false;btn.textContent='撤回'; // 失败不锁定按钮也不标已撤回，允许重试
-      alert(mapRecallErrorToMessage(r.error));
+      alert(mapRecallErrorToMessage(r&&r.error));
     }
   }catch(e){
     btn.disabled=false;btn.textContent='撤回';alert('撤回请求异常：'+(e&&e.message?e.message:e));

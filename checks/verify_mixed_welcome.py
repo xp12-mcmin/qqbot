@@ -65,7 +65,7 @@ async def fake_http(handler):
         yield
 
 def reset():
-    panel._msgs.clear(); panel._pending_bots.clear(); panel._recalled_ids.clear(); panel._bot_order.clear()
+    panel._msgs.clear(); panel._pending_bots.clear(); panel._recalled_ids.clear(); panel._recalled_meta.clear(); panel._bot_order.clear()
     while not panel._queue.empty(): panel._queue.get_nowait()
     G['LAST_SEND_ERROR'] = ''; adapter._msg_seq_counter.clear(); adapter.group_id_map['101'] = A
     adapter.register_group_msg_id('101', 'ORIGIN_MSG_ID')

@@ -27,7 +27,11 @@ const jget=expr=>JSON.parse(run(`JSON.stringify(${expr})`));
 run(`checkAuth=async function(){}; loadGroups=async function(){}; startMuteTicker=function(){};`);
 
 function msg(mid,goid,gid,text,extra){
-  return Object.assign({msg_id:mid,group_id:gid,group_openid:goid,nickname:'群友',time:'12:00:00',type:'text',text,
+  const now=new Date();
+  const nowH=String(now.getHours()).padStart(2,'0');
+  const nowM=String(now.getMinutes()).padStart(2,'0');
+  const nowS=String(now.getSeconds()).padStart(2,'0');
+  return Object.assign({msg_id:mid,group_id:gid,group_openid:goid,nickname:'群友',time:nowH+':'+nowM+':'+nowS,type:'text',text,
     is_bot:false,recalled:false,images:[],local_paths:[],files:[],voices:[],videos:[],forwards:[],mentions:[],mentioned_openids:[]},extra||{});
 }
 const groupMsgs={
@@ -40,6 +44,7 @@ const muteAll=[
 ];
 const apiCalls=[];
 ctxHosts.__hold=null; ctxHosts.__leak=true; ctxHosts.__apiCalls=apiCalls;
+ctxHosts.__recallSeq=0; ctxHosts.__recallApplied=false;
 ctxHosts.__api=async function(url,opt){
   apiCalls.push(url);
   if(ctxHosts.__hold) await ctxHosts.__hold;
@@ -48,6 +53,13 @@ ctxHosts.__api=async function(url,opt){
     const goid=u.searchParams.get('group_openid');
     if(goid){
       let arr=(groupMsgs[goid]||[]).slice();
+      // 撤回成功后后端已同步缓存，再拉历史时按当前撤回状态返回（幂等）
+      if(ctxHosts.__recallApplied && goid==='GO_A'){
+        arr=arr.map(function(m){
+          if(m.msg_id==='A_TEXT') return Object.assign({},m,{recalled:true,recalled_at:'2026-12-26 15:00:00',recalled_by:'admin-x'});
+          return m;
+        });
+      }
       // simulate a backend leak: GO_B response also includes a GO_A message; frontend must still drop it
       if(ctxHosts.__leak && goid==='GO_B') arr=arr.concat([groupMsgs.GO_A[0]]);
       return {ok:true,messages:JSON.parse(JSON.stringify(arr))};
@@ -59,9 +71,19 @@ ctxHosts.__api=async function(url,opt){
     return {ok:true,mutes:(goid?muteAll.filter(m=>m.group_openid===goid):muteAll).map(x=>Object.assign({},x))};
   }
   if(url.indexOf('/api/groups')===0) return {ok:true,groups:[]};
+  if(url.indexOf('/api/recall')===0){
+    const body=JSON.parse(opt.body||'{}');
+    ctxHosts.__recallCalls=ctxHosts.__recallCalls||[];
+    ctxHosts.__recallCalls.push({body, seq:++ctxHosts.__recallSeq});
+    if(body.msg_id==='A_TEXT'){ ctxHosts.__recallApplied=true; return {ok:true,recalled:true,recalled_at:'2026-12-26 15:00:00',recalled_by:'admin-x',error:''}; }
+    if(body.msg_id==='A_FILE') return {ok:false,recalled:false,error:'HTTP 400 40064004 撤回超时',timed_out:false};
+    if(body.msg_id==='A_ALREADY') return {ok:false,recalled:true,error:'HTTP 400 40064010 该消息已被撤回',timed_out:false};
+    return {ok:true,recalled:false,error:''};
+  }
   return {ok:true};
 };
 run('api=window.__api;');
+ctxHosts.__recallCalls=[]; ctxHosts.__recallSeq=0;
 const tick=async(n=3)=>{for(let i=0;i<n;i++) await new Promise(r=>setImmediate(r));};
 const box=()=>document.getElementById('msgs');
 const txt=()=>box().textContent;
@@ -122,6 +144,63 @@ const txt=()=>box().textContent;
   const bodyText=rd.querySelector('.t')?rd.querySelector('.t').textContent:'';
   assert(!bodyText.includes('file:///'),'file URI must not appear as plain text: '+bodyText);
   assert(bodyText.includes('看')&&bodyText.includes('完'),'normal words around the URI remain: '+bodyText);
+
+  // 7) 撤回机器人/成员自己发的消息：后端 ok 或 40064010 幂等 → 前端立即灰显+标[已撤回]+禁用撤回按钮，
+  //    显示 recalled_at/recalled_by 元信息；失败（40064004 超时等）不标已撤回、按钮保持可用。
+  run("selectGroup('101','GO_A'); syncMuteStatus()");
+  // 让 load() 把 A_TEXT 渲染到 DOM；applyMessageState 已把数据对象挂到 msgEl._msg
+  await run('load()');
+  await tick();
+  let aTextEl=document.querySelector('.msg[data-msgid="A_TEXT"]');
+  assert(aTextEl && aTextEl._msg && aTextEl._msg.recalled===false,'A_TEXT must be rendered with _msg ref before recall');
+  let recallBtn=aTextEl.querySelector('.recall-btn');
+  assert(recallBtn && !recallBtn.disabled,'A_TEXT recall button must be enabled before click, got '+JSON.stringify(recallBtn&&{disabled:recallBtn.disabled}));
+  aTextEl._msg.group_id='101'; aTextEl._msg.group_openid='GO_A';
+  recallBtn.dataset.gid='101'; recallBtn.dataset.goid='GO_A'; recallBtn.dataset.mid='A_TEXT';
+  await run('recall(document.querySelector(".msg[data-msgid=\\"A_TEXT\\"] .recall-btn"))');
+  await tick();
+  aTextEl=document.querySelector('.msg[data-msgid="A_TEXT"]');
+  assert(aTextEl.classList.contains('recalled'),'A_TEXT DOM must be greyed after successful recall');
+  assert(aTextEl.textContent.includes('[已撤回]'),'A_TEXT DOM must show [已撤回] tag');
+  assert(aTextEl.textContent.includes('2026-12-26 15:00:00')||aTextEl.textContent.includes('admin-x'),
+    'A_TEXT DOM must show recalled_at/recalled_by meta: '+aTextEl.textContent.slice(0,300));
+  let aTextBtn=aTextEl.querySelector('.recall-btn');
+  assert(aTextBtn.disabled && aTextBtn.textContent==='已撤回','A_TEXT recall button must be disabled after success');
+  assert(jget('__recallCalls.length')===1,'exactly one recall API call');
+  assert.equal(jget('__recallCalls[0].body.msg_id'),'A_TEXT');
+
+  // 40064010 幂等：已撤回 → 前端也视为成功，仍标 [已撤回]
+  box().insertAdjacentHTML('beforeend',
+    '<div class="msg" data-msgid="A_ALREADY" data-member="M"><div class="m-bubble"><div class="m-head"></div>'
+    +'<div class="m-meta"><button class="btn-red recall-btn" data-gid="101" data-goid="GO_A" data-mid="A_ALREADY" onclick="recall(this)">撤回</button></div></div></div>');
+  const alreadyEl=document.querySelector('.msg[data-msgid="A_ALREADY"]');
+  alreadyEl._msg={msg_id:'A_ALREADY',group_id:'101',group_openid:'GO_A',recalled:false,text:'x',
+    images:[],local_paths:[],files:[],voices:[],videos:[],mentioned_openids:[]};
+  await run('recall(document.querySelector(".msg[data-msgid=\\"A_ALREADY\\"] .recall-btn"))');
+  await tick();
+  const alreadyEl2=document.querySelector('.msg[data-msgid="A_ALREADY"]');
+  assert(alreadyEl2.classList.contains('recalled'),'40064010 idempotent recall must grey the DOM');
+  assert(alreadyEl2.textContent.includes('[已撤回]'),'40064010 idempotent recall must show [已撤回] tag');
+  assert(alreadyEl2.querySelector('.recall-btn').disabled,'40064010 idempotent recall must disable button');
+
+  // 40064004 超时：失败 → 不标已撤回、按钮重新可用、alert 提示真实原因
+  box().insertAdjacentHTML('beforeend',
+    '<div class="msg" data-msgid="A_FILE" data-member="M"><div class="m-bubble"><div class="m-head"></div>'
+    +'<div class="m-meta"><button class="btn-red recall-btn" data-gid="101" data-goid="GO_A" data-mid="A_FILE" onclick="recall(this)">撤回</button></div></div></div>');
+  const fileEl=document.querySelector('.msg[data-msgid="A_FILE"]');
+  fileEl._msg={msg_id:'A_FILE',group_id:'101',group_openid:'GO_A',recalled:false,text:'',
+    images:[],local_paths:[],files:[{type:'file',name:'A.pdf',filename:'A.pdf',size:2048,url:'',media:'A.pdf'}],
+    voices:[],videos:[],mentioned_openids:[]};
+  const alertBefore=events.alerts.length;
+  await run('recall(document.querySelector(".msg[data-msgid=\\"A_FILE\\"] .recall-btn"))');
+  await tick();
+  const fileEl2=document.querySelector('.msg[data-msgid="A_FILE"]');
+  assert(!fileEl2.classList.contains('recalled'),'failed recall must NOT grey the DOM');
+  assert(!fileEl2.textContent.includes('[已撤回]'),'failed recall must NOT show [已撤回]');
+  assert.equal(fileEl2.querySelector('.recall-btn').disabled,false,'failed recall must keep button enabled for retry');
+  assert(fileEl2.querySelector('.recall-btn').textContent==='撤回','failed recall must restore button label');
+  assert(events.alerts.length===alertBefore+1 && /40064004|撤回/.test(events.alerts[alertBefore]||''),
+    'failed recall must alert real reason: '+(events.alerts[alertBefore]||'(none)'));
 
   console.log('UI GROUP SWITCH CHECKS PASSED');
 })().catch(e=>{process.stderr.write(String(e&&e.stack||e)+'\n');process.exitCode=1;});
