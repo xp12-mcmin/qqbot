@@ -75,7 +75,14 @@ assert.equal(input.value,'B 新草稿');
 releaseSend({ok:true});
 pending.then(async()=>{
   assert.equal(input.value,'B 新草稿');
+  assert.equal(run("document.getElementById('sendMsg').textContent"),'已发送到当前群');
   run(`selectGroup('101','OPENID_A')`); assert.equal(input.value,''); assert.equal(get('atList.length'),0);
+  // 3b) Image-only send also resolves `results` outside the image branch (the old ReferenceError).
+  run(`pendingImages=[{id:9001,dataUrl:'data:image/png;base64,AA==',filename:'test.png'}];
+    api=async function(url,opt){ if(url.indexOf('/api/send_image')===0) return {ok:true}; return {ok:false,error:'unexpected'}; };`);
+  await run('doSend()');
+  assert.equal(run("document.getElementById('sendMsg').textContent"),'已发送图片到原群');
+  assert.equal(get('pendingImages.length'),0); assert.equal(get('sending'),false);
   // 4) Error maps + recall failure/success update only on r.ok.
   assert.match(run("mapRecallErrorToMessage('err_code=40064004')"),/超/);
   assert.match(run("mapRecallErrorToMessage('err_code=40064010')"),/已撤回/);
@@ -119,6 +126,17 @@ pending.then(async()=>{
   const renderedTagged=run(`renderMsg({msg_id:'TAGMSG',group_id:'101',group_openid:'OPENID_A',nickname:'云朵',time:new Date().toTimeString().slice(0,8),type:'text',text:${JSON.stringify(newTagText)},is_bot:true,recalled:false,mentioned_openids:[${JSON.stringify(OID)}],mentions:[{openid:${JSON.stringify(OID)},member_openid:${JSON.stringify(OID)},nickname:'小红'}],images:[],local_paths:[]})`);
   assert(!renderedTagged.includes('at-preview'),'new tag in text must not render a duplicate mention banner');
   assert(!renderedTagged.includes('&lt;qqbot-at-user'),'console message body must not expose raw tag markup');
+  // 7) Unexpected send exceptions show a friendly message, log the real stack, and keep the draft.
+  typeInput('异常测试',4,4);
+  run(`window.__errLogs=[]; console.error=function(){window.__errLogs.push(Array.prototype.map.call(arguments,function(x){return String(x);}).join(' '));};
+    pendingImages=[];
+    api=async function(){throw new Error('results is not defined');};`);
+  await run('doSend()');
+  const friendly=run("document.getElementById('sendMsg').textContent");
+  assert.match(friendly,/发送失败，请稍后重试/);
+  assert(!/results|is not defined|ReferenceError|TypeError/.test(friendly),'UI must not expose internal variable names');
+  assert(jget('__errLogs').join('\n').includes('results is not defined'));
+  assert.equal(get('sending'),false); assert.equal(input.value,'异常测试');
   console.log('UI LOGIC CHECKS PASSED');
   console.log(JSON.stringify({mentioned_after_edit:[OID],draft_b_after_a_send:'B 新草稿'}));
-}).catch(e=>{console.error(e.stack);process.exitCode=1});
+}).catch(e=>{process.stderr.write(String(e&&e.stack||e)+'\n');process.exitCode=1});

@@ -1066,10 +1066,11 @@ async function doSend(){
   const atOids=origin.map(function(a){return a.oid;});
   sending=true;
   if(btn){btn.disabled=true;btn.textContent='发送中...';}
+  let results=[];   // 图片发送结果供 imageError / 超时提示复用，不能只在 if(items.length) 块内声明
   try{
     let imageError='';
     if(items.length){
-      const results=await Promise.all(items.map(async function(im){
+      results=await Promise.all(items.map(async function(im){
         try{return await api('/api/send_image',{method:'POST',body:JSON.stringify({group_openid:goid,image:im.dataUrl,filename:im.filename})});}
         catch(e){return {ok:false,error:'网络错误'};}
       }));
@@ -1106,7 +1107,9 @@ async function doSend(){
       alert(mapErrorToMessage(r.error)+'，请刷新后确认是否已发送');
     }
   }catch(e){
-    msg.textContent='发送异常：'+(e&&e.message?e.message:e);msg.style.color='var(--red)';
+    console.error('[中控台] doSend 发送失败详细日志:', e&&e.stack?e.stack:e, {group_openid:goid,imageCount:items.length,textLength:text.length});
+    msg.textContent='发送失败，请稍后重试；如不确定是否已发出，请刷新查看消息记录';
+    msg.style.color='var(--red)';
   }finally{
     sentDraftChanged=null;
     sending=false;
