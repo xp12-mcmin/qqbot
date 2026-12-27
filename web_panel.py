@@ -14,6 +14,7 @@ web_panel.py — 本地群消息网页中控台（独立模块，零侵入主程
   2) 消息接收处钩子：          web_panel.push_message(onebot)
 """
 import os
+import sys
 import json
 import hmac
 import hashlib
@@ -22,8 +23,10 @@ import base64
 import secrets
 import threading
 import inspect
+import re
 import queue
 import asyncio
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -80,6 +83,454 @@ _recalled_ids = set()   # 已撤回的 msg_id 集合（持久化到 data/recalle
 _recalled_meta = {}     # msg_id -> {"at": "YYYY-MM-DD HH:MM:SS", "by": "操作者"}，撤回时间与操作者
 _recalled_lock = threading.Lock()
 AVATAR_MAP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "avatars.json")  # member_openid -> 头像路径 持久化文件（重启后仍能显示历史头像）
+
+# ==================== 语音缓存（网页中控台可回放）====================
+# 语音 URL（官方 voice_wav_url / NapCat record url）带时效签名，过期后 404；
+# 收到语音消息时立刻下载并落地为本地 wav/mp3，网页经 /api/voice/{id} 回放。
+# silk/amr 等浏览器无法直接播放的格式用 ffmpeg 转 wav/mp3 后落盘。
+VOICE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "voice")   # 已转码的语音文件目录
+VOICE_RAW_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "voice_raw")  # 下载的原始语音（silk/amr 等）
+VOICE_INDEX_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "voice_index.json")  # voice_id -> 文件 + 元数据（重启后仍可回放）
+VOICE_URL_PREFIX = "/api/voice/"
+QQ_VOICE_MAX_LOCAL_BYTES = 64 << 20    # 单条语音本地缓存上限（超过不落地，避免磁盘被撑爆）
+_voice_index = {}                       # voice_id -> {"file": 绝对路径, "ext": ..., "duration": int, "asr": str}
+_voice_index_lock = threading.RLock()
+_voice_url_cache = {}                   # 源 URL -> voice_id（同一 URL 不重复下载；仅内存，重启后由 index 恢复）
+_voice_url_cache_lock = threading.RLock()
+
+
+def _voice_file_url(voice_id):
+    """voice_id -> 前端可访问的接口路径；voice_id 为空返回空串。"""
+    _vid = str(voice_id or "").strip()
+    return f"{VOICE_URL_PREFIX}{_vid}" if _vid else ""
+
+
+def _load_voice_index():
+    """启动时从 data/voice_index.json 恢复 voice_id -> 本地文件；文件已被删除的条目丢弃。"""
+    try:
+        if not os.path.exists(VOICE_INDEX_FILE):
+            return 0
+        with open(VOICE_INDEX_FILE, "r", encoding="utf-8") as _f:
+            _raw = json.load(_f)
+        if not isinstance(_raw, dict):
+            return 0
+        _ok = 0
+        with _voice_index_lock:
+            for _vid, _meta in _raw.items():
+                if not isinstance(_meta, dict):
+                    continue
+                _path = str(_meta.get("file") or "")
+                if not _path or not os.path.isfile(_path):
+                    continue
+                _voice_index[str(_vid)] = {
+                    "file": _path,
+                    "ext": str(_meta.get("ext") or os.path.splitext(_path)[1].lstrip(".") or "wav"),
+                    "duration": int(_meta.get("duration") or 0),
+                    "asr": str(_meta.get("asr") or ""),
+                }
+                _ok += 1
+        if _ok:
+            try:
+                print(f"[中控台] 🎧 恢复语音缓存 {_ok} 条（static/voice）")
+            except Exception:
+                pass  # 控制台不支持 emoji（非 UTF-8）不能影响启动
+        return _ok
+    except Exception as _e:
+        try:
+            print(f"[中控台] 读取语音索引失败: {type(_e).__name__}: {_e}")
+        except Exception:
+            pass
+        return 0
+
+
+def _persist_voice_index():
+    """把语音索引写回磁盘（在 to_thread 中调用，失败不抛）。"""
+    try:
+        _dir = os.path.dirname(VOICE_INDEX_FILE)
+        if not os.path.isdir(_dir):
+            os.makedirs(_dir, exist_ok=True)
+        with _voice_index_lock:
+            _snap = dict(_voice_index)
+        _tmp = VOICE_INDEX_FILE + ".tmp"
+        with open(_tmp, "w", encoding="utf-8") as _f:
+            json.dump(_snap, _f, ensure_ascii=False, indent=2)
+        os.replace(_tmp, VOICE_INDEX_FILE)
+    except Exception as _e:
+        print(f"[中控台] ⚠️ 语音索引持久化失败: {type(_e).__name__}: {_e}")
+
+
+def _voice_id_for_source(source, msg_id="", seq=0):
+    """由源 URL / 本地路径 / 消息 id 生成稳定 voice_id（同一来源稳定复用）。"""
+    _src = str(source or "").strip()
+    _seed = _src or f"{msg_id}:{seq}"
+    if not _seed:
+        _seed = f"voice:{time.time_ns()}"
+    return hashlib.sha1(_seed.encode("utf-8", "ignore")).hexdigest()[:24]
+
+
+def _voice_ffmpeg_path():
+    """仓库自带 ffmpeg.exe 优先，否则 PATH 里的 ffmpeg；都没有返回空串。"""
+    try:
+        import shutil
+        _exe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ffmpeg.exe")
+        if os.path.exists(_exe):
+            return _exe
+        return shutil.which("ffmpeg") or ""
+    except Exception:
+        return ""
+
+
+def _convert_voice_to_playable(src_path, voice_id):
+    """把浏览器不能直接播放的音频（silk/amr/裸 pcm 等）转成 wav。
+    返回 (目标路径, 扩展名)；无需转码直接返回原文件；失败返回 ("", "")。"""
+    try:
+        _fmt = ""
+        try:
+            with open(src_path, "rb") as _rf:
+                _fmt = _detect_audio_format(_rf.read(64))
+        except Exception:
+            _fmt = ""
+        # 浏览器原生支持的格式直接复用，不做无谓转码
+        if _fmt in ("wav", "mp3", "ogg"):
+            return src_path, _fmt
+        _exe = _voice_ffmpeg_path()
+        if not _exe:
+            print(f"[中控台] ⚠️ 无 ffmpeg，无法把 {_fmt or '未知格式'} 语音转为可播放音频")
+            return "", ""
+        try:
+            os.makedirs(VOICE_DIR, exist_ok=True)
+        except Exception:
+            return "", ""
+        _dst = os.path.join(VOICE_DIR, f"{voice_id}.wav")
+        import subprocess
+        _cf = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        _src_in = src_path
+        # silk 需要先解封装为 pcm：ffmpeg 不能直接识别 silk，交给仓库的 silk 解码路径处理
+        if _fmt == "silk":
+            print(f"[中控台] ⚠️ silk 语音无法直接转码（无 silk 解码器），保留原始文件供下载")
+            return "", ""
+        _cp = subprocess.run(
+            [_exe, "-y", "-hide_banner", "-loglevel", "error", "-i", _src_in,
+             "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", _dst],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60, creationflags=_cf)
+        if _cp.returncode == 0 and os.path.isfile(_dst) and os.path.getsize(_dst) > 0:
+            print(f"[中控台] 🎧 语音转码成功: {_fmt or '未知'} → wav ({os.path.getsize(_dst)} bytes)")
+            return _dst, "wav"
+        _err = (_cp.stderr or b"").decode("utf-8", "ignore")[:200]
+        print(f"[中控台] ⚠️ 语音转码失败 (rc={_cp.returncode}): {_err}")
+    except Exception as _e:
+        print(f"[中控台] ⚠️ 语音转码异常: {type(_e).__name__}: {_e}")
+    return "", ""
+
+
+def _download_voice_to_cache(url, msg_id="", seq=0, duration=0, asr=""):
+    """把一条语音下载到本地并登记进索引，返回 voice_id（失败返回 ""）。
+
+    · url 为 http(s)：直接下载；下载后按文件头判断是否需要转码。
+    · url 为本地路径：直接复用/转码（机器人自己发送的语音走这里）。
+    · 全程异常包裹：失败只打日志，绝不抛出，也绝不阻塞调用方。
+    """
+    try:
+        _src = str(url or "").strip()
+        if not _src:
+            return ""
+        _is_local = not _src.startswith(("http://", "https://", "data:"))
+        if _is_local:
+            _path = _src
+            for _p in ("file:///", "file://"):
+                if _path.startswith(_p):
+                    _path = _path[len(_p):]
+            if not os.path.isfile(_path):
+                return ""
+        else:
+            with _voice_url_cache_lock:
+                _known = _voice_url_cache.get(_src)
+            if _known:
+                return _known
+            _path = ""
+        _vid = _voice_id_for_source(_src, msg_id=msg_id, seq=seq)
+        # 命中索引（重启后已恢复或本次已缓存）→ 直接复用
+        with _voice_index_lock:
+            _hit = _voice_index.get(_vid)
+        if _hit and os.path.isfile(str(_hit.get("file") or "")):
+            if duration or asr:
+                with _voice_index_lock:
+                    _cur = _voice_index.get(_vid) or {}
+                    if duration:
+                        _cur["duration"] = int(duration)
+                    if asr:
+                        _cur["asr"] = str(asr)
+                    _voice_index[_vid] = _cur
+            with _voice_url_cache_lock:
+                _voice_url_cache[_src] = _vid
+            return _vid
+        if _is_local:
+            # 本地路径：文件名可能被临时清理，先复制到受控目录再登记
+            try:
+                os.makedirs(VOICE_RAW_DIR, exist_ok=True)
+            except Exception:
+                return ""
+            _ext = os.path.splitext(_path)[1].lstrip(".").lower() or "bin"
+            _raw = os.path.join(VOICE_RAW_DIR, f"{_vid}.{_ext}")
+            try:
+                import shutil
+                if os.path.abspath(_path) != os.path.abspath(_raw):
+                    shutil.copyfile(_path, _raw)
+                else:
+                    _raw = _path
+            except Exception as _ce:
+                print(f"[中控台] ⚠️ 语音复制失败: {type(_ce).__name__}: {_ce}")
+                return ""
+        else:
+            try:
+                import urllib.request
+                os.makedirs(VOICE_RAW_DIR, exist_ok=True)
+                _req = urllib.request.Request(_src, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(_req, timeout=30) as _resp:
+                    _data = _resp.read()
+                if not _data:
+                    print(f"[中控台] ⚠️ 语音下载为空: {_src[:80]}")
+                    return ""
+                if len(_data) > QQ_VOICE_MAX_LOCAL_BYTES:
+                    print(f"[中控台] ⚠️ 语音过大（{len(_data)} bytes），不落地缓存: {_src[:80]}")
+                    return ""
+                _fmt = _detect_audio_format(_data)
+                _ext = _fmt or _content_ext_from_url(_src) or "bin"
+                _raw = os.path.join(VOICE_RAW_DIR, f"{_vid}.{_ext}")
+                with open(_raw, "wb") as _wf:
+                    _wf.write(_data)
+                print(f"[中控台] 🎧 语音已下载: {os.path.basename(_raw)} ({len(_data)} bytes, fmt={_fmt or '未知'})")
+            except Exception as _de:
+                print(f"[中控台] ⚠️ 语音下载失败: {type(_de).__name__}: {_de} url={_src[:80]}")
+                return ""
+        _final, _fext = _convert_voice_to_playable(_raw, _vid)
+        if not _final:
+            # 转码不可用：仍登记原始文件，前端给"下载/不可播放"提示而不是裂图
+            _final, _fext = _raw, (os.path.splitext(_raw)[1].lstrip(".") or "bin")
+        _dur = int(duration or 0)
+        if not _dur:
+            try:
+                _raw_dur = float(_probe_audio_duration(_final) or 0)
+            except Exception:
+                _raw_dur = 0.0
+            # 子秒语音（<1s）四舍五入会变 0，前端会显示"0秒"；有音频就至少记 1 秒。
+            _dur = int(round(_raw_dur)) if _raw_dur >= 1 else (1 if _raw_dur > 0 else 0)
+        with _voice_index_lock:
+            _voice_index[_vid] = {"file": _final, "ext": _fext, "duration": _dur, "asr": str(asr or "")}
+        with _voice_url_cache_lock:
+            _voice_url_cache[_src] = _vid
+        try:
+            _persist_voice_index()
+        except Exception:
+            pass
+        return _vid
+    except Exception as _e:
+        print(f"[中控台] ⚠️ 语音缓存异常: {type(_e).__name__}: {_e}")
+        return ""
+
+
+def _content_ext_from_url(url):
+    """从 URL 路径猜扩展名（仅用于无文件头可判定时的命名）。"""
+    try:
+        from urllib.parse import urlparse as _up
+        _base = os.path.basename(_up(str(url)).path or "")
+        _e = os.path.splitext(_base)[1].lstrip(".").lower()
+        return _e if (_e and len(_e) <= 6 and _e.isalnum()) else ""
+    except Exception:
+        return ""
+
+
+# ==================== 语音缓存后台队列 ====================
+# 语音下载/转码绝不能阻塞消息显示（消息必须先实时进缓存），因此走独立后台线程：
+# 消息入缓存时立刻把语音任务入队，worker 下载完成后按 msg_id 就地回填 voice_id，
+# 前端 0.3 秒轮询发现 voices 变化后自动渲染 <audio controls>。
+_voice_jobs = queue.Queue()
+_voice_worker_started = False
+_voice_worker_lock = threading.Lock()
+
+# 浏览器可直接播放的音频扩展名/类型
+_PLAYABLE_VOICE_EXTS = ("wav", "mp3", "ogg", "m4a", "aac", "opus", "flac")
+
+
+def _is_playable_voice_ext(ext):
+    return str(ext or "").lstrip(".").lower() in _PLAYABLE_VOICE_EXTS
+
+
+def _voice_local_src(meta):
+    """已缓存的音频 -> 前端可直接播放的接口地址（不可播放/未缓存返回空串）。"""
+    try:
+        _m = meta or {}
+        _url = _voice_file_url(_m.get("voice_id"))
+        if not _url:
+            return ""
+        if not _is_playable_voice_ext(_m.get("ext")):
+            return ""
+        return _url
+    except Exception:
+        return ""
+
+
+def _ensure_voice_worker():
+    """惰性启动语音缓存后台线程（daemon，崩溃不影响主程序）。"""
+    global _voice_worker_started
+    with _voice_worker_lock:
+        if _voice_worker_started:
+            return
+        _voice_worker_started = True
+        try:
+            _t = threading.Thread(target=_voice_worker_loop, name="web-voice-cache", daemon=True)
+            _t.start()
+        except Exception as _e:
+            _voice_worker_started = False
+            print(f"[中控台] ⚠️ 语音缓存线程启动失败: {type(_e).__name__}: {_e}")
+
+
+def _queue_voice_cache(items):
+    """把若干语音缓存任务入队（立即返回，不阻塞消息显示）。"""
+    try:
+        _items = [dict(_it) for _it in (items or []) if isinstance(_it, dict) and _it.get("src")]
+        if not _items:
+            return
+        _ensure_voice_worker()
+        for _it in _items:
+            _voice_jobs.put(_it)
+    except Exception as _e:
+        print(f"[中控台] ⚠️ 语音缓存入队失败: {type(_e).__name__}: {_e}")
+
+
+def _stage_local_voice(src, voice_id):
+    """机器人自己发送的语音：临时文件在发送成功后立刻被 finally 清理，
+    必须在消息记录时同步复制到受控目录，否则后台线程再去读就已经没有文件了。
+    只做快速文件复制（转码交给后台线程），返回暂存路径；失败返回空串。"""
+    try:
+        _path = str(src or "").strip()
+        for _p in ("file:///", "file://"):
+            if _path.startswith(_p):
+                _path = _path[len(_p):]
+        if not _path or not os.path.isfile(_path):
+            return ""
+        try:
+            os.makedirs(VOICE_RAW_DIR, exist_ok=True)
+        except Exception:
+            return ""
+        _ext = os.path.splitext(_path)[1].lstrip(".").lower() or "bin"
+        _dst = os.path.join(VOICE_RAW_DIR, f"{voice_id}.{_ext}")
+        if os.path.abspath(_path) == os.path.abspath(_dst):
+            return _dst
+        import shutil
+        shutil.copyfile(_path, _dst)
+        return _dst
+    except Exception as _e:
+        print(f"[中控台] ⚠️ 语音暂存失败: {type(_e).__name__}: {_e}")
+        return ""
+
+
+def _patch_message_voice(msg_id, group_openid, src, voice_id, duration=0, asr=""):
+    """缓存完成后按 msg_id（+群 openid）就地回填 voice_id/时长/ASR，前端轮询即可看到。
+    机器人批次消息（_batch_commit）此刻可能还没被 commit_bot_messages 揭示，
+    因此同时扫描 _pending_bots，保证揭示后语音已是可播放状态。"""
+    try:
+        _mid = str(msg_id or "")
+        if not _mid and not src:
+            return
+        # 先把本次缓存到的扩展名取出来（前端据此判断浏览器能否播放）
+        with _voice_index_lock:
+            _meta = dict(_voice_index.get(str(voice_id or "")) or {})
+        _ext = str(_meta.get("ext") or "")
+
+        def _fill(_v):
+            if not isinstance(_v, dict):
+                return False
+            _vurl = str(_v.get("url") or _v.get("src") or "")
+            if _vurl and src and _vurl != str(src):
+                return False
+            if not voice_id:
+                return False
+            _changed = False
+            if str(_v.get("voice_id") or "") != str(voice_id):
+                _v["voice_id"] = str(voice_id)
+                _changed = True
+            if _ext and str(_v.get("ext") or "") != _ext:
+                _v["ext"] = _ext
+                _changed = True
+            if duration and int(_v.get("duration") or 0) != int(duration):
+                _v["duration"] = int(duration)
+                _changed = True
+            if asr and str(_v.get("asr") or "") != str(asr):
+                _v["asr"] = str(asr)
+                _changed = True
+            return _changed
+
+        def _scan(_entry):
+            if not isinstance(_entry, dict):
+                return False
+            _changed = False
+            _voices = _entry.get("voices")
+            if isinstance(_voices, list):
+                for _v in _voices:
+                    if _fill(_v):
+                        _changed = True
+            # 合并转发里的语音附件也要能回放（它们不在 voices 里）
+            for _fw in (_entry.get("forwards") or []):
+                if not isinstance(_fw, dict):
+                    continue
+                for _a in (_fw.get("attachments") or []):
+                    if isinstance(_a, dict) and str(_a.get("type") or "") == "语音":
+                        if _fill(_a):
+                            _changed = True
+            if _changed and (not _entry.get("type") or _entry.get("type") == "text"):
+                _entry["type"] = "voice"
+            return _changed
+
+        # 锁顺序必须与 push_bot_message 一致（先 _bot_lock 再 _lock），否则会与
+        # 「bot_lock -> _lock」的发送路径形成相反顺序 → 潜在死锁。
+        with _bot_lock:
+            # 尚未揭示的机器人批次（batch_commit）同样要回填，否则揭示后仍显示"语音不可用"
+            for _pair in list(_pending_bots):
+                try:
+                    _entry = _pair[1] if len(_pair) >= 2 else _pair
+                except Exception:
+                    continue
+                if not isinstance(_entry, dict):
+                    continue
+                if _mid and str(_entry.get("msg_id") or "") != _mid:
+                    continue
+                _scan(_entry)
+            with _lock:
+                for _m in _msgs:
+                    if not isinstance(_m, dict):
+                        continue
+                    if _mid and str(_m.get("msg_id") or "") != _mid:
+                        continue
+                    if not _mid and _m.get("is_bot") is not True:
+                        continue
+                    _scan(_m)
+    except Exception as _e:
+        print(f"[中控台] ⚠️ 语音回填失败: {type(_e).__name__}: {_e}")
+
+
+def _voice_worker_loop():
+    """后台线程：串行处理语音下载/转码任务，完成后回填消息记录。"""
+    while True:
+        try:
+            _job = _voice_jobs.get(timeout=1)
+        except queue.Empty:
+            continue
+        except Exception:
+            continue
+        try:
+            if not isinstance(_job, dict):
+                continue
+            _vid = _download_voice_to_cache(
+                _job.get("src") or "", msg_id=_job.get("msg_id") or "",
+                seq=_job.get("seq") or 0, duration=_job.get("duration") or 0,
+                asr=_job.get("asr") or "")
+            if _vid:
+                _patch_message_voice(_job.get("msg_id") or "", _job.get("group_openid") or "",
+                                     _job.get("src") or "", _vid,
+                                     duration=_job.get("duration") or 0, asr=_job.get("asr") or "")
+        except Exception as _e:
+            print(f"[中控台] ⚠️ 语音缓存任务异常: {type(_e).__name__}: {_e}")
 
 # 头像缓存：url-hash -> 本地文件路径（避免重复下载；下载失败/过期回退默认头像）
 _avatar_cache = {}
@@ -318,8 +769,13 @@ def _save_password_hash(salt_b64: str, hash_hex: str):
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
         cfg["web_panel_password_hash"] = f"{salt_b64}:{hash_hex}"
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        path = os.path.abspath(CONFIG_PATH)
+        temporary = path + ".tmp"
+        with open(temporary, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary, path)
         return True
     except Exception as e:
         print(f"[中控台] ⚠️ 保存密码哈希失败: {e}")
@@ -434,16 +890,47 @@ def _parse_merged_forward(content: str):
                     text_parts.append(_line)
             # 跳过标题段（无发送者，且内容只是 [群聊的聊天记录] 头部或为空）
             _txt = " ".join(text_parts).strip()
-            if not sender and (not _txt or _txt == "[群聊的聊天记录]" or "[群聊的聊天记录]" in _txt and not attachments):
+            if not _sender_valid(sender) and (not _txt or _txt == "[群聊的聊天记录]" or ("[群聊的聊天记录]" in _txt and not attachments)):
                 continue
+            # 文本里的原始 @ 标签/表情代码统一成可渲染形式，前端渲染 @昵称 / [表情]
+            _txt = _normalize_at_tags(_txt)
+            _txt = _clean_forward_text(_txt)
             result.append({
                 "sender": sender,
                 "text": _txt,
+                "type": "forward",
                 "attachments": attachments,
             })
         return result
     except Exception:
         return []
+
+
+def _sender_valid(sender):
+    """合并转发里是否已识别到有效发送者（空/占位一律视为无效）。"""
+    _s = str(sender or "").strip()
+    return bool(_s) and _s not in ("未知", "unknown", "None", "null")
+
+
+def _clean_forward_text(text):
+    """聊天记录正文清洗：去掉原始标签残留，表情代码转 [表情]，link/file 提示保留可读文字。"""
+    try:
+        _t = str(text or "")
+        if not _t:
+            return ""
+        # 表情代码 → [表情]
+        _t = re.sub(r"<(?:faceType|emoji|mface|face)\b[^>]*>", "[表情]", _t, flags=re.IGNORECASE)
+        # 图片/视频/文件/语音 的内嵌标签 → 可读占位（真实媒体已结构化到 attachments）
+        _t = re.sub(r"\[图片\]\s*\S*", "[图片]", _t)
+        _t = re.sub(r"\[视频\]\s*\S*", "[视频]", _t)
+        _t = re.sub(r"\[文件\]\s*\S*", "[文件]", _t)
+        _t = re.sub(r"\[语音\]\s*\S*", "[语音]", _t)
+        # 裸 silk/file:/// 引用不留在正文
+        _t = re.sub(r"file:///\S+", "", _t)
+        _t = re.sub(r"[ \t]{2,}", " ", _t).strip()
+        return _t
+    except Exception:
+        return str(text or "")
 
 
 # ==================== 日志历史恢复 ====================
@@ -496,6 +983,9 @@ def _load_history_from_log(limit=LOG_HISTORY_LINES):
                         ent["msg_id"] = f"hist_{_msg_seq[0]}"
                     _key_ceiling += 1
                     ent["history_key"] = int(_key_ceiling)
+                    # 历史语音：日志里只存了当时抓到的 URL/本地路径，用同一 voice_id 算法
+                    # 反查磁盘缓存（voice_index.json 已恢复）→ 重启后历史语音仍能播放。
+                    _resolve_entry_voices(ent)
                     _msgs.append(ent)
                     loaded += 1
                 except Exception as _line_err:
@@ -508,6 +998,59 @@ def _load_history_from_log(limit=LOG_HISTORY_LINES):
     except Exception as e:
         print(f"[中控台] ⚠️ 读取日志历史失败: {e}")
         return 0
+
+
+def _resolve_entry_voices(entry):
+    """把历史消息里的语音 URL/本地路径反查为已缓存的 voice_id（重启后仍可回放）。
+    找不到缓存时不动 entry，留给前端显示"语音不可用"占位（不裂图）。"""
+    try:
+        if not isinstance(entry, dict):
+            return
+        def _apply(_v):
+            if not isinstance(_v, dict):
+                return
+            if _v.get("voice_id"):
+                return
+            _src = str(_v.get("url") or _v.get("src") or "").strip()
+            # file:/// 前缀在日志里可能出现，先归一再算 id
+            _norm = _src
+            for _p in ("file:///", "file://"):
+                if _norm.startswith(_p):
+                    _norm = _norm[len(_p):]
+            if not _norm:
+                return
+            with _voice_url_cache_lock:
+                _vid = _voice_url_cache.get(_src) or _voice_url_cache.get(_norm) or ""
+            # 内存未命中 → 用稳定算法直接算 id，再查磁盘索引
+            if not _vid:
+                _vid = _voice_id_for_source(_src)
+            if not _vid:
+                return
+            with _voice_index_lock:
+                _meta = dict(_voice_index.get(_vid) or {})
+                if not _meta:
+                    # 换用归一化路径的 id 再试一次（robot 语音常以本地路径缓存）
+                    _vid2 = _voice_id_for_source(_norm)
+                    _meta = dict(_voice_index.get(_vid2) or {})
+                    if _meta:
+                        _vid = _vid2
+            if _meta and os.path.isfile(str(_meta.get("file") or "")):
+                _v["voice_id"] = _vid
+                _v["ext"] = str(_meta.get("ext") or "")
+                if not _v.get("duration") and _meta.get("duration"):
+                    _v["duration"] = int(_meta.get("duration") or 0)
+                if not _v.get("asr") and _meta.get("asr"):
+                    _v["asr"] = str(_meta.get("asr"))
+        for _v in (entry.get("voices") or []):
+            _apply(_v)
+        for _fw in (entry.get("forwards") or []):
+            if not isinstance(_fw, dict):
+                continue
+            for _a in (_fw.get("attachments") or []):
+                if isinstance(_a, dict) and str(_a.get("type") or "") == "语音":
+                    _apply(_a)
+    except Exception:
+        pass
 
 
 def _append_bot_entry(entry):
@@ -1111,7 +1654,11 @@ def _parse_msg_elements(msg_elements):
                 if _et == "text":
                     _txt_parts.append(str(_ec.get("text") or _ec.get("content") or ""))
                 elif _et == "at":
-                    _txt_parts.append("@" + str(_ec.get("member_openid") or _ec.get("openid") or _ec.get("id") or ""))
+                    # 统一成 [CQ:at,qq=...] 标记，前端 renderAtText 会渲染成 @昵称；
+                    # 绝不直接拼裸 openid（否则展示成一长串乱码）。
+                    _aoid = str(_ec.get("member_openid") or _ec.get("openid") or _ec.get("id") or "").strip()
+                    if _aoid:
+                        _txt_parts.append(f"[CQ:at,qq={_aoid}]")
                 elif _et == "image":
                     _att["type"] = "图片"
                     _att["url"] = str(_ec.get("url") or "")
@@ -1135,11 +1682,88 @@ def _parse_msg_elements(msg_elements):
                     if _att["url"]:
                         _atts.append(dict(_att))
             _txt = " ".join(t for t in _txt_parts if t).strip()
+            _txt = _clean_forward_text(_txt)
             if _txt or _atts:
                 result.append({"sender": _sender, "text": _txt, "type": "forward", "attachments": _atts})
         return result
     except Exception:
         return []
+
+
+def _normalize_at_tags(text):
+    """把各种 @ 标记（<@openid> / <qqbot-at-user id="..."/> / [CQ:at,qq=...]）统一成 [CQ:at,qq=openid]，
+    便于前端 renderAtText 统一渲染成 @昵称；不改变无 @ 的普通文本。"""
+    try:
+        _t = str(text or "")
+        if not _t:
+            return ""
+        _t = re.sub(r'''<qqbot-at-user\s+id=["']([^"']+)["']\s*/?>''', r'[CQ:at,qq=\1]', _t)
+        _t = re.sub(r'<@!?([^>]+)>', r'[CQ:at,qq=\1]', _t)
+        return _t
+    except Exception:
+        return str(text or "")
+
+
+def _extract_at_mentions(onebot, extra_texts=None):
+    """从 mentions[] / msg_elements / content 里的 <@openid>、<qqbot-at-user>、[CQ:at,qq=...] 提取被 @ 用户。
+
+    返回统一结构 [{"openid":..., "member_openid":..., "nickname":...}]，去重。
+    别人发「只 @ 某人」时正文虽无内容，也必须能提取出被 @ 的人，前端显示 [@某人]，不能整条空白。
+    """
+    _out = []
+    _seen = set()
+
+    def _add(_oid, _nick=""):
+        _oid = str(_oid or "").strip()
+        if not _oid or _oid in _seen:
+            return
+        # 频道 @ 会带 ! 前缀，去掉后再登记
+        if _oid.startswith("!"):
+            _oid = _oid[1:]
+            if not _oid or _oid in _seen:
+                return
+        _seen.add(_oid)
+        _out.append({"openid": _oid, "member_openid": _oid, "nickname": str(_nick or "")})
+
+    try:
+        # ① 顶层 mentions（官方 d.mentions / 适配器透传）
+        for _src in (onebot.get("_official_mentions"), onebot.get("mentions"), onebot.get("_mentions")):
+            if not isinstance(_src, list):
+                continue
+            for _m in _src:
+                if isinstance(_m, dict):
+                    _add(_m.get("member_openid") or _m.get("openid") or _m.get("id"),
+                         _m.get("nickname") or _m.get("username") or "")
+                elif isinstance(_m, str):
+                    _add(_m)
+        # ② msg_elements 递归里的 element_type=at
+        def _walk_ats(_els, _depth=0):
+            if not isinstance(_els, list) or _depth > 6:
+                return
+            for _e in _els:
+                if not isinstance(_e, dict):
+                    continue
+                _et = str(_e.get("element_type") or "").lower()
+                _ec = _e.get("element_content") or _e.get("content") or {}
+                if _et == "at" and isinstance(_ec, dict):
+                    _add(_ec.get("member_openid") or _ec.get("openid") or _ec.get("id"),
+                         _ec.get("nickname") or _ec.get("username") or "")
+                _walk_ats(_e.get("group_msg_elements"), _depth + 1)
+                _walk_ats(_e.get("msg_elements"), _depth + 1)
+        _walk_ats(onebot.get("_msg_elements") or [])
+        # ③ 正文里的 @ 标签（含机器人自己发出去的 <qqbot-at-user>）
+        _texts = [str(onebot.get("message") or ""), str(onebot.get("raw_message") or ""),
+                  str(onebot.get("_bot_text") or ""), str(onebot.get("content") or "")]
+        if extra_texts:
+            _texts.extend(str(t or "") for t in extra_texts)
+        for _t in _texts:
+            if not _t:
+                continue
+            for _m in re.finditer(r'''<qqbot-at-user\s+id=["']([^"']+)["']\s*/?>|<@!?([^>]+)>|\[CQ:at,qq=([^\]]+)\]''', _t):
+                _add(_m.group(1) or _m.group(2) or _m.group(3))
+    except Exception as _e:
+        print(f"[中控台] ⚠️ @ 解析异常: {type(_e).__name__}: {_e}")
+    return _out
 
 
 def _store_message(onebot: dict, pending_only: bool = False):
@@ -1312,7 +1936,8 @@ def _store_message(onebot: dict, pending_only: bool = False):
         # 文件 URI / CQ 码不是普通文本：媒体按 files/images/voices/videos 字段渲染，文本中清掉
         if text and ("file:///" in text or "[CQ:" in text):
             import re as _re_clean
-            text = _re_clean.sub(r"\[CQ:[^\]]*\]", "", text)
+            text = _normalize_at_tags(text)
+            text = _re_clean.sub(r"\[CQ:(?!at[,\]])[^\]]*\]", "", text)
             text = _re_clean.sub(r"file:///\S+", "", text)
             text = _re_clean.sub(r"[ \t]{2,}", " ", text).strip()
         # 图片附件：_attachment_image_urls 是明确的图片 url；语音/视频消息不把附件当图片渲染
@@ -1354,6 +1979,21 @@ def _store_message(onebot: dict, pending_only: bool = False):
             if forwards:
                 msg_type = "forward"
                 text = f"[合并转发] {len(forwards)} 条消息"[:2000]
+        # 退路：官方把聊天记录拍平成 [群聊的聊天记录] === 消息 N === 纯文本时，
+        # 上面拿不到结构化 forwards → 从 raw message 文本递归拆出每条发送者/正文/附件，
+        # 绝不能把原始标签整段当普通文本直接显示。
+        if not forwards:
+            _raw_forward_src = ""
+            if isinstance(msg, str) and ("=== 消息 " in msg or "[群聊的聊天记录]" in msg):
+                _raw_forward_src = msg
+            elif isinstance(onebot.get("raw_message"), str) and \
+                    ("=== 消息 " in onebot.get("raw_message") or "[群聊的聊天记录]" in onebot.get("raw_message")):
+                _raw_forward_src = onebot.get("raw_message")
+            if _raw_forward_src:
+                forwards = _parse_merged_forward(_raw_forward_src)
+                if forwards:
+                    msg_type = "forward"
+                    text = f"[群聊的聊天记录] {len(forwards)} 条消息"[:2000]
         # ===== 引用消息：message_type=103 / msg_elements / message_reference → 引用块数据 =====
         # 与合并转发互斥：合并转发(forward)优先；纯引用消息用 quoted 渲染引用块。
         _quoted = onebot.get("_quoted")
@@ -1413,21 +2053,28 @@ def _store_message(onebot: dict, pending_only: bool = False):
         for _ui, _u in enumerate(images[:6]):
             _l = local_paths[_ui] if _ui < len(local_paths) and len(local_paths) == len(images) else ""
             _save_image_url_mapping(_u, _l)
-        _bot_raw_mentions = onebot.get("_official_mentions")
-        _old_nicknames = {str(m.get("openid") or m.get("member_openid")): m.get("nickname", "")
-                          for m in (_bot_raw_mentions if isinstance(_bot_raw_mentions, list) else []) if isinstance(m, dict)}
-        _official_mentions = [{"openid": m.get("openid") or m.get("member_openid"),
-                               "member_openid": m.get("member_openid") or m.get("openid"),
-                               "nickname": m.get("nickname", "")}
-                              for m in (_bot_raw_mentions if isinstance(_bot_raw_mentions, list) else [])
-                              if isinstance(m, dict) and (m.get("openid") or m.get("member_openid"))]
-        if not _official_mentions:
-            _official_mentions = [{"openid": m.group(1) or m.group(2) or m.group(3), "member_openid": m.group(1) or m.group(2) or m.group(3)}
-                                  for m in __import__("re").finditer(r'''<qqbot-at-user\s+id=["']([^"']+)["']\s*/?>|<@([^>]+)>|\[CQ:at,qq=([^\]]+)\]''', str(onebot.get("_bot_text", "")))]
+        # ===== @ 提及统一解析：mentions[] / msg_elements / 正文标签 三路汇总 =====
+        # 别人发「只 @ 某人」「@+文字」都要能提取出被 @ 的人，前端渲染 @昵称，不能整条空白。
+        _old_nicknames = {}
+        for _src_m in (onebot.get("_official_mentions"), onebot.get("mentions")):
+            if isinstance(_src_m, list):
+                for _m in _src_m:
+                    if isinstance(_m, dict) and (_m.get("openid") or _m.get("member_openid")):
+                        _old_nicknames[str(_m.get("openid") or _m.get("member_openid"))] = str(_m.get("nickname") or "")
+        _official_mentions = _extract_at_mentions(
+            onebot, extra_texts=[text, onebot.get("_bot_text") or ""])
         with _openid_name_lock:
             for _mention in _official_mentions:
                 _oid = _mention["member_openid"]
                 _mention["nickname"] = _mention.get("nickname") or _old_nicknames.get(_oid) or _openid_name_map.get(_oid, "")
+        # 只有 @ 没有正文时，正文补成 [@某人]，前端绝不显示空消息；已有正文则保留
+        if _official_mentions and not str(text or "").strip():
+            _at_labels = []
+            for _m in _official_mentions:
+                _nm = str(_m.get("nickname") or "").strip() or ("..." + str(_m.get("member_openid") or "")[-6:])
+                if _nm and _nm not in _at_labels:
+                    _at_labels.append(_nm)
+            text = " ".join("@" + _n for _n in _at_labels)[:2000]
         _recalled = _seq_id in _recalled_ids
         _recalled_at = ""
         _recalled_by = ""
@@ -1449,6 +2096,65 @@ def _store_message(onebot: dict, pending_only: bool = False):
                 _gid_entry = str(_group_id_for_openid(_go_entry) or "")
             except Exception:
                 _gid_entry = ""
+        # ===== 语音本地化缓存：voice_wav_url 等带时效签名，收到就先落地，网页才能回放 =====
+        # 用户语音与机器人自己发的语音都入队（后台线程下载/转码，绝不阻塞消息显示）
+        _voice_jobs_out = []
+        try:
+            for _vi, _v in enumerate(voices):
+                if not isinstance(_v, dict):
+                    continue
+                _vs = str(_v.get("url") or _v.get("src") or "").strip()
+                if not _vs or _vs.startswith(VOICE_URL_PREFIX):
+                    continue
+                with _voice_url_cache_lock:
+                    _known = _voice_url_cache.get(_vs) or ""
+                with _voice_index_lock:
+                    _kmeta = dict(_voice_index.get(_known) or {}) if _known else {}
+                if _known and os.path.isfile(str(_kmeta.get("file") or "")):
+                    _v["voice_id"] = _known
+                    _v["ext"] = str(_kmeta.get("ext") or "")
+                    continue
+                _voice_jobs_out.append({
+                    "src": _vs, "msg_id": str(_seq_id or ""),
+                    "group_openid": str(_go_entry or ""), "seq": _vi + 1,
+                    "duration": int(_v.get("duration") or 0),
+                    "asr": str(_v.get("asr") or ""),
+                })
+            # 机器人自己发送的语音：临时文件发送后即被清理 → 先同步暂存，再交后台转码
+            if _is_bot_flag_pre and voices:
+                for _vi, _v in enumerate(voices):
+                    if not isinstance(_v, dict):
+                        continue
+                    _bsrc = str(_v.get("url") or _v.get("src") or _v.get("file") or "").strip()
+                    if not _bsrc or _bsrc.startswith(("http://", "https://", VOICE_URL_PREFIX)):
+                        continue
+                    _bvid = _voice_id_for_source(_bsrc, msg_id=str(_seq_id or ""), seq=_vi + 1)
+                    _staged = _stage_local_voice(_bsrc, _bvid)
+                    if _staged:
+                        _v["voice_id"] = _bvid
+                        _voice_jobs_out.append({
+                            "src": _staged, "msg_id": str(_seq_id or ""),
+                            "group_openid": str(_go_entry or ""), "seq": _vi + 1,
+                            "duration": int(_v.get("duration") or 0),
+                            "asr": str(_v.get("asr") or ""),
+                        })
+            # 合并转发里的语音附件也要能回放
+            for _fw in (forwards or []):
+                if not isinstance(_fw, dict):
+                    continue
+                for _ai, _a in enumerate(_fw.get("attachments") or []):
+                    if not isinstance(_a, dict) or str(_a.get("type") or "") != "语音":
+                        continue
+                    _asrc = str(_a.get("url") or "").strip()
+                    if not _asrc or _asrc.startswith(VOICE_URL_PREFIX):
+                        continue
+                    _voice_jobs_out.append({
+                        "src": _asrc, "msg_id": str(_seq_id or ""),
+                        "group_openid": str(_go_entry or ""), "seq": 100 + _ai,
+                        "duration": 0, "asr": "",
+                    })
+        except Exception as _vq:
+            print(f"[中控台] ⚠️ 语音任务准备失败: {type(_vq).__name__}: {_vq}")
         entry = {
             "time": time.strftime("%H:%M:%S"),
             "group_id": _gid_entry,
@@ -1524,6 +2230,9 @@ def _store_message(onebot: dict, pending_only: bool = False):
                 _pending_bots.append((_lock, entry))
         else:
             _append_bot_entry(entry)
+        # 消息已进缓存（前端立即可见）→ 后台下载/转码语音，完成后回填 voice_id
+        if _voice_jobs_out:
+            _queue_voice_cache(_voice_jobs_out)
     except Exception as _store_error:
         print(f"[中控台] ⚠️ 缓存消息失败: {type(_store_error).__name__}: {_store_error}")
 
@@ -3015,6 +3724,46 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+    def _serve_voice(self, voice_id: str):
+        """按 voice_id 返回缓存语音文件，供前端 <audio controls> 播放。
+        索引缺失/文件被删 → 404 JSON，前端显示"语音不可用"占位，不裂图。"""
+        try:
+            _vid = str(voice_id or "").strip()
+            if not _vid:
+                self._send_json({"ok": False, "error": "bad voice id"}, 400)
+                return
+            with _voice_index_lock:
+                _meta = dict(_voice_index.get(_vid) or {})
+            _path = str(_meta.get("file") or "")
+            if not _path or not os.path.isfile(_path):
+                self._send_json({"ok": False, "error": "voice unavailable"}, 404)
+                return
+            _ext = os.path.splitext(_path)[1].lower().lstrip(".")
+            _ct = {
+                "wav": "audio/wav", "mp3": "audio/mpeg", "ogg": "audio/ogg",
+                "m4a": "audio/mp4", "aac": "audio/aac", "amr": "audio/amr",
+                "silk": "application/octet-stream", "bin": "application/octet-stream",
+            }.get(_ext, "application/octet-stream")
+            with open(_path, "rb") as _f:
+                _data = _f.read()
+            # 未知扩展名按文件头嗅探真实音频类型，避免浏览器因 octet-stream 拒绝播放
+            if _ct == "application/octet-stream" and _data[:16]:
+                _sniff = _detect_audio_format(_data)
+                _ct = {"wav": "audio/wav", "mp3": "audio/mpeg", "ogg": "audio/ogg"}.get(_sniff, _ct)
+            self.send_response(200)
+            self.send_header("Content-Type", _ct)
+            self.send_header("Content-Length", str(len(_data)))
+            # 语音文件内容不变，允许浏览器缓存（0.3s 轮询不重复下载，播放不中断）
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.send_header("Accept-Ranges", "none")
+            self.end_headers()
+            self.wfile.write(_data)
+        except Exception:
+            try:
+                self._send_json({"ok": False, "error": "voice serve error"}, 500)
+            except Exception:
+                pass
+
     def _serve_download(self, url: str, name: str):
         """视频/文件下载代理：转发远端资源，响应头带 Content-Disposition attachment 直接保存。
         - 保留原文件名/扩展名（前端传 name；未传时从 URL 推断）
@@ -3231,6 +3980,9 @@ class Handler(BaseHTTPRequestHandler):
                         _list.append({"group_id": _m["group_id"], "group_openid": _m.get("group_openid") or ""})
                         _seen.add(_m["group_id"])
             self._send_json({"ok": True, "groups": _list})
+        elif path.startswith(VOICE_URL_PREFIX):
+            # 语音回放：/api/voice/{voice_id} → 返回本地缓存音频（wav/mp3/ogg）
+            self._serve_voice(path[len(VOICE_URL_PREFIX):])
         elif path == "/api/image":
             # 本地化图片展示：把 .qq-images/本机图片路径安全地返回给前端（防目录穿越）
             _p = query.get("p", [""])[0] if query.get("p") else ""
@@ -3261,6 +4013,9 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/chess/status":
             # 五子棋服务状态（登录态可查询；启停见 POST 且仅 web-admin）
             self._send_json({"ok": True, **_chess_status_payload()})
+        elif path == "/api/group_ban":
+            # 群级永久黑名单列表（登录态可查）
+            self._send_json({"ok": True, "groups": _group_ban_list()})
         else:
             self._send_json({"ok": False, "error": "not found"}, 404)
 
@@ -3449,11 +4204,68 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": bool(_r.get("ok")),
                              "error": ("" if _r.get("ok") else str(_r.get("message") or "关闭失败")),
                              "message": str(_r.get("message") or ""), **_chess_status_payload()})
+        elif path == "/api/group_ban":
+            _action = str(body.get("action", "") or "").strip()
+            _who = str(body.get("admin", "") or "").strip()
+            _r = _group_ban_action(_action, str(body.get("group", "") or ""),
+                                   str(body.get("reason", "") or ""), _who)
+            self._send_json({"ok": bool(_r.get("ok")), "error": str(_r.get("error") or ""),
+                             "message": str(_r.get("message") or ""), "groups": _group_ban_list()})
         else:
             self._send_json({"ok": False, "error": "not found"}, 404)
 
 
 # ==================== 五子棋服务（中控台控制 + /网站 群指令查询） ====================
+def _group_ban_module():
+    """惰性载入群黑名单模块（缺失/异常返回 None，不影响中控台其他功能）。"""
+    try:
+        import group_ban
+        return group_ban
+    except Exception as _e:
+        print(f"[中控台] ⚠️ 载入群黑名单模块失败: {type(_e).__name__}: {_e}")
+        return None
+
+
+def _group_ban_list() -> list:
+    try:
+        _mod = _group_ban_module()
+        if _mod is None:
+            return []
+        return _mod.list_banned_sync()
+    except Exception as _e:
+        print(f"[中控台] ⚠️ 群黑名单列表失败: {type(_e).__name__}: {_e}")
+        return []
+
+
+def _group_ban_action(action: str, group: str, reason: str, admin: str) -> dict:
+    """中控台加/移群黑名单（登录态 + web-admin 才可写），全程异步执行并记录日志。"""
+    if action not in ("add", "remove"):
+        return {"ok": False, "error": "未知操作"}
+    if not str(admin or "").startswith("web-admin"):
+        return {"ok": False, "error": "仅 web-admin 登录态可修改群黑名单"}
+    if not str(group or "").strip():
+        return {"ok": False, "error": "请输入群号或 group_openid"}
+    _mod = _group_ban_module()
+    if _mod is None:
+        return {"ok": False, "error": "群黑名单模块不可用"}
+    _coro = (_mod.ban_group(group, reason=reason, operator=admin, protocol="dashboard")
+             if action == "add" else _mod.unban_group(group, operator=admin))
+    try:
+        # 优先提交到主程序事件循环；中控台独立运行/无 loop 时本线程内同步执行。
+        if _loop is not None and not _loop.is_closed():
+            _r = _run_coro(_coro, timeout=20)
+        else:
+            _r = _mod.run_sync(_coro)
+    except Exception as _e:
+        return {"ok": False, "error": f"{type(_e).__name__}: {_e}"}
+    # _run_coro 返回主程序回调风格 (result, err, meta)；这里兼容裸 dict
+    _res = _r[0] if isinstance(_r, tuple) and _r else _r
+    if isinstance(_res, dict):
+        return {"ok": bool(_res.get("ok")), "message": str(_res.get("message") or ""),
+                "error": "" if _res.get("ok") else str(_res.get("message") or "操作失败")}
+    return {"ok": bool(_res), "message": "", "error": "" if _res else "操作失败"}
+
+
 def _chess_admin_ok(body) -> bool:
     """启停只允许 web-admin 登录态：必须是已登记会话，且操作者标记为 web-admin。"""
     try:
@@ -3468,11 +4280,54 @@ def _chess_admin_ok(body) -> bool:
 def _chess_module():
     """惰性载入五子棋服务模块（缺失/异常时返回 None，不影响中控台其它功能）。"""
     try:
+        import importlib
         import chess_service
+        if chess_service is None:
+            chess_service = importlib.import_module("chess_service")
         return chess_service
     except Exception as _e:
         print(f"[中控台] ⚠️ 载入五子棋服务模块失败: {type(_e).__name__}: {_e}")
         return None
+
+
+def _chess_panel_controls_snapshot() -> dict:
+    """仅返回此进程实际提供的服务，控制台不把未证实的公网地址重新发布为可用链接。"""
+    _mod = _chess_module()
+    if _mod is None:
+        return _chess_status_payload()
+    _state = _mod.service_state() or {}
+    _urls = _mod.access_urls() or {}
+    _gateway_port = _mod._GATEWAY.get("port")
+    _tunnel = _mod._PROCS.get("tunnel")
+    _tunnel_live = bool(_tunnel and _tunnel.poll() is None)
+    _public_live = bool(_tunnel_live and _urls.get("tunnel") and not _mod._PUBLIC_PROBE.get("running"))
+    _probe_error = str(_mod._PUBLIC_PROBE.get("reason") or "")
+    if _probe_error.startswith("公网入口检查未通过"):
+        _public_live = False
+    elif _probe_error:
+        _public_live = True
+    _live_mod = sys.modules.get("chess_service", _mod)
+    if _live_mod is not _mod and getattr(_live_mod, "_GATEWAY", {}).get("runner") is not None:
+        return _live_mod.chess_panel_snapshot()
+    if not _gateway_port or not _mod.service_target():
+        _urls["lan"] = ""
+    _logs = list(_state.get("logs") or [])[-12:]
+    if _mod._PUBLIC_PROBE.get("running"):
+        _logs.append("正在检查公网入口…")
+    elif _probe_error and _state.get("tunnel_url"):
+        _logs.append("⚠️ " + _probe_error)
+    elif not _tunnel_live and _state.get("running"):
+        _logs.append("公网入口尚未连接，可关闭后重新开启")
+    return {
+        "running": bool(_state.get("running")), "pid": _state.get("pid"), "port": _state.get("port"),
+        "gateway_port": _gateway_port, "path": _state.get("path") or "",
+        "started_at": _state.get("started_at") or "", "lan_url": _urls.get("lan") or "",
+        "tunnel_url": (_urls.get("tunnel") or "") if _public_live else "",
+        "tunnel_kind": _state.get("tunnel_kind") or "", "logs": _logs,
+        "tunnel_error": ("" if _public_live else (str(_state.get("tunnel_error") or "") or _probe_error or ("公网入口尚未连接" if _state.get("running") else ""))),
+        "last_error": _state.get("last_error") or "",
+        "note": "公网链路可能需要数秒就绪；如提示连接失败，稍后重试或关闭后再开启。",
+    }
 
 
 def _chess_action(kind: str) -> dict:
@@ -3484,7 +4339,11 @@ def _chess_action(kind: str) -> dict:
     try:
         _coro = _mod.start_service() if kind == "start" else _mod.stop_service()
         _r = _mod._submit(_coro, 120)
-        return _r if isinstance(_r, dict) else {"ok": bool(_r), "message": ""}
+        if not isinstance(_r, dict):
+            _r = {"ok": bool(_r), "message": ""}
+        if kind == "start" and _r.get("ok") and _mod._PUBLIC_PROBE.get("running"):
+            _r = dict(_r, message="五子棋服务已开启，公网入口正在连接，请勿重复点击")
+        return _r
     except Exception as _e:
         _label = "启动" if kind == "start" else "关闭"
         print(f"[中控台] ❌ {_label}五子棋异常: {type(_e).__name__}: {_e}")
@@ -3496,32 +4355,13 @@ def _chess_status_payload() -> dict:
     _empty = {"running": False, "pid": None, "port": None, "gateway_port": None,
               "path": "", "started_at": "", "lan_url": "", "tunnel_url": "",
               "tunnel_kind": "", "tunnel_error": "", "last_error": "", "logs": [],
-              "note": "内网穿透（优先 localhost.run，其次 Cloudflare Quick Tunnel）国内 DNS 可能不稳定，不保证群友都能打开。"}
+              "note": "公网链路可能需要数秒就绪；如提示连接失败，稍后重试或关闭后再开启。"}
     _mod = _chess_module()
     if _mod is None:
         _empty["last_error"] = "未找到 chess_service.py"
         return _empty
     try:
-        _st = _mod.service_state() or {}
-        try:
-            _urls = _mod.access_urls() or {}
-        except Exception:
-            _urls = {}
-        return {
-            "running": bool(_st.get("running")),
-            "pid": _st.get("pid"),
-            "port": _st.get("port"),
-            "gateway_port": _st.get("gateway_port"),
-            "path": _st.get("path") or "",
-            "started_at": _st.get("started_at") or "",
-            "lan_url": _urls.get("lan") or "",
-            "tunnel_url": _urls.get("tunnel") or "",
-            "tunnel_error": _st.get("tunnel_error") or "",
-            "tunnel_kind": _st.get("tunnel_kind") or "",
-            "last_error": _st.get("last_error") or "",
-            "logs": list(_st.get("logs") or [])[-12:],
-            "note": "内网穿透（优先 localhost.run，其次 Cloudflare Quick Tunnel）国内 DNS 可能不稳定，不保证群友都能打开。",
-        }
+        return _chess_panel_controls_snapshot()
     except Exception as _e:
         _empty["last_error"] = f"{type(_e).__name__}: {_e}"
         return _empty
@@ -3720,6 +4560,9 @@ body{background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,Segoe UI,M
 .msg .imgs{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}
 .msg .imgs img{max-width:140px;max-height:140px;border-radius:8px;border:1px solid var(--border)}
 .voice{display:inline-block;color:var(--accent);font-size:12px;padding:4px 10px;background:var(--card);border:1px solid var(--border);border-radius:8px}
+.voice-item{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;max-width:100%}
+.voice-item audio{height:30px;max-width:100%;vertical-align:middle}
+.voice-bad{color:var(--muted);font-size:11px}
 .vid-link{color:var(--accent)}
 .file-item{font-size:13px;color:var(--fg);padding:2px 0}
 .dur-select{width:64px;padding:2px 4px;font-size:11px;background:var(--bg);border:1px solid var(--border);color:var(--fg);border-radius:4px}
@@ -3842,6 +4685,20 @@ input,select{font-family:inherit}
       </div>
       <div class="chess-msg" id="chessMsg"></div>
       <div class="chess-note">⚠️ 内网穿透（localhost.run / Quick Tunnel）国内 DNS 可能不稳定，不保证群友都能打开；仅穿透五子棋端口，不暴露中控台。</div>
+    </div>
+    <div class="chess-panel" id="groupBanPanel">
+      <div class="chess-title">
+        <span>🚫 群级永久黑名单</span>
+        <span class="chess-state off" id="groupBanState">查询中...</span>
+      </div>
+      <div class="chess-meta" id="groupBanMeta"></div>
+      <div class="chess-actions">
+        <button onclick="groupBanAction('add')">加入黑名单</button>
+        <button onclick="groupBanAction('remove')">移出黑名单</button>
+        <button onclick="syncGroupBan()">刷新</button>
+      </div>
+      <div class="chess-msg" id="groupBanMsg"></div>
+      <div class="chess-note">只影响该群：黑名单群消息静默丢弃、不回复、不进 AI、不执行指令。与用户黑名单互不影响。</div>
     </div>
     <div id="grouplist"></div>
   </aside>
@@ -4264,6 +5121,7 @@ async function showApp(){
   if(first && first.dataset.gid && first.dataset.gid!==currentGroup){ selectGroup(first.dataset.gid, first.dataset.goid); }
   startMuteTicker();
   syncChessPanel();   // 初始化五子棋服务面板（仅登录态可用）
+  syncGroupBan();     // 初始化群级黑名单面板
   // 0.3 秒局部刷新：消息区增量刷新 + 群列表未读/预览同步，整页不重绘、输入框焦点不丢
   setInterval(function(){
     // 发送进行中：浏览器每域名连接数有限，刷新的 fetch 会和发送抢连接，
@@ -4360,6 +5218,58 @@ async function chessAction(kind){
   }finally{
     chessBusy=false;
     await syncChessPanel();
+  }
+}
+// ===== 群级永久黑名单面板（仅 web-admin 登录态可写；登录态可查）=====
+var groupBanBusy=false;
+function groupBanMsg(text,ok){
+  var el=document.getElementById('groupBanMsg');
+  if(!el) return;
+  el.textContent=text||'';
+  el.className='chess-msg '+((ok===true)?'ok':((ok===false)?'err':''));
+}
+function renderGroupBan(list){
+  var st=document.getElementById('groupBanState');
+  var meta=document.getElementById('groupBanMeta');
+  if(!st||!meta) return;
+  var rows=(list||[]);
+  st.textContent=rows.length?('已封禁 '+rows.length+' 个群'):'无封禁群';
+  st.className='chess-state '+(rows.length?'on':'off');
+  if(!rows.length){ meta.innerHTML='<span style="color:var(--muted)">暂无群在黑名单中</span>'; return; }
+  meta.innerHTML=rows.map(function(r){
+    var key=r.key||'';
+    var raw=r.raw_group_id?(' / 群号 '+esc(r.raw_group_id)):'';
+    return '<div>🚫 <code>'+esc(key)+'</code>'+raw+' ['+esc(r.protocol||'-')+'] '+esc(r.reason||'无原因')+
+      ' <span style="color:var(--muted)">'+esc(r.added_at||'')+' by '+esc(r.operator||'-')+'</span></div>';
+  }).join('');
+}
+async function syncGroupBan(){
+  try{
+    var r=await api('/api/group_ban');
+    if(!r||!r.ok) return;
+    renderGroupBan(r.groups||[]);
+  }catch(e){}
+}
+async function groupBanAction(kind){
+  if(groupBanBusy) return;
+  var target=prompt(kind==='add'?'要加入黑名单的群号或 group_openid：':'要移出黑名单的群号或 group_openid：', currentGroupOpenid||currentGroup||'');
+  if(!target) return;
+  var reason='';
+  if(kind==='add'){
+    reason=prompt('封禁原因（可留空）：','')||'';
+  }
+  groupBanBusy=true;
+  groupBanMsg(kind==='add'?'正在加入黑名单…':'正在移出黑名单…',null);
+  try{
+    var r=await api('/api/group_ban',{method:'POST',body:JSON.stringify({action:kind,group:target,reason:reason,admin:adminLabel()})});
+    if(r&&r.ok){ groupBanMsg(r.message||'操作完成',true); }
+    else{ groupBanMsg((r&&r.error)||'操作失败',false); }
+    if(r&&r.groups) renderGroupBan(r.groups);
+  }catch(e){
+    groupBanMsg('请求异常：'+(e&&e.message?e.message:e),false);
+  }finally{
+    groupBanBusy=false;
+    await syncGroupBan();
   }
 }
 function collapseAllFwd(){ document.querySelectorAll('.fwd-msgs').forEach(function(e){e.classList.add('collapsed');}); }
@@ -4601,6 +5511,43 @@ function fmtSize(n){
   if(n>=1024) return Math.round(n/1024)+'KB';
   return n+'B';
 }
+// 语音渲染：优先 <audio controls>（后端 /api/voice/{id} 缓存的本地音频）；
+// 无缓存时回退"语音不可用/下载"占位，绝不裂图、绝不空白。
+function voiceHtml(v, opts){
+  v=v||{}; opts=opts||{};
+  var sec=v.duration||0;
+  if(sec>=1000) sec=Math.round(sec/1000);
+  var prefix=(opts.compact?'🔊 ':'🔊 [语音]');
+  var label=prefix+(sec?(' '+sec+'秒'):'');
+  var asr=v.asr;
+  if(asr) label+=' 「'+esc(asr)+'」';
+  var vid=v.voice_id||'';
+  var ext=String(v.ext||'').toLowerCase();
+  var playable=['wav','mp3','ogg','m4a','aac','opus','flac'].indexOf(ext)>=0;
+  var src=v.url||v.src||'';
+  if(vid && playable){
+    var url='/api/voice/'+encodeURIComponent(vid);
+    return '<span class="voice voice-item">'+esc(label)+
+      '<audio controls preload="none" src="'+esc(url)+'"></audio></span>';
+  }
+  // 未转码/未缓存：给原始下载链接（若是本地缓存接口则给出可用地址）
+  if(vid){
+    var durl='/api/voice/'+encodeURIComponent(vid);
+    return '<span class="voice voice-item">'+esc(label)+
+      '<span class="voice-bad">语音不可用（'.$(!playable?'格式为 '+esc(ext||'未知')+'，浏览器无法播放':'文件缺失')+')</span> '+
+      '<a class="vid-link" href="'+esc(durl)+'" download rel="noopener">⬇ 下载</a></span>';
+  }
+  if(src && /^https?:/.test(src)){
+    return '<span class="voice voice-item">'+esc(label)+
+      '<span class="voice-bad">语音不可用（未缓存）</span> '+
+      '<a class="vid-link" href="'+esc(downloadSrc(src, 'voice'))+'" rel="noopener">⬇ 下载</a></span>';
+  }
+  if(src){
+    return '<span class="voice voice-item">'+esc(label)+
+      '<audio controls preload="none" src="'+esc(src)+'"></audio></span>';
+  }
+  return '<span class="voice voice-item">'+esc(label)+'<span class="voice-bad">语音不可用</span></span>';
+}
 function videoPlaceholder(vs){
   var items=(vs||[]).map(function(v){
     var label='🎬 [视频]';
@@ -4629,9 +5576,10 @@ function renderForward(fwds){
         // 聊天记录里的图片必须可点击放大：带上 data-list/data-i + onclick，与消息区图片一致
         if(a.type==='图片') return '<span class="fwd-att">🖼️ '+esc(label)+' <img class="fwd-img" src="'+esc(a.url)+'" loading="lazy" onerror="imgFail(this)" data-fb="'+esc(a.url)+'" onclick="openLightbox(null,0,this)" style="cursor:zoom-in"></span>';
         if(a.type==='视频') return '<span class="fwd-att">🎬 '+esc(label)+' <a class="vid-link" href="'+esc(a.url)+'" target="_blank" rel="noopener">点击预览/下载</a></span>';
-        if(a.type==='语音') return '<span class="fwd-att">🔊 '+esc(label)+' <a class="vid-link" href="'+esc(a.url)+'" target="_blank" rel="noopener">点击试听/下载</a></span>';
+        if(a.type==='语音') return '<span class="fwd-att">'+voiceHtml(a,{compact:true})+'</span>';
         return '<span class="fwd-att">📎 '+esc(label)+' <a class="vid-link" href="'+esc(a.url)+'" target="_blank" rel="noopener">下载</a></span>';
       }
+      if(a.type==='语音') return '<span class="fwd-att">'+voiceHtml(a,{compact:true})+'</span>';
       return '<span class="fwd-att">📎 '+esc(label)+'</span>';
     }).join(' ');
     return '<div class="fwd-msg"><div class="fwd-head">'+(sender?'<span class="fwd-sender">'+esc(sender)+'</span>':'')+'<span class="fwd-idx">#'+(i+1)+'</span></div>'+
@@ -4702,7 +5650,7 @@ function renderQuoteBlock(m){
     attsHtml+='<span class="quote-chip">'+label+'</span>';
   });
   voices.forEach(function(v){
-    attsHtml+='<span class="quote-chip">🔊 [语音]</span>';
+    attsHtml+=voiceHtml(v,{compact:true});
   });
   files.forEach(function(f){
     var fname=String(f.filename||f.name||'文件');
@@ -4712,7 +5660,7 @@ function renderQuoteBlock(m){
     atts.forEach(function(a){
       var k=String(a.type||'');
       if(k==='image'||k==='图片'){ attsHtml+='<img class="quote-img" src="'+esc(imgSrc(a.url||''))+'" data-fb="'+esc(a.url||'')+'" loading="lazy" onerror="imgFail(this)" onclick="openLightbox(null,0,this)" style="cursor:zoom-in">'; }
-      else if(k==='voice'||k==='语音'){ attsHtml+='<span class="quote-chip">🔊 [语音]</span>'; }
+      else if(k==='voice'||k==='语音'){ attsHtml+=voiceHtml(a,{compact:true}); }
       else if(k==='video'||k==='视频'){ attsHtml+='<span class="quote-chip">🎬 [视频]</span>'; }
       else { attsHtml+='<span class="quote-chip">📎 [文件] '+esc(String(a.file||a.name||''))+'</span>'; }
     });
@@ -4784,11 +5732,14 @@ function cleanDisplayText(t){
   return out.join(' ');
 }
 function renderMsg(m){
-  // 统一渲染指纹：撤回状态/时间/操作者、提及、文本、媒体，任何一项变化都要重渲染
+  // 统一渲染指纹：撤回状态/时间/操作者、提及、文本、媒体（含语音缓存状态），任何一项变化都要重渲染
   try{ m.__rendered=true; }catch(e){}
-  renderedMessageSig[m.msg_id]=JSON.stringify([m.recalled, m.recalled_at||'', m.mentioned_openids||[], m.text||'', m.images||[]]);
-  const hasAtTag=String(m.text||'').indexOf('<@')>=0||String(m.text||'').indexOf('<qqbot-at-user')>=0;
-  const banner=m.is_bot&&m.mentioned_openids&&m.mentioned_openids.length&&!hasAtTag
+  renderedMessageSig[m.msg_id]=JSON.stringify([m.recalled, m.recalled_at||'', m.mentioned_openids||[], m.text||'', m.images||[], m.voices||[], m.type||'']);
+  const hasAtTag=String(m.text||'').indexOf('<@')>=0||String(m.text||'').indexOf('<qqbot-at-user')>=0
+    ||String(m.text||'').indexOf('[CQ:at')>=0||String(m.text||'').indexOf('@')>=0;
+  // 提及横幅：正文里没有 @ 标记时，用 mentions 兜底显示被 @ 的人；
+  // 群友只 @ 某人（正文空白）也要显示，不能整条空白。
+  const banner=(m.mentioned_openids&&m.mentioned_openids.length&&!hasAtTag)
     ?'<div class="at-preview">'+m.mentioned_openids.map(function(oid){return esc('@'+(openidNameMap[oid]||oid));}).join(' ')+'</div>':'';
   const local=(m.local_paths||[]);
   // 缩略图绑定点击事件：点击打开 Lightbox 预览原图；多图可切换
@@ -4814,15 +5765,7 @@ function renderMsg(m){
     // 按实际存在的媒体类型分别渲染：文字、语音、视频、文件、图片可以共存（多文件/图文消息不丢类型）
     let mediaHtml='';
     if(m.type==='voice' || (m.voices&&m.voices.length)){
-      const vs=(m.voices||[]).map(function(v){
-        var sec=v.duration;
-        if(sec>=1000) sec=Math.round(sec/1000);
-        var label='🔊 [语音]'+(sec?(' '+sec+'秒'):'');
-        var asr=v.asr;
-        if(asr){ label+=' 「'+asr+'」'; }
-        if(v && v.url){ label='<a class="vid-link" href="'+esc(v.url)+'" target="_blank" rel="noopener" title="点击播放/下载语音">'+label+' ▶</a>'; }
-        return '<span class="voice">'+label+'</span>';
-      }).join('');
+      const vs=(m.voices||[]).map(function(v){ return voiceHtml(v); }).join('');
       mediaHtml+=(vs||'<span class="voice">🔊 [语音]</span>');
     }
     if(m.type==='video' || (m.videos&&m.videos.length)){

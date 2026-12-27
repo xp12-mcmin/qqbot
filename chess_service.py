@@ -278,6 +278,100 @@ def _read_cloudflared_url(proc):
         pass
 
 
+# ==================== 公网入口检查 ====================
+_PUBLIC_PROBE = {"running": False, "reason": "", "retry_after": 0.0}
+_EXPLICIT_PROXY = (os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or "") if os.environ.get("QAI_CHESS_USE_PROXY") == "1" else ""
+
+
+def _probe_public_game(mode, origin, path, tunnel_kind="cloudflared", expected_path=None, max_time=15):
+    """核对源站，并由隧道再验证传输；失败只记录状态，不伪装成登录成功。"""
+    import aiohttp
+    import json
+
+    async def _probe():
+        timeout = aiohttp.ClientTimeout(total=max_time, connect=6, sock_read=4)
+        async with aiohttp.ClientSession(trust_env=False, timeout=timeout) as session:
+            if mode == "hosted":
+                # 某些免费边缘会阻止裸升级，但正常页面发起的浏览器升级可能仍可用，不能据此下发失效地址。
+                from urllib.parse import urlsplit, urlunsplit
+                parts = urlsplit(origin)
+                probe = urlunsplit(("wss", parts.netloc, path + "socket.io/", "EIO=4&transport=websocket", "")) + _new_token(12)
+                headers = {"Origin": parts.scheme + "://" + parts.netloc}
+                async with session.ws_connect(probe, headers=headers, heartbeat=None,
+                                              timeout=aiohttp.ClientWSTimeout(ws_receive=8)) as ws:
+                    return (await ws.receive(timeout=8)).data
+            async with session.get(origin + path + "?check=" + _new_token(12)) as resp:
+                body = await resp.text(errors="replace")
+                if resp.status != 200 or '/socket.io/' not in body or 'EIO=4' not in body:
+                    return f"网页返回 HTTP {resp.status}"
+                html_session = resp.url.raw_path.split("?")[0].rsplit("/chess/", 1)[-1]
+                if expected_path and html_session != expected_path:
+                    return "隧道未转发当前游戏路径"
+            if mode == "ws":
+                return ""
+            headers = ({"Origin": origin} if origin == f"http://127.0.0.1:{origin.rsplit(':', 1)[-1]}"
+                       else {"Origin": origin, "Referer": origin + path})
+            async with session.post(origin + path + "socket.io/?EIO=4&transport=polling", headers=headers) as resp:
+                text = await resp.text(errors="replace")
+                if resp.status != 200 or not text.startswith('0{'):
+                    return f"握手返回 HTTP {resp.status}"
+                sid = json.loads(text[1:])["sid"]
+            probe = origin + path + "socket.io/?EIO=4&transport=polling&sid=" + sid
+            try:
+                async with session.post(probe, data='40', headers=headers) as resp:
+                    if resp.status != 200 or (await resp.text()).strip() != 'ok':
+                        return f"会话响应 HTTP {resp.status}"
+            finally:
+                try:
+                    async with session.post(probe, data='1') as resp:
+                        await resp.read()
+                except (aiohttp.ClientError, asyncio.TimeoutError):
+                    pass
+        return ""
+
+    try:
+        return asyncio.run(_probe())
+    except Exception as e:
+        return type(e).__name__
+
+
+def _verify_public_access(gateway_port, expected_origin):
+    """等待新入口可达；过期或被替换的检查不得发布旧链接。"""
+    path = current_path()
+    key = path.split("/")[2] if path.startswith("/chess/") else ""
+    expected_path = path[len("/chess/"):].split("/", 1)[1] if key else ""
+    if not key:
+        _PUBLIC_PROBE["retry_after"] = 0
+        return None, "五子棋访问路径不存在"
+    origin = f"http://127.0.0.1:{int(gateway_port)}"
+    with _LOCK:
+        tunnel_kind = _STATE.get("tunnel_kind") or "cloudflared"
+    first_mode = "hosted" if tunnel_kind == "cloudflared" else "handshake"
+    reason = _probe_public_game("ws", origin, path, expected_path=expected_path)
+    if reason:
+        return None, f"公网入口检查未通过（{reason}）"
+    reason = _probe_public_game(first_mode, origin, path)
+    await_until = time.monotonic() + 35
+    while time.monotonic() < await_until and token_valid(key):
+        with _LOCK:
+            current = _STATE.get("tunnel_url") or ""
+            if _STATE.get("tunnel_error") or not current:
+                _PUBLIC_PROBE["retry_after"] = time.monotonic() + 6
+                return None, "隧道暂时不可用"
+            origin_host = current
+        reason = _probe_public_game("handshake", origin, path, expected_path=expected_path)
+        if not reason:
+            with _LOCK:
+                if origin_host == _STATE.get("tunnel_url") and token_valid(key):
+                    _STATE.update(tunnel_error="")
+                    _save_state()
+                    _log("✅ 公网入口已连通，静态页面与握手探测通过")
+                    return current, ""
+        time.sleep(0.9)
+    _PUBLIC_PROBE["retry_after"] = time.monotonic() + 12
+    return None, f"公网入口暂不可用（{reason or '握手超时'}）"
+
+
 # ==================== 状态 / 链接 ====================
 
 def service_state() -> dict:
@@ -395,6 +489,8 @@ async def _gw_proxy(request):
     _token = request.match_info.get("token", "")
     if not token_valid(_token):
         return _gw_404()
+    if request.path.endswith("/socket.io/"):
+        return _gw_ws(request)
     _port = service_target()
     if not _port:
         return _gw_404()
@@ -418,48 +514,67 @@ async def _gw_proxy(request):
 
 
 async def _gw_ws(request):
-    """WebSocket 反代：/chess/<token>/socket.io/ 透传到五子棋后端。"""
+    """按完整前缀转发 Socket.IO 的握手和 WebSocket，不把长轮询扇出到外层网关。"""
     if not token_valid(request.match_info.get("token", "")):
         return _gw_404()
     _port = service_target()
     if not _port:
         return _gw_404()
     import aiohttp
-    from aiohttp import web as _web
     _qs = request.query_string
     _url = f"http://127.0.0.1:{_port}/socket.io/" + (f"?{_qs}" if _qs else "")
-    _ws_srv = _web.WebSocketResponse()
-    await _ws_srv.prepare(request)
+    _headers = {k: v for k, v in request.headers.items()
+                if k.lower() not in _HOP_HEADERS and k.lower() not in ("host", "origin")}
+    # 保留真实 HTTPS 来源供浏览器 cookies / origin 校验；禁止外层改写压缩提升。
+    _headers["X-Forwarded-Proto"] = request.scheme
+    _headers["Origin"] = f"{request.scheme}://{request.host}"
+    _ws_proxy = request.headers.get("Upgrade", "").lower() == "websocket"
+    _timeout = 35 if request.method == "GET" else 10
+    _body = None if _ws_proxy else await request.read()
     try:
-        async with aiohttp.ClientSession() as _sess:
-            async with _sess.ws_connect(_url, timeout=aiohttp.ClientWSTimeout(ws_close=30)) as _up:
-                async def _pump_up():
-                    async for _msg in _up:
-                        if _msg.type == aiohttp.WSMsgType.TEXT:
-                            await _ws_srv.send_str(_msg.data)
-                        elif _msg.type == aiohttp.WSMsgType.BINARY:
-                            await _ws_srv.send_bytes(_msg.data)
-                        elif _msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED,
-                                           aiohttp.WSMsgType.ERROR):
-                            break
-                async def _pump_down():
-                    async for _msg in _ws_srv:
-                        if _msg.type == aiohttp.WSMsgType.TEXT:
-                            await _up.send_str(_msg.data)
-                        elif _msg.type == aiohttp.WSMsgType.BINARY:
-                            await _up.send_bytes(_msg.data)
-                        elif _msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED,
-                                           aiohttp.WSMsgType.ERROR):
-                            break
-                await asyncio.gather(_pump_up(), _pump_down(), return_exceptions=True)
+        # 先连上后端再接受浏览器升级；连不上时返回可诊断的 HTTP 502 而不是看似已连接的空 WS。
+        async with aiohttp.ClientSession(trust_env=False) as _sess:
+            if _ws_proxy:
+                async with _sess.ws_connect(_url, headers=_headers,
+                                           timeout=aiohttp.ClientWSTimeout(ws_receive=30)) as _up:
+                    from aiohttp import web as _web
+                    _ws_srv = _web.WebSocketResponse()
+                    await _ws_srv.prepare(request)
+                    async def _pump_up():
+                        try:
+                            async for _msg in _up:
+                                if _msg.type == aiohttp.WSMsgType.TEXT:
+                                    await _ws_srv.send_str(_msg.data)
+                                elif _msg.type == aiohttp.WSMsgType.BINARY:
+                                    await _ws_srv.send_bytes(_msg.data)
+                                else:
+                                    break
+                        finally:
+                            if not _ws_srv.closed:
+                                await _ws_srv.close()
+                    async def _pump_down():
+                        try:
+                            async for _msg in _ws_srv:
+                                if _msg.type == aiohttp.WSMsgType.TEXT:
+                                    await _up.send_str(_msg.data)
+                                elif _msg.type == aiohttp.WSMsgType.BINARY:
+                                    await _up.send_bytes(_msg.data)
+                                else:
+                                    break
+                        finally:
+                            if not _up.closed:
+                                await _up.close()
+                    await asyncio.gather(_pump_up(), _pump_down(), return_exceptions=True)
+                    return _ws_srv
+            else:
+                async with _sess.request(request.method, _url, data=_body, headers=_headers,
+                                         allow_redirects=False,
+                                         timeout=aiohttp.ClientTimeout(total=_timeout, connect=5)) as _up:
+                    _rb = await _up.read()
+                    return _gw_response(_up.status, _rb, dict(_up.headers))
     except Exception as _e:
         _log(f"⚠️ 网关 WebSocket 失败: {type(_e).__name__}: {_e}")
-    finally:
-        try:
-            await _ws_srv.close()
-        except Exception:
-            pass
-    return _ws_srv
+        return _gw_response(502, b"chess gateway error", {"Content-Type": "text/plain; charset=utf-8"})
 
 
 def _gw_404():
@@ -477,8 +592,8 @@ def _gw_response(status, body, headers):
 def _build_gateway():
     from aiohttp import web as _web
     _app = _web.Application()
-    _app.router.add_route("GET", "/chess/{token}/socket.io/", _gw_ws)
-    _app.router.add_route("GET", "/chess/{token}/socket.io/{tail:.*}", _gw_ws)
+    _app.router.add_route("*", "/chess/{token}/socket.io/", _gw_ws)
+    _app.router.add_route("*", "/chess/{token}/socket.io/{tail:.*}", _gw_ws)
     _app.router.add_route("*", "/chess/{token}/", _gw_proxy)
     _app.router.add_route("*", "/chess/{token}/{tail:.*}", _gw_proxy)
     return _app
@@ -526,9 +641,15 @@ async def start_service() -> dict:
         await _start_gateway(_gw_port)
     except Exception as _e:
         _log(f"❌ 网关启动失败: {type(_e).__name__}: {_e}")
-        await stop_service()
+        await _submit(stop_service(), 30)
         return {"ok": False, "message": f"五子棋网关启动失败: {_e}", "state": service_state()}
     _tun_ok, _tun_msg = await _loop.run_in_executor(None, _spawn_tunnel, _gw_port)
+    if not _tun_ok:
+        old_pid = service_state().get("tunnel_pid")
+        if old_pid:
+            await _loop.run_in_executor(None, _kill_tree, old_pid)
+        all_public = await _loop.run_in_executor(None, _spawn_cloudflared, _gw_port)
+        _tun_ok, _tun_msg = all_public
     _urls = access_urls()
     _msg = "五子棋服务已开启"
     if not _tun_ok:
@@ -560,7 +681,8 @@ def _spawn_chess() -> dict:
                        "token": _token, "path": _path,
                        "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                        "tunnel_pid": None, "tunnel_url": "", "tunnel_started_by_us": False,
-                       "tunnel_error": "", "last_error": ""})
+                       "tunnel_error": "", "tunnel_kind": "", "last_error": ""})
+    _PUBLIC_PROBE.update(reason="", retry_after=0)
     _save_state()
     for _ in range(40):   # 最多 20s
         if _proc.poll() is not None:
@@ -592,13 +714,48 @@ def _spawn_tunnel(gateway_port: int):
     return False, f"localhost.run: {_lhr_err}；cloudflared: {_msg2}"
 
 
+def _require_tunnel_ready(gateway_port, url):
+    """在创建隧道的后台线程中完成探测，避免阻塞主程序事件循环。"""
+    with _LOCK:
+        if _PROCS.get("tunnel") is None:
+            return _PUBLIC_PROBE.get("kind") in ("cloudflared", "localhost.run"), _PUBLIC_PROBE.get("reason") or "隧道暂不可用"
+        _PUBLIC_PROBE.update(kind=_STATE.get("tunnel_kind"), running=True, reason="", retry_after=0)
+    ready, msg = _verify_public_access(gateway_port, url)
+    with _LOCK:
+        _PUBLIC_PROBE.update(running=False, reason=msg or _PUBLIC_PROBE.get("reason"))
+    if msg:
+        _log("⚠️ 公网入口尚未就绪: " + msg)
+    return ready is not None, "" if ready is not None else msg or "隧道不健康"
+
+
+def chess_panel_snapshot() -> dict:
+    """Copied by the control UI; reads the current gateway's state, not a made-up address."""
+    state=service_state(); urls=access_urls()
+    if _GATEWAY.get("port") is None:
+        urls["lan"]=""
+    running=bool(state.get("running"))
+    tunnel=_PROCS.get("tunnel")
+    alive=bool(tunnel is not None and tunnel.poll() is None)
+    url=urls.get("tunnel","") if alive and urls.get("tunnel") else ""
+    reason=str(_PUBLIC_PROBE.get("reason") or _STATE.get("tunnel_error") or "")
+    if _PUBLIC_PROBE.get("running"):
+        reason="公网入口正在连接，请稍后再试"
+    if not url:
+        reason=reason or ("公网入口尚未连接" if running else "")
+    return {"running":running,"pid":state.get("pid"),"port":state.get("port"),"gateway_port":state.get("gateway_port"),
+            "path":state.get("path") or "", "started_at":state.get("started_at") or "", "lan_url":urls.get("lan") or "",
+            "tunnel_url":url, "tunnel_kind":state.get("tunnel_kind") or "", "tunnel_error":reason,
+            "logs":list(state.get("logs") or [])[-12:],"last_error":state.get("last_error") or "",
+            "note":"公网链路可能需要数秒；若提示连接失败，请稍后重试或关闭后再开启。"}
+
+
 def _spawn_localhost_run(gateway_port: int):
     """localhost.run：`ssh -R 80:127.0.0.1:<网关端口> nokey@localhost.run`。
     必须用 127.0.0.1（localhost 可能解析到 IPv6 导致 502）；只穿透五子棋网关。"""
     _ssh = shutil.which("ssh")
     if not _ssh:
         with _LOCK:
-            _STATE["tunnel_error"] = "未安装 ssh（localhost.run 需要 OpenSSH 客户端）"
+            _STATE.update(tunnel_error="未安装 ssh（localhost.run 需要 OpenSSH 客户端）", tunnel_kind="")
         return False, "未安装 ssh"
     _target = f"127.0.0.1:{int(gateway_port)}"
     _log(f"🌐 启动 localhost.run 穿透 → {_target}（仅五子棋网关）")
@@ -620,7 +777,7 @@ def _spawn_localhost_run(gateway_port: int):
             creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0))
     except Exception as e:
         with _LOCK:
-            _STATE["tunnel_error"] = f"localhost.run {type(e).__name__}: {e}"
+            _STATE.update(tunnel_error=f"localhost.run {type(e).__name__}: {e}", tunnel_pid=None, tunnel_kind="")
         return False, f"{type(e).__name__}: {e}"
     with _LOCK:
         _PROCS["tunnel"] = _proc
@@ -629,11 +786,14 @@ def _spawn_localhost_run(gateway_port: int):
         _STATE["tunnel_kind"] = "localhost.run"
         _STATE["tunnel_url"] = ""
     _save_state()
-    threading.Thread(target=_read_localhost_run_url, args=(_proc,), daemon=True).start()
+    threading.Thread(target=_read_tunnel_url, args=(_proc,), daemon=True).start()
     for _ in range(90):   # 最多 45s（SSH 握手 + 域名分配）
         with _LOCK:
-            if _STATE.get("tunnel_url"):
-                return True, _STATE["tunnel_url"]
+            url = _STATE.get("tunnel_url")
+        if url:
+            if _PUBLIC_PROBE["running"]:
+                return True, ""
+            return _require_tunnel_ready(gateway_port, url)
         if _proc.poll() is not None:
             break
         time.sleep(0.5)
@@ -641,13 +801,15 @@ def _spawn_localhost_run(gateway_port: int):
         _kill_tree(_proc.pid)
         with _LOCK:
             _PROCS["tunnel"] = None
-            _STATE.update({"tunnel_pid": None, "tunnel_started_by_us": False, "tunnel_kind": ""})
+            _STATE.update({"tunnel_pid": None, "tunnel_started_by_us": False, "tunnel_kind": "", "tunnel_url": ""})
         _save_state()
         with _LOCK:
             _STATE["tunnel_error"] = "localhost.run 连接退出（网络不通或被拒绝）"
         return False, "localhost.run 连接退出"
     with _LOCK:
-        _STATE["tunnel_error"] = "localhost.run 未在超时内返回地址"
+        _PROCS["tunnel"] = None
+        _STATE.update(tunnel_error="localhost.run 未在超时内返回地址", tunnel_pid=None,
+                      tunnel_started_by_us=False, tunnel_kind="", tunnel_url="")
     return False, "localhost.run 未在超时内返回地址"
 
 
@@ -668,7 +830,7 @@ def _spawn_cloudflared(gateway_port: int):
             creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0))
     except Exception as e:
         with _LOCK:
-            _STATE["tunnel_error"] = f"{type(e).__name__}: {e}"
+            _STATE.update(tunnel_error=f"{type(e).__name__}: {e}", tunnel_pid=None, tunnel_kind="")
         return False, f"{type(e).__name__}: {e}"
     with _LOCK:
         _PROCS["tunnel"] = _proc
@@ -677,11 +839,14 @@ def _spawn_cloudflared(gateway_port: int):
         _STATE["tunnel_kind"] = "cloudflared"
         _STATE["tunnel_url"] = ""
     _save_state()
-    threading.Thread(target=_read_cloudflared_url, args=(_proc,), daemon=True).start()
+    threading.Thread(target=_read_tunnel_url, args=(_proc,), daemon=True).start()
     for _ in range(44):   # 最多 22s
         with _LOCK:
-            if _STATE.get("tunnel_url"):
-                return True, _STATE["tunnel_url"]
+            url = _STATE.get("tunnel_url")
+        if url:
+            if _PUBLIC_PROBE["running"]:
+                return True, ""
+            return _require_tunnel_ready(gateway_port, url)
         if _proc.poll() is not None:
             break
         time.sleep(0.5)
@@ -710,6 +875,7 @@ async def stop_service() -> dict:
         _log(f"🧹 已结束 Quick Tunnel pid={_tun_pid}")
     elif _tun_pid:
         _log(f"ℹ️ Quick Tunnel pid={_tun_pid} 非本次拉起，保留")
+    _PUBLIC_PROBE.update(running=False, reason="", retry_after=0)
     with _LOCK:
         _PROCS["chess"] = None
         _PROCS["tunnel"] = None
@@ -717,6 +883,7 @@ async def stop_service() -> dict:
                        "token": "", "path": "", "tunnel_pid": None, "tunnel_url": "",
                        "tunnel_started_by_us": False, "started_at": "", "last_error": "",
                        "tunnel_error": ""})
+    _PUBLIC_PROBE.update(running=False, reason="", retry_after=0)
     _save_state()
     _log("✅ 已关闭，旧 token 立即失效")
     return {"ok": True, "message": "五子棋服务已关闭，旧链接已失效", "state": service_state()}
@@ -737,6 +904,7 @@ def cleanup_on_startup() -> dict:
                        "token": "", "path": "", "tunnel_pid": None, "tunnel_url": "",
                        "tunnel_started_by_us": False, "started_at": "", "last_error": "",
                        "tunnel_error": ""})
+    _PUBLIC_PROBE.update(running=False, reason="", retry_after=0)
     _save_state()
     _log(f"🧹 启动清理：{('、'.join(_killed) if _killed else '无残留')}"
          f"{('，额外' + str(_extra) + '个') if _extra else ''}")

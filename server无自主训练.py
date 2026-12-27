@@ -974,7 +974,7 @@ HTML_PAGE = '''
 <head>
     <meta charset="UTF-8">
     <title>🎯 联机五子棋</title>
-    <script src="https://cdn.socket.io/4.7.2/socket.io.min.js"></script>
+    <script src="https://cdn.socket.io/4.8.3/socket.io.min.js"></script>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
         body { font-family: 'Segoe UI', sans-serif; background: #1a1a2e; min-height: 100vh; display: flex; justify-content: center; align-items: center; color: #fff; }
@@ -1211,7 +1211,32 @@ HTML_PAGE = '''
 </div>
 
 <script>
-const socket = io();
+const socket = io({
+    path: new URL('socket.io', window.location.href).pathname
+});
+const authReplyTimeout = 15000;
+let authReplyTimer = null;
+
+function stopAuthWait() {
+    clearTimeout(authReplyTimer);
+    authTimerStop();
+}
+
+function authTimerStop() {
+    authReplyTimer = null;
+    loginBtn.disabled = false;
+}
+
+function showLoginError(message) {
+    loginError.textContent = message;
+    loginError.style.color = '#ff6b6b';
+}
+
+function handleSocketOffline() {
+    if (loginOverlay.classList.contains('hidden')) return;
+    showLoginError('连接已断开，请检查网络后刷新页面或稍候重试');
+    authTimerStop();
+}
 
 const state = {
     username: '',
@@ -1330,7 +1355,7 @@ toggleAuthLink.onclick = () => {
         confirmPasswordGroup.classList.remove('hidden');
         passwordInput.placeholder = '密码...';
     }
-    loginError.textContent = '';
+    showLoginError('');
 };
 
 loginBtn.onclick = () => {
@@ -1351,12 +1376,24 @@ loginBtn.onclick = () => {
         return;
     }
     
+    if (!socket.connected) {
+        showLoginError('尚未连接到服务器，请稍候重试或刷新页面');
+        return;
+    }
+    stopAuthWait();
+    authReplyTimer = setTimeout(() => {
+        showLoginError('服务器未响应，请检查网络后重试或刷新页面');
+        authTimerStop();
+    }, authReplyTimeout);
+    loginBtn.disabled = true;
     if (isLoginMode) {
         socket.emit('login', { username, password });
     } else {
         socket.emit('register', { username, password });
     }
-    loginError.textContent = '⏳ 处理中...';
+    const label = isLoginMode ? '登录' : '注册';
+    loginError.textContent = '⏳ ' + label + '处理中...';
+    loginError.style.color = '#ff6b6b';
 };
 
 usernameInput.onkeydown = (e) => { if (e.key === 'Enter') loginBtn.click(); };
@@ -1364,6 +1401,8 @@ passwordInput.onkeydown = (e) => { if (e.key === 'Enter') loginBtn.click(); };
 confirmPasswordInput.onkeydown = (e) => { if (e.key === 'Enter') loginBtn.click(); };
 
 socket.on('login_success', (data) => {
+    stopAuthWait();
+    showLoginError('');
     loginOverlay.classList.add('hidden');
     state.username = data.username;
     state.isAdmin = data.is_admin || false;
@@ -1384,6 +1423,7 @@ socket.on('login_success', (data) => {
 });
 
 socket.on('register_success', (data) => {
+    stopAuthWait();
     loginError.textContent = '';
     isLoginMode = true;
     loginTitle.textContent = '🎯 联机五子棋';
@@ -1402,8 +1442,18 @@ socket.on('register_success', (data) => {
 });
 
 socket.on('login_fail', (msg) => {
-    loginError.textContent = msg;
+    showLoginError(msg);
+    authTimerStop();
 });
+
+socket.on('connect', () => {
+    if (!loginOverlay.classList.contains('hidden') && loginError.textContent.startsWith('连接')) {
+        showLoginError('');
+    }
+});
+
+socket.on('disconnect', handleSocketOffline);
+socket.on('connect_error', handleSocketOffline);
 
 socket.on('user_info', (data) => {
     state.isMuted = data.is_muted || false;
@@ -1994,6 +2044,7 @@ chatInput.onkeydown = (e) => { if (e.key === 'Enter') sendBtn.click(); };
 // ========== 广播功能 ==========
 broadcastBtn.onclick = () => {
     if (!state.isAdmin) {
+        broadcastInput.value = '';
         addChat('系统', '❌ 权限不足，仅管理员可发送广播');
         return;
     }
@@ -2008,7 +2059,6 @@ broadcastBtn.onclick = () => {
     }
     socket.emit('chat', `/broadcast ${msg}`);
     broadcastInput.value = '';
-    addChat('系统', '✅ 广播已发送');
 };
 
 broadcastInput.onkeydown = (e) => {
@@ -3173,4 +3223,6 @@ if __name__ == '__main__':
     ║   ✅ 防DoS攻击 (限制大小/长度)           ║
     ╚══════════════════════════════════════════╝
     """)
-    socketio.run(app, host='0.0.0.0', port=5000, debug=False, allow_unsafe_werkzeug=True)
+    _host = os.environ.get('QAI_CHESS_HOST', '0.0.0.0')
+    _port = int(os.environ.get('QAI_CHESS_PORT', '5000'))
+    socketio.run(app, host=_host, port=_port, debug=False, allow_unsafe_werkzeug=True)

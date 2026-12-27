@@ -1032,6 +1032,7 @@ from help_image import HelpImageGenerator
 from video_parser import VideoParser
 from spammer import SimpleSpammer
 from spammer_manager import SpamCommandManager
+import group_ban
 
 init()
 import atexit
@@ -9142,6 +9143,23 @@ class MessageHandler:
     async def handle_message(self, data: Dict) -> Optional[Dict]:
         try:
             # ============================================================
+            # 【群黑名单·最高优先级】必须先于防刷屏/表情清洗执行：
+            # 黑名单群不得触发禁言、警告、撤回等任何副作用，必须完全静默。
+            # ============================================================
+            try:
+                _gb0_openid = str(data.get("_official_group_openid") or data.get("group_openid") or "")
+                _gb0_gid = str(data.get("group_id") or "")
+                if (_gb0_gid or _gb0_openid) and group_ban.is_group_banned(
+                        group_openid=_gb0_openid, group_id=_gb0_gid):
+                    print(f"[群黑名单] 🚫 群 {_gb0_openid or _gb0_gid} 在黑名单中，消息完全静默（先于防刷屏）")
+                    group_ban.log_event_sync("silent_drop", _gb0_openid or _gb0_gid, "", "handle_message 前置")
+                    if _gb0_openid and _gb0_gid:
+                        group_ban.remember_identity(_gb0_openid, _gb0_gid)
+                    return None
+            except Exception as _e_gb0:
+                print(f"[群黑名单] ⚠️ 前置检查异常（本条放行）: {type(_e_gb0).__name__}: {_e_gb0}")
+
+            # ============================================================
             # 【最高优先级拦截网】必须在任何下载/审核/AI 之前
             #   ① 表情标签预清洗：<faceType=...> 等 → [表情]，纯表情直接丢弃
             #   ② @ 高频刷屏：同一用户 5s 内 >3 条 @ → 静默丢弃 + 短时禁言
@@ -9199,6 +9217,21 @@ class MessageHandler:
             
             post_type = data.get("post_type", "")
             
+            # ===== 群级永久黑名单二次校验 =====
+            # 前置检查已命中即 return；这里保留为兜底（覆盖前置检查异常后又加载到黑名单的极端情况）。
+            # 只看「群」维度；不影响用户黑名单与其他正常群。
+            try:
+                _gb_openid = str(data.get("_official_group_openid") or data.get("group_openid") or "")
+                _gb_gid = str(data.get("group_id") or "")
+                if (_gb_gid or _gb_openid) and group_ban.is_group_banned(group_openid=_gb_openid, group_id=_gb_gid):
+                    print(f"[群黑名单] 🚫 群 {_gb_openid or _gb_gid} 在黑名单中，消息/事件静默丢弃")
+                    group_ban.log_event_sync("silent_drop", _gb_openid or _gb_gid, "", "命中群黑名单")
+                    if _gb_openid and _gb_gid:
+                        group_ban.remember_identity(_gb_openid, _gb_gid)
+                    return None
+            except Exception as _e_gb:
+                print(f"[群黑名单] ⚠️ 检查异常（本条放行）: {type(_e_gb).__name__}: {_e_gb}")
+
             # ===== 保留原始事件上下文：缓存 群号 → group_openid（官方发送时用） =====
             _gopen = data.get("_official_group_openid")
             if _gopen and data.get("group_id"):
@@ -9872,6 +9905,78 @@ class MessageHandler:
             print(f"[指令前缀] 已兼容: / → !，处理后: {text[:30]}")
 
         text_lower = text.strip().lower()
+
+        # ============================================================
+        # 🆕 群级永久黑名单 ban-g（仅 DEFAULT_ADMINS，私聊/群聊均可）
+        # 直接写 banned_groups.json，不查群成员、不依赖 WebSocket，绝不因未连接失败
+        # ============================================================
+        if text_lower.startswith(("!ban-g", "！ban-g", "!bang", "！bang")):
+            if str(user_id) not in DEFAULT_ADMINS:
+                print(f"[群黑名单] 🚫 权限不足: user={user_id} 尝试使用 ban-g")
+                return self._create_reply(message_type, user_id, group_id,
+                    "❌ 权限不足：仅超级管理员可使用群黑名单指令")
+            _bg_parts = text.split()
+            _bg_arg = _bg_parts[1].strip() if len(_bg_parts) >= 2 else ""
+            if _bg_arg in ("列表", "status", "状态"):
+                _rows = group_ban.list_banned_sync()
+                if not _rows:
+                    return self._create_reply(message_type, user_id, group_id, "📭 群黑名单为空")
+                _lines = [f"🚫 群黑名单（共 {len(_rows)} 个）:"]
+                for _i, _r in enumerate(_rows, 1):
+                    _lines.append(f"  {_i}. {_r.get('key')}"
+                                  f"{(' / 群号 ' + str(_r.get('raw_group_id'))) if _r.get('raw_group_id') else ''}"
+                                  f" [{_r.get('protocol') or '-'}] {_r.get('reason') or '无原因'}"
+                                  f"（{_r.get('added_at') or ''} by {_r.get('operator') or '-'}）")
+                return self._create_reply(message_type, user_id, group_id, "\n".join(_lines))
+            if not _bg_arg:
+                return self._create_reply(message_type, user_id, group_id,
+                    "📝 用法:\n"
+                    "  /ban-g <群号或group_openid> [原因]   加入群级永久黑名单\n"
+                    "  /unban-gb <群号或group_openid>      移出群级永久黑名单\n"
+                    "  /ban-g 列表                          查看群黑名单")
+            _bg_reason = " ".join(_bg_parts[2:]).strip() or f"管理员 {user_id} 手动拉黑"
+            # 反查映射：只用内存映射表（零网络请求，WebSocket 未连接也能用）
+            _bg_resolved = ""
+            try:
+                if _bg_arg.isdigit():
+                    import official_bot_adapter as _oba_bg
+                    _bg_resolved = (_oba_bg.group_id_map.get(_bg_arg)
+                                    or _oba_bg.group_id_map.get(str(int(_bg_arg))) or "")
+                    if not _bg_resolved:
+                        _bg_resolved = (getattr(self, "_official_group_openid_cache", {}) or {}).get(_bg_arg, "")
+                else:
+                    _bg_resolved = _bg_arg
+            except Exception as _e_bg_map:
+                print(f"[群黑名单] ⚠️ 映射反查失败（按原值存）: {type(_e_bg_map).__name__}: {_e_bg_map}")
+            _bg_protocol = "official" if (_bg_resolved or not _bg_arg.isdigit()) else "onebot"
+            try:
+                _bg_r = await group_ban.ban_group(
+                    _bg_arg, reason=_bg_reason, operator=str(user_id),
+                    protocol=_bg_protocol,
+                    resolved_openid=_bg_resolved if not _bg_arg.isdigit() else "",
+                    raw_group_id=_bg_arg if _bg_arg.isdigit() else "")
+                return self._create_reply(message_type, user_id, group_id,
+                    _bg_r.get("message") or "❌ 操作失败")
+            except Exception as _e_bg_add:
+                print(f"[群黑名单] ❌ ban-g 失败: {type(_e_bg_add).__name__}: {_e_bg_add}")
+                return self._create_reply(message_type, user_id, group_id,
+                    f"❌ 加入群黑名单失败: {type(_e_bg_add).__name__}: {_e_bg_add}")
+
+        if text_lower.startswith(("!unban-gb", "！unban-gb", "!unbangb", "！unbangb")):
+            if str(user_id) not in DEFAULT_ADMINS:
+                return self._create_reply(message_type, user_id, group_id,
+                    "❌ 权限不足：仅超级管理员可使用群黑名单指令")
+            _ug_parts = text.split()
+            if len(_ug_parts) < 2 or not _ug_parts[1].strip():
+                return self._create_reply(message_type, user_id, group_id,
+                    "📝 用法: /unban-gb <群号或group_openid>（移出群级永久黑名单）")
+            try:
+                _ug_r = await group_ban.unban_group(_ug_parts[1].strip(), operator=str(user_id))
+                return self._create_reply(message_type, user_id, group_id, _ug_r.get("message") or "❌ 操作失败")
+            except Exception as _e_bg_del:
+                print(f"[群黑名单] ❌ unban-gb 失败: {type(_e_bg_del).__name__}: {_e_bg_del}")
+                return self._create_reply(message_type, user_id, group_id,
+                    f"❌ 移出群黑名单失败: {type(_e_bg_del).__name__}: {_e_bg_del}")
 
         # ============================================================
         # 🆕 B站视频搜索 - 数字选择拦截（1-10）放在最前
@@ -17302,6 +17407,22 @@ async def handle_notice_event(websocket, handler, data):
     elif notice_type == "group_ban":
         await handler.mute_detector.process_event(data)
 
+async def _onebot_leave_if_possible(handler, group_id):
+    """OneBot 群黑名单命中时的自动退群（能力可用才做，失败静默）。"""
+    try:
+        _ws = getattr(handler, "websocket", None)
+        if not _ws or not str(group_id).isdigit():
+            return
+        await _ws.send(json.dumps({
+            "action": "set_group_leave",
+            "params": {"group_id": int(str(group_id)), "is_dismiss": False},
+        }))
+        print(f"[群黑名单] 👢 OneBot 已请求自动退群: {group_id}")
+        group_ban.log_event_sync("onebot_auto_leave", str(group_id), "", "黑名单自动退群")
+    except Exception as _e:
+        print(f"[群黑名单] ⚠️ OneBot 自动退群失败（改为静默拒绝服务）: {type(_e).__name__}: {_e}")
+
+
 async def send_group_message(websocket, group_id, message):
     msg = {
         "action": "send_msg",
@@ -20059,6 +20180,12 @@ def convert_official_to_onebot(data, openid_map=None, save_map_callback=None):
                 "_official_msg_id": msg_id,
                 "_avatar": str(author.get("avatar") or author.get("user_avatar") or author.get("member_avatar") or ""),
                 "_attachment_image_urls": _att_urls,
+                # @ 消息（GROUP_AT_MESSAGE_CREATE）也必须带上 mentions/attachments，
+                # 否则网页中控台拿不到别人的 @ 目标与语音/图片附件，显示会缺 @ 或丢媒体。
+                "_official_mentions": _at_mentions if isinstance(_at_mentions, list) else [],
+                "_attachments": d.get("attachments") or [],
+                "_message_type": d.get("message_type") or 0,
+                "_msg_elements": d.get("msg_elements") or [],
                 "_official_msg_type": "group"
             }
             if local_image_paths:
@@ -20747,9 +20874,46 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                                 if os.environ.get("BOT_DEBUG_ORIG_AUTHOR") == "1":
                                     print(f"[源头截胡] ⚠️ 提取原始author失败: {_e_orig}")
                         if op == 0:
-                            # ===== 官方模式入群审批事件监听（不转换消息，直接审批） =====
+                            # ===== 群级永久黑名单（官方 API）：命中即静默丢弃 =====
+                            # 官方无主动退群接口 → 不尝试自动退群，只静默拒绝服务。
                             _evt_type = data.get("t", "")
-                            if _evt_type in ("GROUP_JOIN_REQUEST", "GROUP_ADD_ROBOT", "GROUP_JOIN_APPROVE"):
+                            try:
+                                _gb = data.get("d", {}) or {}
+                                _gb_goid = str(_gb.get("group_openid") or _gb.get("group_id") or "")
+                                if _gb_goid and group_ban.is_group_banned(group_openid=_gb_goid, group_id=openid_to_int(_gb_goid)):
+                                    print(f"[群黑名单] 🚫 官方群 {_gb_goid} 在黑名单中，事件 {_evt_type} 静默丢弃")
+                                    group_ban.log_event_sync("official_silent_drop", _gb_goid, "", f"event={_evt_type}")
+                                    continue
+                            except Exception as _e_gb_src:
+                                print(f"[群黑名单] ⚠️ 官方事件检查异常（本条放行）: {type(_e_gb_src).__name__}: {_e_gb_src}")
+                            # ===== 官方 GROUP_DEL_ROBOT：记录被踢事件（谁踢的可记录则记） =====
+                            if _evt_type == "GROUP_DEL_ROBOT":
+                                try:
+                                    _d_del = data.get("d", {}) or {}
+                                    _goid_del = str(_d_del.get("group_openid") or _d_del.get("group_id") or "")
+                                    _op_del = str(_d_del.get("op_member_openid") or "")
+                                    print(f"[适配器] 👋 机器人被移出群聊: group={_goid_del} operator={_op_del or '-'}")
+                                    group_ban.log_event_sync("group_del_robot", _goid_del, _op_del, "机器人退出群聊/被踢")
+                                except Exception as _e_del:
+                                    print(f"[适配器] ⚠️ GROUP_DEL_ROBOT 记录异常: {_e_del}")
+                                continue
+                            # ===== 官方 GROUP_ADD_ROBOT：被拉回群时，若群在黑名单 → 静默不欢迎 =====
+                            if _evt_type == "GROUP_ADD_ROBOT":
+                                try:
+                                    _d_add = data.get("d", {}) or {}
+                                    _goid_add = str(_d_add.get("group_openid") or _d_add.get("group_id") or "")
+                                    _op_add = str(_d_add.get("op_member_openid") or "")
+                                    print(f"[适配器] 🤖 机器人被拉入群聊: group={_goid_add} operator={_op_add or '-'}")
+                                    group_ban.log_event_sync("group_add_robot", _goid_add, _op_add, "机器人加入群聊")
+                                    if _goid_add and group_ban.is_group_banned(group_openid=_goid_add, group_id=openid_to_int(_goid_add)):
+                                        print(f"[群黑名单] 🚫 群 {_goid_add} 在黑名单中：静默不欢迎、不提供服务（官方无主动退群接口）")
+                                        group_ban.log_event_sync("welcome_suppressed", _goid_add, _op_add, "群黑名单命中")
+                                        continue
+                                except Exception as _e_add:
+                                    print(f"[适配器] ⚠️ GROUP_ADD_ROBOT 处理异常: {_e_add}")
+                                continue
+                            # ===== 官方模式入群审批事件监听（不转换消息，直接审批） =====
+                            if _evt_type in ("GROUP_JOIN_REQUEST", "GROUP_JOIN_APPROVE"):
                                 try:
                                     _d = data.get("d", {}) or {}
                                     _goid = _d.get("group_openid", "") or _d.get("group_id", "")
@@ -20881,6 +21045,18 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                             # ===== 转换消息时传入映射表 =====
                             onebot = convert_official_to_onebot(data, openid_map, save_map)
                             if onebot:
+                                # ===== 群级永久黑名单（官方 API）：命中即在入库前静默丢弃 =====
+                                # 不推送中控台、不进 AI、不执行指令、不记防撤回。
+                                try:
+                                    _gb_m_goid = str(onebot.get("_official_group_openid") or onebot.get("group_openid") or "")
+                                    _gb_m_gid = str(onebot.get("group_id") or "")
+                                    if (_gb_m_goid or _gb_m_gid) and group_ban.is_group_banned(
+                                            group_openid=_gb_m_goid, group_id=_gb_m_gid):
+                                        print(f"[群黑名单] 🚫 官方群 {_gb_m_goid or _gb_m_gid} 黑名单命中，消息静默丢弃（不推送/不进AI）")
+                                        group_ban.log_event_sync("official_silent_drop", _gb_m_goid or _gb_m_gid, "", "群消息")
+                                        continue
+                                except Exception as _e_gb_msg:
+                                    print(f"[群黑名单] ⚠️ 官方消息检查异常（本条放行）: {type(_e_gb_msg).__name__}: {_e_gb_msg}")
                                 # ===== 网页中控台【实时】推送：消息一到就立刻进网页缓存，绝不等待后续
                                 # 指令/AI/B站下载/AG 等耗时处理（否则网页要等 10 多秒才显示，实时性差）。
                                 # 纯粹是 Web 显示优化，不参与任何收发/审核逻辑，失败静默。=====
@@ -21265,6 +21441,19 @@ async def run_bot(port=8765):
                             if _ob_guard is not None:
                                 _ob_guard.note_rx()
                             data = json.loads(raw_data)
+
+                            # ===== 群级永久黑名单（OneBot）：命中即静默丢弃 =====
+                            try:
+                                _gb_gid = str(data.get("group_id") or "")
+                                if _gb_gid and data.get("post_type") in ("message", "notice", "request") \
+                                        and group_ban.is_group_banned(group_id=_gb_gid):
+                                    print(f"[群黑名单] 🚫 OneBot 群 {_gb_gid} 黑名单命中，静默丢弃（event={data.get('post_type')}）")
+                                    group_ban.log_event_sync("onebot_silent_drop", _gb_gid, "", f"event={data.get('post_type')}")
+                                    # OneBot 若支持退群则后台自动退群；不支持/失败 → 静默拒绝服务
+                                    asyncio.create_task(_onebot_leave_if_possible(handler, _gb_gid))
+                                    continue
+                            except Exception as _e_gb_ob:
+                                print(f"[群黑名单] ⚠️ OneBot 检查异常（本条放行）: {type(_e_gb_ob).__name__}: {_e_gb_ob}")
 
                             if "echo" in data:
                                 echo = data.get("echo")
