@@ -2486,22 +2486,42 @@ def _read_last_send_error() -> str:
 
 
 def _run_coro(coro, timeout=15):
-    if _loop is None or _loop.is_closed():
-        return False, "主事件循环不可用", {}
+    # 事件循环未注册或已关闭（例如主程序重启后中控台先行恢复、主循环尚未就绪）：
+    # 回退到独立线程跑新循环 —— 官方 HTTP 撤回不依赖主事件循环的共享状态，
+    # 这样"重启后点撤回没任何提示"的问题在本地也能发出真实请求并返回真实错误。
+    if _loop is not None and not _loop.is_closed():
+        try:
+            fut = asyncio.run_coroutine_threadsafe(coro, _loop)
+            return fut.result(timeout=timeout), "", {}
+        except asyncio.TimeoutError:
+            # 协程可能仍在后台运行并最终发送成功 → 标记 timed_out，由调用方确认是否已发出
+            return False, "撤回/发送超时", {"timed_out": True}
+        except (ConnectionAbortedError, ConnectionResetError) as _ce:
+            # 客户端断连：不刷 Traceback，静默返回
+            return False, f"客户端断连({type(_ce).__name__})", {}
+        except Exception as e:
+            # WinError 10053（客户端重置连接）在 Windows 上是 ConnectionAbortedError 子类；这里兜底
+            if "10053" in str(e) or "10054" in str(e):
+                return False, f"客户端断连({type(e).__name__})", {}
+            return False, f"调度异常: {type(e).__name__}: {e}", {}
+    # 主循环不可用 → 本线程新建循环直接跑（独立循环，不影响主程序）
     try:
-        fut = asyncio.run_coroutine_threadsafe(coro, _loop)
-        return fut.result(timeout=timeout), "", {}
-    except asyncio.TimeoutError:
-        # 协程可能仍在后台运行并最终发送成功 → 标记 timed_out，由调用方确认是否已发出
-        return False, "发送超时", {"timed_out": True}
-    except (ConnectionAbortedError, ConnectionResetError) as _ce:
-        # 客户端断连：不刷 Traceback，静默返回
-        return False, f"客户端断连({type(_ce).__name__})", {}
-    except Exception as e:
-        # WinError 10053（客户端重置连接）在 Windows 上是 ConnectionAbortedError 子类；这里兜底
-        if "10053" in str(e) or "10054" in str(e):
-            return False, f"客户端断连({type(e).__name__})", {}
-        return False, f"调度异常: {type(e).__name__}: {e}", {}
+        import contextlib
+        _fallback_loop = asyncio.new_event_loop()
+        try:
+            with contextlib.suppress(Exception):
+                asyncio.set_event_loop(_fallback_loop)
+            _result = _fallback_loop.run_until_complete(asyncio.wait_for(coro, timeout=timeout))
+            return _result, "", {}
+        except asyncio.TimeoutError:
+            return False, "撤回/发送超时", {"timed_out": True}
+        finally:
+            try:
+                _fallback_loop.close()
+            except Exception:
+                pass
+    except Exception as _fe:
+        return False, f"撤回/调度异常: {type(_fe).__name__}: {_fe}", {}
 
 
 def _resolve_group_openid(group_id: str):
@@ -2607,7 +2627,11 @@ async def do_recall(group_id: str, msg_id: str, admin: str = ""):
                              "text": "", "is_bot": True, "type": "text"}
                 _msgs.insert(0, _existing)
                 _existing = _msgs[0]
-        await asyncio.to_thread(_write_recalled_result, msg_id, _recalled_by)
+        # 持久化失败绝不吞掉撤回结果（前端仍需收到真实成功/失败）
+        try:
+            await asyncio.to_thread(_write_recalled_result, msg_id, _recalled_by)
+        except Exception as _pe:
+            print(f"[中控台] ⚠️ 撤回状态持久化异常（不影响本次结果）: {type(_pe).__name__}: {_pe}")
         _meta["recalled"] = True
         _meta["recalled_meta"] = {
             "at": _existing.get("recalled_at") or _recalled_at_now,
@@ -4084,6 +4108,8 @@ class Handler(BaseHTTPRequestHandler):
         if not _valid_session(_extract_sid(query)):
             self._send_json({"ok": False, "error": "未登录"}, 401)
             return
+        if not isinstance(body, dict):
+            body = {}
         if path == "/api/recall":
             _admin = str(body.get("admin", "") or "")
             _r = do_recall(str(body.get("group_id", "")), str(body.get("msg_id", "")), _admin)
@@ -4105,6 +4131,23 @@ class Handler(BaseHTTPRequestHandler):
                 "recalled_at": str(_recalled_meta.get("at") or _meta.get("recalled_at") or ""),
                 "recalled_by": str(_recalled_meta.get("by") or _meta.get("recalled_by") or ""),
             })
+        elif path == "/api/recall_status":
+            # 单条/批量查询消息的已撤回状态（重启后从 recalled.json 恢复，供前端补按钮状态）
+            _qids = body.get("msg_ids") or body.get("ids") or []
+            _one = str(body.get("msg_id", "") or "")
+            if _one and _one not in _qids:
+                _qids = list(_qids) + [_one]
+            # 用模块级引用（web_panel 别名）访问全局状态，避免在 do_POST 里写裸名
+            # 触发 Python 将其判为局部变量（与 `with _recalled_lock:` 的局部绑定冲突）。
+            import web_panel as _wp_self
+            with _wp_self._recalled_lock:
+                _ids = set(_wp_self._recalled_ids)
+                _meta = _wp_self._recalled_meta
+                _sts = {str(_k): {"recalled": True,
+                                   "recalled_at": str((_meta.get(str(_k)) or {}).get("at") or ""),
+                                   "recalled_by": str((_meta.get(str(_k)) or {}).get("by") or "")}
+                        for _k in _qids if str(_k) in _ids}
+            self._send_json({"ok": True, "statuses": _sts})
         elif path == "/api/mute":
             _admin = str(body.get("admin", "") or "")
             _dur = str(body.get("duration", "") or body.get("duration_text", "") or "")
@@ -5012,6 +5055,43 @@ var openidAvatarMap={}; // member_openid -> 头像URL/本地路径（供历史�
 var renderedMessageSig={}; // msg_id -> 可变的提及/撤回渲染指纹
 var messagesById={};      // msg_id -> 消息对象，供引用块按 ref_msg_idx/msgid 匹配原文
 // 从 /api/messages 返回的条目中同步昵称映射
+// 重启/刷新后恢复"已撤回"按钮状态：向 /api/recall_status 批量查询当前消息的撤回状态
+// （数据来自 recalled.json，重启后仍存在），命中即本地标记 recalled，下一轮 load() 重渲染按钮。
+async function syncRecalledStatuses(){
+  try{
+    var box=document.getElementById('msgs');
+    if(!box) return;
+    var ids=[];
+    var els=box.querySelectorAll('.msg[data-msgid]');
+    for(var i=0;i<els.length;i++){
+      var mid=els[i].dataset.msgid;
+      if(mid && ids.indexOf(mid)<0) ids.push(mid);
+    }
+    // 顺带把 messagesById 里当前群已知 id 也带上（覆盖未渲染到的历史消息）
+    for(var k in messagesById){ if(Object.prototype.hasOwnProperty.call(messagesById,k) && ids.indexOf(k)<0) ids.push(k); }
+    if(!ids.length) return;
+    var r=await api('/api/recall_status',{method:'POST',body:JSON.stringify({msg_ids:ids})});
+    if(!r||!r.ok||!r.statuses) return;
+    var changed=false;
+    for(var j=0;j<ids.length;j++){
+      var _id=ids[j];
+      var st=r.statuses[_id];
+      if(!st||!st.recalled) continue;
+      var _el=box.querySelector('.msg[data-msgid="'+_id+'"]');
+      var _data=(_el&&_el._msg)?_el._msg:messagesById[_id];
+      if(_data && !_data.recalled){
+        _data.recalled=true;
+        if(st.recalled_at) _data.recalled_at=st.recalled_at;
+        if(st.recalled_by) _data.recalled_by=st.recalled_by;
+        if(_el) _el._msg=_data;
+        changed=true;
+      }
+      // 已渲染节点立即重渲染按钮（[已撤回] 标签 + 禁用）
+      if(_el){ try{ _el.classList.add('recalled'); }catch(e){} applyMessageState(box,_data||{msg_id:_id,recalled:true}); }
+    }
+    if(changed){ /* 下一轮 0.3s load() 会同步数据对象，无需额外动作 */ }
+  }catch(e){ /* 恢复失败不影响主流程，按钮仍可在 hover 时看到禁用原因 */ }
+}
 function applyMessageState(box, m){
   const el=box.querySelector('.msg[data-msgid="'+m.msg_id+'"]');
   if(!el) return;
@@ -5026,17 +5106,25 @@ function applyMessageState(box, m){
   }
 }
 function mapRecallErrorToMessage(err){
-  if(!err) return '撤回失败';
+  if(!err) return '撤回失败（服务端未返回原因）';
   var s=String(err);
-  // 常见撤回错误码 → 明确提示
-  if(s.indexOf('40064004')>=0) return '该消息已超过撤回时限，无法撤回（40064004）';
+  // 后端结构化错误标记 → 明确提示
+  if(s.indexOf('缺少消息ID')>=0) return '缺少消息 ID，无法撤回（历史记录未保存该消息的真实 ID）';
+  if(s.indexOf('撤回回调未注册')>=0) return '服务端撤回通道未就绪（主程序未注册回调），请重启主程序后重试';
+  if(s.indexOf('无法解析群')>=0) return '无法解析群 OpenID，无法撤回';
+  if(s.indexOf('主事件循环不可用')>=0) return '服务端事件循环不可用，撤回请求未能发出';
+  // 常见官方错误码 → 明确提示
+  if(s.indexOf('40064004')>=0) return '该消息已超过撤回时限（2分钟），无法撤回（40064004）';
   if(s.indexOf('40064010')>=0) return '该消息已撤回（40064010），无需重复操作';
-  if(s.indexOf('40062003')>=0) return '无权限撤回该消息（40062003）';
-  if(s.indexOf('40103004')>=0) return '不能操作该成员（目标为管理员/群主/机器人）';
-  if(s.indexOf('40054005')>=0) return '消息已被去重，请勿重复操作';
+  if(s.indexOf('40062003')>=0) return '无权限撤回该消息（机器人非群管理员/群主）（40062003）';
+  if(s.indexOf('40103004')>=0) return '不能操作该成员（目标为管理员/群主/机器人）（40103004）';
+  if(s.indexOf('40054005')>=0) return '消息已被去重，请勿重复操作（40054005）';
   if(s.indexOf('40034105')>=0) return '群未开启机器人主动发言权限（40034105）';
+  if(s.indexOf('11293')>=0 || s.indexOf('40034101')>=0) return '机器人不在该群，无法撤回';
+  if(s.indexOf('请求超时')>=0 || s.indexOf('撤回/发送超时')>=0) return '撤回请求超时，结果未知，请刷新后重试';
+  if(s.indexOf('网络错误')>=0 || s.indexOf('TypeError')>=0) return '网络错误，撤回请求未能送达服务端';
   // 其它：原样返回（含 code + message）
-  return s;
+  return '撤回失败：'+s;
 }
 function mapErrorToMessage(err){
   if(!err) return '发送失败';
@@ -5114,6 +5202,10 @@ async function showApp(){
   const app=document.getElementById('app'); app.style.display='flex';
   // 加载 图像URL→本地路径 映射（历史图片/头像本地化后仍可加载）
   try{ const ur=await api('/api/image_urls'); if(ur.ok){ if(ur.urls) imageUrlMap=ur.urls||{}; if(ur.avatars) openidAvatarMap=ur.avatars||{}; } }catch(e){}
+  // 重启后恢复"已撤回"状态：/api/messages 的 recalled 字段在恢复历史消息时已并入；
+  // 额外补一次 recalled.json 兜底（覆盖"历史消息在日志窗口外、仅 recalled.json 有记录"的场景），
+  // 保证按钮状态（已撤回/禁用 + 撤回时间/操作者）重启后仍正确。
+  await syncRecalledStatuses();
   restoreDrafts();  // 恢复各群草稿（刷新页面也保留）
   await loadGroups(true);
   // 默认自动选择第一个有消息的群
@@ -5803,9 +5895,12 @@ function renderMsg(m){
     : '<button class="btn-red" disabled title="'+(m.is_bot?'不能禁言机器人自己':'历史记录缺少 OpenID')+'">禁言</button>';
   // 撤回：需真实官方 msg_id；机器人消息带官方 id 也可撤回；超时限禁用并提示可能失败
   const canRecall=!m.recalled && !noOpenid && !noRecMsgId && !/^(local_|hist_)/.test(m.msg_id||'') && !recallExpired;
+  const _recallDisabledReason=m.recalled?'已撤回':(recallExpired?'已超过撤回时限（2分钟），无法撤回':
+    (/^(local_|hist_)/.test(m.msg_id||'')?'历史消息缺少真实消息 ID，无法撤回（仅官方 ID 可撤回）':
+    (noRecMsgId?'缺少消息 ID，无法撤回':(noOpenid?'缺少群 OpenID，无法撤回':''))));
   const recallBtn=canRecall
     ? '<button class="btn-red recall-btn" data-gid="'+esc(m.group_id)+'" data-goid="'+esc(m.group_openid)+'" data-mid="'+esc(m.msg_id)+'" onclick="recall(this)">撤回</button>'
-    : '<button class="btn-red recall-btn" disabled title="'+(m.recalled?'已撤回':(recallExpired?'已超过撤回时限，可能无法撤回':(noOpenid||noRecMsgId?'历史记录缺少 OpenID':'无法撤回')))+'">'+(m.recalled?'已撤回':'撤回')+'</button>';
+    : '<button class="btn-red recall-btn" disabled title="'+esc(_recallDisabledReason||'无法撤回')+'">'+(m.recalled?'已撤回':'撤回')+'</button>';
   // 仅检查真实成员 openid；不按 30 位截断或限制。不能 @ 机器人自身。
   const canAt=!m.is_bot && !!m.member_openid && /[A-Za-z]/.test(m.member_openid||'');
   const atBtn=canAt
@@ -5913,43 +6008,62 @@ async function syncMuteStatus(){
 }
 async function recall(btn){
   const gid=btn.dataset.gid, goid=btn.dataset.goid||gid, mid=btn.dataset.mid;
-  if(!mid||recallingIds.has(mid)||btn.disabled){return;}
-  if(!confirm('确认撤回？'))return;
+  // ① 缺消息 ID：绝不静默，明确提示（不满足发请求条件）
+  if(!mid){
+    alert('缺少消息 ID，无法撤回：该记录未保存真实官方消息 ID');
+    btn.disabled=true;
+    try{ btn.title='缺少消息 ID，无法撤回'; }catch(e){}
+    return;
+  }
+  if(recallingIds.has(mid)){ return; }   // 已有在途请求（按钮通常已禁用，双保险）
+  if(!confirm('确认撤回这条消息？')){ return; }
   recallingIds.add(mid);
-  btn.disabled=true;btn.textContent='撤回中...';
+  btn.disabled=true;
+  var prevText=btn.textContent;
+  btn.textContent='撤回中...';
   try{
+    // ② 点击必发请求；无论成功/失败都要提示（成功"已撤回"，失败显示真实错误码/原因）
     const r=await api('/api/recall',{method:'POST',body:JSON.stringify({group_id:gid,group_openid:goid,msg_id:mid,admin:adminLabel()})});
-    // 成功或官方 40064010（该消息已撤回，幂等）都视为"已撤回"：立即灰显/标[已撤回]，禁用撤回按钮
+    // 成功 或 官方 40064010（该消息已撤回，幂等）都视为"已撤回"：灰显/标[已撤回]，禁用撤回按钮
     const alreadyRecalled=!!(r&&r.recalled)||String((r&&r.error)||'').indexOf('40064010')>=0;
     if(r&&r.ok||alreadyRecalled){
-      // 更新数据对象，立即灰显/标"已撤回"并禁用撤回按钮；保留原文/占位
-      var msgEl=btn.closest('.msg');
+      // 成功：更新数据对象 + 按钮状态 + 持久化记录（下一轮 load() 仍保持已撤回）
+      var msgEl=btn.closest?btn.closest('.msg'):null;
       if(msgEl) msgEl.classList.add('recalled');
-      var dataObj=msgEl&&msgEl._msg?msgEl._msg:{msg_id:mid,recalled:false};
-      if(dataObj){
-        dataObj.recalled=true;
-        if(r&&r.recalled_at) dataObj.recalled_at=r.recalled_at;
-        if(r&&r.recalled_by) dataObj.recalled_by=r.recalled_by;
-        if(msgEl) msgEl._msg=dataObj;
-      }
-      // 重渲染该消息节点（含 .recalled 灰显、[已撤回] 标签、时间/操作者 meta）
-      if(msgEl&&msgEl._msg){
+      var dataObj=(msgEl&&msgEl._msg)?msgEl._msg:{msg_id:mid,recalled:false};
+      dataObj.recalled=true;
+      if(r&&r.recalled_at) dataObj.recalled_at=r.recalled_at;
+      if(r&&r.recalled_by) dataObj.recalled_by=r.recalled_by;
+      if(msgEl) msgEl._msg=dataObj;
+      if(msgEl){
         var box=document.getElementById('msgs');
-        if(box) applyMessageState(box, msgEl._msg);
+        if(box&&msgEl._msg) applyMessageState(box, msgEl._msg);
         msgEl=box?box.querySelector('.msg[data-msgid="'+mid+'"]'):null;
       }
       if(msgEl){
         var rb=msgEl.querySelector('.recall-btn');
-        if(rb){ rb.disabled=true; rb.textContent='已撤回'; }
+        if(rb){ rb.disabled=true; rb.textContent='已撤回'; try{rb.title='该消息已撤回';}catch(e){} }
       }
-      btn.disabled=true;btn.textContent='已撤回';
-      if(currentGroup===gid)load();   // 下一轮 load() 仍保持已撤回（后端缓存已同步 recalled/recalled_at/by）
+      btn.disabled=true;
+      btn.textContent='已撤回';
+      try{ btn.title='该消息已撤回（'+((r&&r.recalled_at)||'刚刚')+'）'; }catch(e){}
+      // 成功提示
+      alert('✅ 已撤回'+(r&&r.recalled_by?('（操作者 '+(r.recalled_by||'')+'）'):''));
+      if(currentGroup===gid){ load(); }
     }else{
-      btn.disabled=false;btn.textContent='撤回'; // 失败不锁定按钮也不标已撤回，允许重试
-      alert(mapRecallErrorToMessage(r&&r.error));
+      // 失败：恢复按钮可点（允许重试），并显示真实错误码/原因（不吞掉）
+      btn.disabled=false;
+      btn.textContent=prevText||'撤回';
+      var errMsg=(r&&r.error)?mapRecallErrorToMessage(r.error):'撤回失败（服务端返回异常）';
+      if(r&&r.timed_out){ errMsg='撤回请求超时，结果未知：请稍后刷新确认，或重试撤回'; }
+      alert('❌ '+errMsg);
     }
   }catch(e){
-    btn.disabled=false;btn.textContent='撤回';alert('撤回请求异常：'+(e&&e.message?e.message:e));
+    // ③ 前端 catch：请求未返回/解析失败也要提示，绝不静默
+    btn.disabled=false;
+    btn.textContent=prevText||'撤回';
+    var eMsg=(e&&e.error)?e.error:(e&&e.message?e.message:String(e));
+    alert('❌ 撤回请求异常：'+mapRecallErrorToMessage(eMsg));
   } finally {
     recallingIds.delete(mid);
   }
