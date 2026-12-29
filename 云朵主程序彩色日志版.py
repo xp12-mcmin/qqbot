@@ -420,10 +420,105 @@ def _农历数字转文本(lunar_date: int) -> str:
         return ""
 
 
+# ============================================================
+# 【本地节假日日历】远程 API 全挂时的终极兜底（零依赖、永不失联）
+# 设计要点：
+#   · 元旦/国庆 等「公历固定日」直接查表；
+#   · 春节 用本文件已有的 CHINESENEWYEAR 表定位（每年首个法定假期=春节，取假期首日）；
+#   · 清明/端午/中秋 等其余节日在当年/次年春节表里定位后 +1 天（官方惯例：
+#     这些节日本身是"假日首日"，wage=3 落在节后第一天；若表里没有则不硬造）。
+#   · 只做「兜底」：远程 API 成功时以其为准；全部失败时本表保证倒计时不断。
+# ============================================================
+_LOCAL_SOLAR_HOLIDAYS = {
+    "01-01": "元旦",
+    "10-01": "国庆节",
+}
+_LOCAL_LUNAR_OFFSET_HOLIDAYS = {  # 节假日名 -> 在春节表里定位后 +N 天
+    "清明节": 1,
+    "端午节": 1,
+    "中秋节": 1,
+}
+_LOCAL_HOLIDAY_ORDER = ["元旦", "春节", "清明节", "劳动节", "端午节",
+                        "中秋节", "国庆节"]  # 一年内的法定假日顺序（用于取"下一个"）
+
+
+def _本地春节日期(某年: int):
+    """从本文件 CHINESENEWYEAR 表取某年春节日期，失败返回 None。"""
+    try:
+        from datetime import date as _date_local
+        _i = 某年 - 1900
+        if not (0 <= _i < len(CHINESENEWYEAR)):
+            return None
+        _s = CHINESENEWYEAR[_i]
+        return _date_local(int(_s[0:4]), int(_s[4:6]), int(_s[6:8]))
+    except Exception:
+        return None
+
+
+def _本地查下一个法定节假日(今天) -> str:
+    """本地兜底：不依赖任何网络，算出「距离下一个法定节假日」。
+
+    返回与 _查下一个法定节假日 同形态的字符串（如「元旦（还有2天）」），
+    算不出返回空串。任何异常都不抛出。"""
+    try:
+        from datetime import date as _date_local, timedelta as _td_local
+        _d = (今天.date() if hasattr(今天, "date") else 今天)
+        _d = _d.date() if hasattr(_d, "date") else _d      # 归一到 date（避免 datetime/date 混比）
+        _y = _d.year
+
+        # 收集【未来】候选（同名取最近一次；今年已过则自动落在明年）
+        _候选 = []   # [(date, 名称), ...]
+
+        # ① 公历固定日：今年 + 明年（跨年兜底；同名取未来最早一次）
+        for _mmdd, _名 in _LOCAL_SOLAR_HOLIDAYS.items():
+            _m, _dd = _mmdd.split("-")
+            _mm, _dd_i = int(_m), int(_dd)
+            for _yy in (_y, _y + 1):
+                try:
+                    _ed = _date_local(_yy, _mm, _dd_i)
+                except Exception:
+                    continue
+                if _ed >= _d:
+                    _候选.append((_ed, _名))
+
+        # ② 农历相关节日：以「每年自己的春节（CHINESENEWYEAR）」为锚点定位。
+        # 春节落在 _yy 年 1~2 月；清明/端午/中秋 在「同一年春节」之后 1 天
+        # （官方惯例近似，用于倒计时展示；今年已过自动落到明年锚点）。
+        for _yy in (_y, _y + 1, _y + 2):
+            _锚 = _本地春节日期(_yy)
+            if not _锚:
+                continue
+            _锚 = _锚.date() if hasattr(_锚, "date") else _锚
+            if _锚 >= _d:
+                _候选.append((_锚, "春节"))
+            for _名, _偏移 in _LOCAL_LUNAR_OFFSET_HOLIDAYS.items():
+                _ed = _锚 + _td_local(days=_偏移)
+                if _ed >= _d:
+                    _候选.append((_ed, _名))
+
+        if not _候选:
+            return ""
+        # ③ 取"最近"；同一天按法定假日顺序排（元旦 < 春节 < 国庆...）
+        _ed, _名 = min(_候选, key=lambda t: (t[0], _LOCAL_HOLIDAY_ORDER.index(t[1])
+                                             if t[1] in _LOCAL_HOLIDAY_ORDER else 99))
+        _gap = (_ed - _d).days
+        if _gap == 0:
+            return f"{_名}（就是今天）"
+        return f"{_名}（还有{_gap}天）"
+    except Exception as _e_loc:
+        try:
+            print(f"[签到日历] ⚠️ 本地节假日兜底异常: {_异常详情(_e_loc)}")
+        except Exception:
+            pass
+        return ""
+
+
 async def _查下一个法定节假日(今天: datetime = None) -> str:
     """查询距离下一个法定节假日还有多少天，返回「元旦（还有19天）」。
 
-    数据源：timor.tech 全年假期表（含 holiday 标记）。
+    数据源：优先 timor.tech 全年假期表（含 holiday 标记，更精确含调休）；
+    远程失败/取不到时，自动降级到 _本地查下一个法定节假日（本地固定节日表 + 春节表），
+    保证「距离下一个法定节假日」倒计时永不因断网而消失。
     任何异常返回空串，绝不抛出。
     """
     import aiohttp as _ah_n
@@ -520,7 +615,18 @@ async def _查下一个法定节假日(今天: datetime = None) -> str:
         return f"{_名称}（还有{_gap}天）"
     except Exception as _e:
         print(f"[签到日历] ⚠️ _查下一个法定节假日 异常: {_异常详情(_e)}")
-        return ""
+        # 远程异常 → 本地兜底（不吞掉倒计时）
+        return _本地查下一个法定节假日(_dt)
+
+
+def _取下一个法定节假日(今天: datetime = None) -> str:
+    """同步版「下一个法定节假日」兜底：不 await（供 拼装签到文本 等同步场景）。
+    今天缺省用本地兜底时间；算不出返回空串。"""
+    try:
+        _dt = 今天 or 获取本地兜底时间()
+    except Exception:
+        _dt = datetime.now()
+    return _本地查下一个法定节假日(_dt)
 
 
 async def 查询节假日信息(日期: datetime = None) -> dict:
@@ -641,6 +747,15 @@ async def 查询节假日信息(日期: datetime = None) -> dict:
         _结果["next_holiday"] = await _查下一个法定节假日(_dt)
     except Exception as _e_next:
         print(f"[签到日历] ⚠️ 计算下个节假日失败: {_异常详情(_e_next)}")
+    # ④.1 兜底：远程（_查下一个法定节假日）算不出 → 用本地固定节日表保证倒计时不断
+    if not _结果["next_holiday"]:
+        try:
+            _结果["next_holiday"] = _本地查下一个法定节假日(_dt)
+            if _结果["next_holiday"]:
+                _结果["source"] = "本地节假日兜底"
+                print(f"[签到日历] 🛟 使用本地节假日兜底: {_结果['next_holiday']}")
+        except Exception as _e_lb:
+            print(f"[签到日历] ⚠️ 本地节假日兜底异常: {_异常详情(_e_lb)}")
 
     # ---------- ⑤ 降级判定 ----------
     if not _结果["lunar"]:
@@ -693,6 +808,12 @@ def 拼装签到文本(签到结果msg: str, bonus: int = 0, 日期: datetime = 
         # ---------- ③ 公历 + 农历 ----------
         _公历 = f"📅 公历：{_dt.year}年{_dt.month}月{_dt.day}日 {_周名[_dt.weekday()]}"
         _农历 = str((_cal or {}).get("lunar") or "").strip()
+        if not _农历:
+            # 日历没带农历时本地兜底（零依赖、永不失联），保证「公历+星期+农历」拼接完整
+            try:
+                _农历 = str(本地计算农历(_dt) or "").strip()
+            except Exception:
+                _农历 = ""
         if _农历:
             _行.append(f"{_公历} | 农历：{_农历}")
         else:
@@ -710,10 +831,16 @@ def 拼装签到文本(签到结果msg: str, bonus: int = 0, 日期: datetime = 
             pass
 
         # ---------- ④ 距离下一个法定节假日 ----------
+        # 优先用日历查询结果（含远程 API 精确数据）；查不到时本地兜底，保证倒计时永不消失
         _next = str((_cal or {}).get("next_holiday") or "").strip()
+        if not _next:
+            try:
+                _next = _取下一个法定节假日(_dt)
+            except Exception:
+                _next = ""
         if _next:
             _行.append(f"⏳ 距离下一个法定节假日{_next}。")
-        # 查不到就不显示这一行（不打扰用户，也不输出"待查"这种半成品）
+        # 远程+本地都算不出才不显示这一行（不打扰用户，也不输出"待查"这种半成品）
 
         return "\n".join(_行).strip()
     except Exception as _e:

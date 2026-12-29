@@ -271,8 +271,8 @@ class LotterySystem:
             return None
 
     def _取今日日历信息(self) -> dict:
-        """取日期/农历/纪念日（与签到共用逻辑，失败返回空，绝不抛异常）"""
-        _r = {"date": "", "lunar": "", "memorial": "", "note": ""}
+        """取日期/农历/纪念日/下个节假日倒计时（与签到共用逻辑，失败返回空，绝不抛异常）"""
+        _r = {"date": "", "lunar": "", "memorial": "", "note": "", "next_holiday": ""}
         try:
             import sys as _sys
             _main = _sys.modules.get("__main__")
@@ -290,6 +290,10 @@ class LotterySystem:
                 _r["memorial"] = str(_dict.get(_md) or "")
                 if isinstance(_notes, dict):
                     _r["note"] = str(_notes.get(_md) or "")
+            # 下一个法定节假日倒计时：本地兜底（主程序 _取下一个法定节假日），远程全挂也不断
+            _next_fn = getattr(_main, "_取下一个法定节假日", None)
+            if callable(_next_fn):
+                _r["next_holiday"] = str(_next_fn(_now) or "")
         except Exception as _e:
             print(f"[抽签系统] ⚠️ 取日历信息失败（仅影响展示）: {_e}")
         return _r
@@ -451,6 +455,17 @@ class LotterySystem:
                 y += 36
 
         y += 30
+
+        # ===== ⑤.1 距离下一个法定节假日倒计时（与签到统一：远程全挂时本地兜底，保证不断）=====
+        _next_holiday = str(_cal.get("next_holiday") or "").strip()
+        if _next_holiday:
+            _nh = f"⏳ 距离下一个法定节假日{_next_holiday}"
+            try:
+                _写文字((W // 2, y), _nh, fill="#58a6ff", font=_fs, anchor="ma")
+            except Exception:
+                _写文字((MARGIN, y), _nh, fill="#58a6ff")
+            y += 34
+            y += 20
 
         # ===== ⑥ 抽签人（昵称为空或等于 ID 时显示「未知用户」）=====
         _nick = str(user_name or "").strip()
