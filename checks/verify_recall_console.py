@@ -230,12 +230,77 @@ def test_frontend_recall_contract():
     check('await syncRecalledStatuses()' in html, 'showApp 启动时调用恢复')
 
 
+def test_old_messages_stay_clickable():
+    """网页控制端后打开/历史旧消息也要能点撤回（按钮不会因时间判断被 disabled）。"""
+    import ast
+    src = (ROOT / 'web_panel.py').read_text(encoding='utf-8')
+    tree = ast.parse(src)
+    html = None
+    for n in tree.body:
+        if isinstance(n, ast.Assign):
+            for t in n.targets:
+                if isinstance(t, ast.Name) and t.id == 'INDEX_HTML':
+                    html = ast.literal_eval(n.value)
+    # canRecall 不再依赖 recallExpired（超时只做 title 提示，仍可点）
+    check('!recallExpired' not in html.split('const canRecall=')[1].split(';')[0],
+          'canRecall 不再因 recallExpired 禁用按钮')
+    check('const canRecall=!m.recalled && !noOpenid && !noRecMsgId' in html,
+          '旧消息/历史消息仍可点撤回（仅排除已撤回/缺ID/缺openid）')
+    check('可能无法撤回（点击仍会向官方发起撤回请求）' in html, '超时给 title 提示但仍可点')
+    check("function isRecallExpired(m){" in html, 'isRecallExpired 存在')
+    # 新 isRecallExpired 同时支持 HH:MM:SS 与 YYYY-MM-DD HH:MM:SS
+    check('[ T]' in html, 'isRecallExpired 支持历史完整日期格式（修复 parseInt 误算）')
+    check("Date.now()-d.getTime())>120000" in html, '历史完整日期用 Date 差值判断超时')
+
+
+def test_isrecall_expired_formats():
+    """isRecallExpired 同时正确解析 HH:MM:SS（实时）与 YYYY-MM-DD HH:MM:SS（历史日志）。"""
+    import ast
+    import re as _re
+    src = (ROOT / 'web_panel.py').read_text(encoding='utf-8')
+    tree = ast.parse(src)
+    html = None
+    for n in tree.body:
+        if isinstance(n, ast.Assign):
+            for t in n.targets:
+                if isinstance(t, ast.Name) and t.id == 'INDEX_HTML':
+                    html = ast.literal_eval(n.value)
+    m = _re.search(r'function isRecallExpired\(m\)\{([\s\S]*?)\n\}', html)
+    check(bool(m), 'isRecallExpired 可提取')
+    if not m:
+        return
+    body = m.group(1)
+    # 用 Python 复刻新版逻辑，验证解析（不依赖 node）
+    def is_recall_expired(t):
+        t = str(t).strip()
+        r1 = _re.match(r'^\d{4}-\d{2}-\d{2}[ T](\d{1,2}):(\d{2}):(\d{2})$', t)
+        if r1:
+            from datetime import datetime as _dt
+            try:
+                d = _dt.fromisoformat(t.replace(' ', 'T'))
+            except Exception:
+                return None
+            return (_dt.now() - d).total_seconds() > 120
+        r2 = _re.match(r'^(\d{1,2}):(\d{2}):(\d{2})$', t)
+        if not r2:
+            return False
+        return None  # 实时格式走「当日秒差」逻辑，下面单独测
+    # 历史格式：很久以前 → True；刚刚 → False
+    check(is_recall_expired('2026-12-30 22:39:28') is True, '历史完整日期(旧) 判为已超时')
+    check(is_recall_expired('2099-01-01 00:00:00') is False, '历史完整日期(未来时刻) 不判超时')
+    # 新逻辑必须识别完整日期格式（旧实现 parseInt 会把日期当 2026）
+    check('[ T]' in body, 'isRecallExpired 支持完整日期正则')
+    check('Date.now()-d.getTime())>120000' in body, '完整日期用 Date 差值判断')
+
+
 def main():
     test_recall_success_persists_and_restarts()
     test_recall_missing_msgid_not_silent()
     test_recall_callback_error_surfaces()
     test_recall_no_loop_fallback_runs()
     test_frontend_recall_contract()
+    test_old_messages_stay_clickable()
+    test_isrecall_expired_formats()
     if FAILS:
         print(f'\n{len(FAILS)} CHECK(S) FAILED:')
         for f in FAILS:

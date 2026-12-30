@@ -5121,6 +5121,10 @@ function mapRecallErrorToMessage(err){
   if(s.indexOf('40054005')>=0) return '消息已被去重，请勿重复操作（40054005）';
   if(s.indexOf('40034105')>=0) return '群未开启机器人主动发言权限（40034105）';
   if(s.indexOf('11293')>=0 || s.indexOf('40034101')>=0) return '机器人不在该群，无法撤回';
+  // 没有数字码时的文案兜底（官方有些情况只回落文字）
+  if(s.indexOf('超过')>=0 || s.indexOf('过期')>=0 || s.indexOf('expired')>=0) return '该消息已超过撤回时限，无法撤回（' + s + '）';
+  if(s.indexOf('不存在')>=0 || s.indexOf('not found')>=0 || s.indexOf('已删除')>=0) return '该消息不存在或已被删除，无法撤回（' + s + '）';
+  if(s.indexOf('无权限')>=0 || s.indexOf('无操作权限')>=0 || s.indexOf('非管理员')>=0) return '无权限撤回该消息（' + s + '）';
   if(s.indexOf('请求超时')>=0 || s.indexOf('撤回/发送超时')>=0) return '撤回请求超时，结果未知，请刷新后重试';
   if(s.indexOf('网络错误')>=0 || s.indexOf('TypeError')>=0) return '网络错误，撤回请求未能送达服务端';
   // 其它：原样返回（含 code + message）
@@ -5886,20 +5890,25 @@ function renderMsg(m){
   body=renderQuoteBlock(m)+body;
   const noOpenid=!m.group_openid;
   const noRecMsgId=!m.msg_id;
-  // 撤回时限：官方限制 2 分钟内可撤回，超过则禁用撤回按钮并提示可能失败
+  // 撤回时限仅作「提示」：官方限制 2 分钟内可撤回，超时未必一定失败（时钟/时区/跨天边界）。
+  // 不能因本地时间判断就把按钮禁用——那会导致「网页控制端打开前的消息」永远点不了撤回
+  // （点 disabled 按钮无任何反馈）。是否超时交给官方接口判定，失败时前端显示真实错误码。
   const recallExpired=isRecallExpired(m);
   // 机器人自己消息不显示/禁用禁言按钮
   const canMute=!m.is_bot && mid && !noOpenid;
   const muteBtn=canMute
     ? '<button class="btn-red" data-gid="'+esc(m.group_id)+'" data-mid="'+mid+'" data-msgid="'+esc(m.msg_id)+'" onclick="mute(this)">禁言</button>'
     : '<button class="btn-red" disabled title="'+(m.is_bot?'不能禁言机器人自己':'历史记录缺少 OpenID')+'">禁言</button>';
-  // 撤回：需真实官方 msg_id；机器人消息带官方 id 也可撤回；超时限禁用并提示可能失败
-  const canRecall=!m.recalled && !noOpenid && !noRecMsgId && !/^(local_|hist_)/.test(m.msg_id||'') && !recallExpired;
-  const _recallDisabledReason=m.recalled?'已撤回':(recallExpired?'已超过撤回时限（2分钟），无法撤回':
+  // 撤回：需真实官方 msg_id；机器人消息带官方 id 也可撤回。
+  // 只要不是「已撤回 / 缺消息ID / 缺群openid」，按钮一律可点（超时仅给 title 提示），
+  // 点击必发请求，成功/失败都由官方结果驱动提示。
+  const canRecall=!m.recalled && !noOpenid && !noRecMsgId && !/^(local_|hist_)/.test(m.msg_id||'');
+  const _recallDisabledReason=m.recalled?'已撤回':
     (/^(local_|hist_)/.test(m.msg_id||'')?'历史消息缺少真实消息 ID，无法撤回（仅官方 ID 可撤回）':
-    (noRecMsgId?'缺少消息 ID，无法撤回':(noOpenid?'缺少群 OpenID，无法撤回':''))));
+    (noRecMsgId?'缺少消息 ID，无法撤回':(noOpenid?'缺少群 OpenID，无法撤回':'')));
+  const _recallTitle=recallExpired?'该消息已超过2分钟，可能无法撤回（点击仍会向官方发起撤回请求）':'撤回这条消息';
   const recallBtn=canRecall
-    ? '<button class="btn-red recall-btn" data-gid="'+esc(m.group_id)+'" data-goid="'+esc(m.group_openid)+'" data-mid="'+esc(m.msg_id)+'" onclick="recall(this)">撤回</button>'
+    ? '<button class="btn-red recall-btn" data-gid="'+esc(m.group_id)+'" data-goid="'+esc(m.group_openid)+'" data-mid="'+esc(m.msg_id)+'" title="'+esc(_recallTitle)+'" onclick="recall(this)">撤回</button>'
     : '<button class="btn-red recall-btn" disabled title="'+esc(_recallDisabledReason||'无法撤回')+'">'+(m.recalled?'已撤回':'撤回')+'</button>';
   // 仅检查真实成员 openid；不按 30 位截断或限制。不能 @ 机器人自身。
   const canAt=!m.is_bot && !!m.member_openid && /[A-Za-z]/.test(m.member_openid||'');
@@ -6111,13 +6120,24 @@ function parseDurSec(s){
   if(u==='d') return n*86400;
   return n;
 }
-// 撤回时限：官方 2 分钟内可撤回；消息时间超过 2 分钟返回 true（禁用撤回按钮）
+// 撤回时限：官方 2 分钟内可撤回；仅用于 title 提示（不据此禁用按钮，避免"旧消息点不了"）。
+// 同时支持两种 time 格式：实时消息 HH:MM:SS；日志恢复的历史消息 YYYY-MM-DD HH:MM:SS
+// （旧实现用 split(':') 后 parseInt 会把 "2026-12-30 22" 解析成 2026，算错）。
 function isRecallExpired(m){
-  var t=m&&m.time?String(m.time):'';
+  var t=m&&m.time?String(m.time).trim():'';
   if(!t) return false;
-  var p=t.split(':');
-  if(p.length!==3) return false;
-  var msgSecs=parseInt(p[0])*3600+parseInt(p[1])*60+parseInt(p[2]);
+  var msgSecs;
+  var r1=/^\\d{4}-\\d{2}-\\d{2}[ T](\\d{1,2}):(\\d{2}):(\\d{2})$/.exec(t);
+  if(r1){
+    // 历史日志带完整日期：直接按日期算，跨天也准确
+    var d=new Date(t.replace(' ','T'));
+    if(!isNaN(d.getTime())) return (Date.now()-d.getTime())>120000;
+    msgSecs=(+r1[1])*3600+(+r1[2])*60+(+r1[3]);
+  }else{
+    var r2=/^(\\d{1,2}):(\\d{2}):(\\d{2})$/.exec(t);
+    if(!r2) return false;
+    msgSecs=(+r2[1])*3600+(+r2[2])*60+(+r2[3]);
+  }
   var now=new Date();
   var nowSecs=now.getHours()*3600+now.getMinutes()*60+now.getSeconds();
   var diff=nowSecs-msgSecs;
