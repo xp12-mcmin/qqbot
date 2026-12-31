@@ -659,6 +659,7 @@ async def 查询节假日信息(日期: datetime = None) -> dict:
         "is_holiday": False,
         "holiday_name": "",
         "next_holiday": "",
+        "today_festival": "",
         "source": "本地降级",
         "ok": False,
     }
@@ -732,6 +733,8 @@ async def 查询节假日信息(日期: datetime = None) -> dict:
                 elif isinstance(_typ, dict) and _typ.get("type") == 2:
                     # type=2 表示节日但可能不放假
                     _结果["holiday_name"] = str(_typ.get("name") or "")
+                if _结果.get("holiday_name"):
+                    _结果["today_festival"] = _结果["holiday_name"]
                 _结果["source"] = "timor.tech"
                 _结果["ok"] = True
                 print(f"[签到日历] ✅ timor 成功: type={_typ.get('name')} holiday={bool(_hol)}")
@@ -741,6 +744,21 @@ async def 查询节假日信息(日期: datetime = None) -> dict:
             print(f"[签到日历] ⏱️ {_名称} 超时(3s)，切换下一个")
         except Exception as _e:
             print(f"[签到日历] ❌ {_名称} 异常: {_异常详情(_e)}，切换下一个")
+
+    # ---------- ③.5 当天节日判定（远程未识别时用本地节日表兜底） ----------
+    try:
+        if not _结果.get("today_festival"):
+            _today_md = _dt.strftime("%m-%d")
+            _mem_name = NATIONAL_MEMORIAL_DAYS.get(_today_md, "")
+            _next_local = _本地查下一个法定节假日(_dt)
+            _local_festival = ""
+            if _next_local.endswith("（就是今天）"):
+                _local_festival = _next_local.replace("（就是今天）", "").strip()
+            # 法定节假日或官方纪念日都算「当天是节日」
+            _结果["today_festival"] = _mem_name or _local_festival or (
+                str(_结果.get("holiday_name") or "").strip())
+    except Exception as _e_fest:
+        print(f"[签到日历] ⚠️ 当天节日判定异常: {_异常详情(_e_fest)}")
 
     # ---------- ④ 计算「距离下一个法定节假日」 ----------
     try:
@@ -777,20 +795,29 @@ async def 查询节假日信息(日期: datetime = None) -> dict:
     return _结果
 
 
-def 拼装签到文本(签到结果msg: str, bonus: int = 0, 日期: datetime = None, 日历: dict = None) -> str:
-    """拼接签到文本（Markdown）。绝不抛异常。"""
+def 拼装签到文本(签到结果msg: str, bonus: int = 0, 日期: datetime = None, 日历: dict = None,
+                祝福: str = "", 节日名: str = "") -> str:
+    """拼接签到文本（Markdown）：节日标识 → 签到成功 → 公历/农历 → 祝福 → 节假日倒计时。绝不抛异常。"""
     try:
         _dt = 日期 or 获取本地兜底时间()
         _cal = 日历 or {}
 
         _行 = []
+        _节日名 = str(节日名 or (_cal or {}).get("today_festival") or "").strip()
 
         # ---------- ① 重大纪念日置顶 ----------
         try:
             _md = _dt.strftime("%m-%d")
             _mem = NATIONAL_MEMORIAL_DAYS.get(_md)
-            if _mem:
+            if _mem and not _节日名:
                 _行.append(f"🚩 **今天是【{_mem}】**")
+                _note = MEMORIAL_DAY_NOTES.get(_md)
+                if _note:
+                    _行.append(_note)
+                _行.append("")
+            elif _节日名:
+                _mem_label = _mem or _节日名
+                _行.append(f"🎉 **今天是【{_mem_label}】**")
                 _note = MEMORIAL_DAY_NOTES.get(_md)
                 if _note:
                     _行.append(_note)
@@ -830,7 +857,13 @@ def 拼装签到文本(签到结果msg: str, bonus: int = 0, 日期: datetime = 
             # 节气库不可用时静默跳过，绝不影响签到主流程
             pass
 
-        # ---------- ④ 距离下一个法定节假日 ----------
+        # ---------- ③.8 当天节日祝福（AG 实时生成 / 本地兜底，已过安全气囊） ----------
+        _祝福 = str(祝福 or "").strip()
+        if _祝福 and _祝福 != 安全气囊拒绝话术:
+            _行.append(f"☁️ {_祝福}")
+            _行.append("")
+
+        # ---------- ④ 距离下一个法定节假日（当天是节日则不再说「还有0天/就是今天」） ----------
         # 优先用日历查询结果（含远程 API 精确数据）；查不到时本地兜底，保证倒计时永不消失
         _next = str((_cal or {}).get("next_holiday") or "").strip()
         if not _next:
@@ -838,7 +871,7 @@ def 拼装签到文本(签到结果msg: str, bonus: int = 0, 日期: datetime = 
                 _next = _取下一个法定节假日(_dt)
             except Exception:
                 _next = ""
-        if _next:
+        if _next and not ("就是今天" in _next or "还有0天" in _next):
             _行.append(f"⏳ 距离下一个法定节假日{_next}。")
         # 远程+本地都算不出才不显示这一行（不打扰用户，也不输出"待查"这种半成品）
 
@@ -1147,6 +1180,8 @@ from colorama import Fore, init
 # 你的自定义模块
 from music import get_music_service
 from ai_draw import get_ai_draw
+from ai_video import get_ai_video
+import holiday_blessing
 from web_search import get_web_search
 from lottery import get_lottery
 from anti_recall import AntiRecallLogger
@@ -10618,6 +10653,15 @@ class MessageHandler:
 
             return result
         # ========== 2. 打卡命令 ==========
+        # ========== 视频生成（Agnes Video 2.5 Flash）==========
+        if text_lower.startswith(("!生成视频", "！生成视频", "/生成视频")):
+            _vprefix = next((p for p in ("!生成视频", "！生成视频", "/生成视频") if text_lower.startswith(p)), "!生成视频")
+            keyword = text[len(_vprefix):].strip()
+            if not keyword:
+                return self._create_reply(message_type, user_id, group_id,
+                    "❌ 请指定视频描述\n示例: !生成视频 一只小猫在阳光下打哈欠")
+            return await self._ai_video(group_id, user_id, keyword, raw_message_data)
+
         if text_lower in ["!打卡", "！打卡", "!sign", "！sign", "打卡"]:
             responses = [
                 "已为你签到！获得+1积分~",
@@ -10648,13 +10692,28 @@ class MessageHandler:
                 return self._create_reply(message_type, user_id, group_id,
                     "❌ 签到失败，请稍后再试~")
 
-            # ===== 拼装「纪念日 + 签到 + 公历农历 + 下个假期」=====
+            # ===== 拼装「节日标识 + 签到 + 公历农历 + 祝福 + 下个假期」=====
             try:
                 _日历 = await 查询节假日信息()
             except Exception as _e_cal:
                 print(f"[签到] ⚠️ 日历查询异常（按降级处理）: {_异常详情(_e_cal)}")
                 _日历 = {}
-            _文本 = 拼装签到文本(msg, int(bonus or 0), await 获取可信当前时间(), _日历)
+            _当天 = await 获取可信当前时间()
+            _节日 = str(_日历.get("today_festival") or "").strip()
+            _祝福 = ""
+            if _节日:
+                try:
+                    _祝福, _来源 = await holiday_blessing.get_blessing(
+                        _当天.strftime("%Y-%m-%d"), _节日,
+                        md=_当天.strftime("%m-%d"),
+                        lunar=str(_日历.get("lunar") or ""),
+                        safety_check=安全气囊文本预检)
+                    print(f"[签到] 💌 节日祝福({_节日}, {_来源}): {_祝福[:60]}")
+                except Exception as _e_bless:
+                    print(f"[签到] ⚠️ 节日祝福异常（按本地兜底）: {_异常详情(_e_bless)}")
+                    _祝福 = holiday_blessing.local_blessing(_节日, _当天.strftime("%m-%d"))
+            _文本 = 拼装签到文本(msg, int(bonus or 0), _当天, _日历,
+                                祝福=_祝福, 节日名=_节日)
             return self._create_reply(message_type, user_id, group_id, _文本)
 
         # 在 _process_commands 中添加
@@ -13503,6 +13562,133 @@ class MessageHandler:
         # 启动后台任务，直接返回
         asyncio.create_task(draw_task())
         return None
+
+    # ==================== AI 视频生成（Agnes Video 2.5 Flash，按天限额）====================
+    async def _ai_video(self, group_id, user_id, keyword: str, raw_message_data: dict = None) -> Dict:
+        """!生成视频 <提示词>：按天限速 + 异步生成 + 官方富媒体上传发送（url 直传优先，失败降级本地上传）。"""
+        import ai_video as _ai_video_mod
+
+        # ===== 提取官方被动回复上下文 =====
+        _video_mid = ""
+        _video_gopen = ""
+        if isinstance(raw_message_data, dict):
+            _video_mid = str(raw_message_data.get("_official_msg_id") or raw_message_data.get("message_id") or "").strip()
+            _video_gopen = str(raw_message_data.get("_official_group_openid") or "").strip()
+        if not _video_gopen:
+            _video_gopen = (getattr(self, "_official_group_openid_cache", {}) or {}).get(str(group_id), "")
+
+        # ===== 按天限速（DEFAULT_ADMINS 超管不限）=====
+        _is_admin = str(user_id) in DEFAULT_ADMINS
+        allowed, used, limit = _ai_video_mod.check_and_consume_quota(user_id, is_admin=_is_admin)
+        if not allowed:
+            return self._create_reply("group", user_id, group_id,
+                f"☁️ 今日视频生成次数已用完（{limit}/{limit}），明天再来。")
+        if not (hasattr(self, "_official_mode") and self._official_mode):
+            return self._create_reply("group", user_id, group_id, "❌ 该命令仅支持 QQ 官方机器人模式")
+
+        # 先发一条受理提示（官方被动回复 msg_id）
+        await self._发送群文本双模式(group_id, user_id, "☁️ 正在生成视频，请稍候...", add_at=True, msg_id=_video_mid)
+
+        async def video_task():
+            try:
+                from ai_video import get_ai_video
+                _ok, _url_or_err = await get_ai_video().generate(keyword)
+                if not _ok:
+                    print(f"[AI视频] ❌ 生成失败: {_url_or_err}")
+                    await self._发送群文本双模式(group_id, user_id,
+                        f"☁️ 视频生成失败：{_url_or_err}", add_at=True, msg_id=_video_mid)
+                    return
+                _ok_send, _err = await self._发送群视频双模式(
+                    group_id, user_id, _url_or_err, msg_id=_video_mid,
+                    group_openid=_video_gopen, title=keyword[:60])
+                if not _ok_send:
+                    print(f"[AI视频] ❌ 发送失败: {_err}")
+                    await self._发送群文本双模式(group_id, user_id,
+                        f"☁️ 视频发送失败：{_err}", add_at=True, msg_id=_video_mid)
+                else:
+                    print(f"[AI视频] ✅ 生成并发送成功: {_url_or_err[:120]}")
+            except asyncio.CancelledError:
+                raise
+            except Exception as _e:
+                print(f"[AI视频] 💥 后台任务异常: {_异常详情(_e)}")
+                try:
+                    await self._发送群文本双模式(group_id, user_id,
+                        f"☁️ 视频生成异常：{_异常详情(_e)[:150]}", add_at=True, msg_id=_video_mid)
+                except Exception:
+                    pass
+
+        asyncio.create_task(video_task())
+        return {"_handled": True}
+
+    async def _发送群视频双模式(self, group_id, user_id, 视频地址: str, msg_id: str = "",
+                              group_openid: str = "", title: str = "") -> tuple:
+        """按当前模式发送群视频：顶层 url → 官方富媒体上传（file_type=2）→ file_info → msg_type=7。
+        URL 直传失败/过期时降级下载到本地再上传；返回 (success, error)。
+        """
+        import official_bot_adapter as _oba
+        _url = str(视频地址 or "").strip()
+        if not _url:
+            return False, "缺少视频地址"
+
+        # ===== OneBot 模式（非官方）=====
+        if not (hasattr(self, "_official_mode") and self._official_mode):
+            if getattr(self, "websocket", None) is not None:
+                await self.websocket.send(json.dumps({
+                    "action": "send_msg",
+                    "params": {"message_type": "group", "group_id": int(group_id),
+                               "message": f"[CQ:video,file={_url}]"}
+                }))
+                return True, None
+            return False, "websocket 为 None，无法发送视频"
+
+        _g = group_openid or (getattr(self, "_official_group_openid_cache", {}) or {}).get(str(group_id), "")
+        if not _g:
+            _g = _oba.group_id_map.get(str(group_id))
+        if not _g:
+            return False, "官方模式缺 group_openid，无法发送视频"
+        if hasattr(_oba, "清洗群openid"):
+            _g = _oba.清洗群openid(_g)
+        _mid = str(msg_id or "").strip()
+        _seq, _ = await _oba.分配msg_seq(_mid) if _mid else (None, [])
+        _fname = "agnes_video.mp4"
+        _file_info, _direct_err = await _oba.upload_video_from_url_official_group(_g, _url, _fname)
+        _local_path = ""
+        _data = b""
+        if not _file_info:
+            # 降级：下载到本地再上传（URL 直传失败/过期）
+            print(f"[AI视频] ⚠️ URL 直传失败（{_direct_err}），降级下载到本地再上传")
+            import aiohttp as _aiohttp
+            try:
+                async with _aiohttp.ClientSession(timeout=_aiohttp.ClientTimeout(total=180)) as _sess:
+                    async with _sess.get(_url) as _resp:
+                        if _resp.status != 200:
+                            return False, f"视频下载失败: HTTP {_resp.status}"
+                        _data = await _resp.read()
+            except Exception as _e_dl:
+                return False, f"视频下载失败[{type(_e_dl).__name__}]: {_e_dl}"
+            if not _data:
+                return False, "视频下载结果为空"
+            _local_path = os.path.join("data", "temp_video", f"agnes_{int(time.time())}_{random.randint(1000, 9999)}.mp4")
+            os.makedirs(os.path.dirname(_local_path), exist_ok=True)
+            with open(_local_path, "wb") as _f:
+                _f.write(_data)
+            try:
+                _file_info = await _oba.upload_video_official_group(_g, _data, _fname)
+            finally:
+                try:
+                    os.remove(_local_path)
+                except Exception:
+                    pass
+            if not _file_info:
+                return False, f"视频上传失败（直传: {_direct_err}；本地上传未返回 file_info）"
+
+        _ok, _err = await _oba.发送群消息_显式seq(
+            _g, _mid, _seq, msg_type=7, file_info=_file_info,
+            media_kind="video", file_name=_fname, file_size=len(_data),
+            media_url=_url, title=title or "AI生成视频", link=_url)
+        if not _ok:
+            return False, _err or "富媒体消息发送失败"
+        return True, None
 
     # ==================== 双模式安全发送（官方 API / OneBot 通用） ====================
     async def _发送群文本双模式(self, group_id, user_id, 文本: str, add_at: bool = False, msg_id: str = "") -> bool:

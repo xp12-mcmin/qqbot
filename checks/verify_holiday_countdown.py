@@ -66,10 +66,12 @@ code = compile(mod, 'holiday_extract', 'exec')
 ns = {}
 # 提供拼装签到文本 内引用的同步函数（避免依赖完整主程序 import 链）
 import datetime as _dt
+
 def _获取本地兜底时间():
     return _dt.datetime.now()
 ns['datetime'] = _dt.datetime
 ns['获取本地兜底时间'] = _获取本地兜底时间
+ns['安全气囊拒绝话术'] = '你好，这个问题暂时无法回答，让我们换个话题聊聊吧。'
 # cnlunar 不可用：拼装签到文本 里 try/except 会静默跳过，无需提供
 # _异常详情 被 _本地查下一个法定节假日 的 print 用到 → 提供兜底
 def _异常详情(e):
@@ -170,7 +172,8 @@ def test_e2e_query_holiday_info():
             or (isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in _funcs)]
     ns = {'datetime': _dtmod.datetime, 'asyncio': asyncio, 'time': _time,
           'aiohttp': _aio, 'holiday_cache': {}, '_异常详情': _异常详情,
-          'HOLIDAY_API_LIST': []}   # 置空 → 模拟远程全挂
+          'HOLIDAY_API_LIST': [],
+          '安全气囊拒绝话术': '你好，这个问题暂时无法回答，让我们换个话题聊聊吧。'}  # 置空 → 模拟远程全挂
     exec(compile(ast.Module(body=body, type_ignores=[]), 'holiday_e2e', 'exec'), ns)
     ns['获取可信当前时间'] = _dtmod.datetime
 

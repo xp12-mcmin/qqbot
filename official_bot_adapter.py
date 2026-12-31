@@ -900,6 +900,61 @@ async def upload_file_official_group(group_openid: str, file_data: bytes, filena
 #   · >= 5MB → 分片上传（upload_prepare → PUT 分片 → part_finish → /files 合并）
 _VIDEO_SMALL_LIMIT = 5 * 1024 * 1024  # 5MB
 
+async def upload_video_from_url_official_group(group_openid: str, video_url: str,
+                                               filename: str = "video.mp4",
+                                               retries: int = 2):
+    """用视频 URL 直接走官方富媒体上传（POST /v2/groups/{group_openid}/files，
+    file_type=2 视频 + url=<视频地址>），拿 file_info；失败返回 (None, 真实原因)。
+
+    仅用于 QQ 官方接口支持 url 直传的场景；直传失败/过期时由调用方降级为
+    下载到本地再走 upload_video_official_group。
+    """
+    _g = str(group_openid or "").strip()
+    _u = str(video_url or "").strip()
+    if not _g or not _u:
+        return None, "缺少 group_openid 或视频 url"
+    _g = 清洗群openid(_g)
+    _n = max(1, int(retries or 1))
+    _last = ""
+    for _try in range(1, _n + 1):
+        try:
+            token = ensure_token()
+            if not token:
+                _last = "无有效 Token"
+            else:
+                headers = {"Authorization": f"QQBot {token}", "Content-Type": "application/json"}
+                payload = {
+                    "file_type": 2,
+                    "url": _u,
+                    "file_name": filename,
+                    "srv_send_msg": False,
+                }
+                files_url = f"https://api.bot.qq.com/v2/groups/{_g}/files"
+                async with aiohttp.ClientSession() as session:
+                    async with session.post(
+                        files_url, json=payload, headers=headers,
+                        timeout=aiohttp.ClientTimeout(total=120, connect=15)
+                    ) as resp:
+                        body = await resp.text()
+                        if resp.status == 200:
+                            try:
+                                fi = (json.loads(body or "{}") or {}).get("file_info")
+                            except Exception:
+                                fi = None
+                            if fi:
+                                print(f"[官方适配] ✅ 视频 URL 直传成功, file_info={str(fi)[:80]}...")
+                                return fi, None
+                            _last = f"未获取到 file_info: {body[:200]}"
+                        else:
+                            _last = f"HTTP {resp.status} {body[:200]}"
+                print(f"[官方适配] ⚠️ 视频 URL 直传第{_try}次失败: {_last}")
+        except Exception as e:
+            _last = f"异常[{type(e).__name__}]: {e}"
+            print(f"[官方适配] ❌ 视频 URL 直传第{_try}次异常: {_last}")
+        if _try < _n:
+            await asyncio.sleep(2)
+    return None, _last or "视频 URL 直传失败"
+
 async def upload_video_official_group(group_openid: str, video_data: bytes, filename: str = "video.mp4",
                                       retries: int = 3):
     """群聊上传视频，返回 file_info。小文件直接传，大文件分片传。
@@ -2713,9 +2768,10 @@ async def 发送群消息_显式seq(group_openid: str, msg_id: str, msg_seq: int
                           msg_type: int = 0, content: str = "",
                           file_info: str = None,
                           event_id: str = None,
-                          message_reference: dict = None,
-                          media_kind: str = None, file_name: str = None,
-                          file_size: int = 0, media_url: str = None) -> tuple:
+                           message_reference: dict = None,
+                           media_kind: str = None, file_name: str = None,
+                           file_size: int = 0, media_url: str = None,
+                           title: str = "", link: str = "") -> tuple:
     """底层统一发送：显式指定 msg_id + msg_seq，避免默认 msg_seq=1 被去重(40054005)。
 
     官方被动消息规则：
@@ -2742,7 +2798,8 @@ async def 发送群消息_显式seq(group_openid: str, msg_id: str, msg_seq: int
             success=_success, source="发送群消息_显式seq", group_openid=group_openid,
             text=(content if msg_type in (0, 2) else ""), msg_type=_rec_kind,
             msg_id=_sent_id, media_name=(file_name or ""), media_size=int(file_size or 0),
-            media_url=(media_url or ""), error=_error)
+            media_url=(media_url or ""), error=_error,
+            title=(title or ""), link=(link or ""))
 
     url = f"https://api.bot.qq.com/v2/groups/{group_openid}/messages"
     headers = {"Authorization": f"QQBot {token}", "Content-Type": "application/json"}
