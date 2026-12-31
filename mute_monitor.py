@@ -142,15 +142,46 @@ def 解析时长文本(text: str):
 
 
 # ==================== 持久化 ====================
+def _read_mute_file():
+    """安全读取 active_mutes.json，返回 dict 或 None。
+
+    空文件/只有空白、半写损坏（如进程被杀、外部工具截断）都不应刷
+    `JSONDecodeError: Expecting value: line 1 column 1 (char 0)`——
+    巡检每 30 秒会调一次，原来每次都打一行警告刷屏。
+    损坏内容自动备份到 active_mutes.corrupt.<ts>.json 便于事后排查。
+    """
+    try:
+        if not os.path.exists(MUTE_FILE):
+            return None
+        with open(MUTE_FILE, "r", encoding="utf-8") as f:
+            text = f.read()
+        if not text or not text.strip():
+            return None  # 空文件（常见：新建/被截断）→ 视作无记录，静默
+        raw = json.loads(text)
+        return raw if isinstance(raw, dict) else None
+    except (json.JSONDecodeError, ValueError) as e:
+        # 损坏内容备份一次，避免后续每轮巡检反复报同样错误
+        try:
+            import time as _t
+            bak = f"{MUTE_FILE}.corrupt.{int(_t.time())}.json"
+            with open(MUTE_FILE, "r", encoding="utf-8") as f:
+                bad = f.read()
+            with open(bak, "w", encoding="utf-8") as f:
+                f.write(bad)
+            print(f"[禁言监控] 🧹 已备份损坏的 active_mutes.json → {os.path.basename(bak)}（{type(e).__name__}: {e}）")
+        except Exception:
+            pass
+        return None
+    except OSError as e:
+        print(f"[禁言监控] ⚠️ 读取 active_mutes.json 失败: {type(e).__name__}: {e}")
+        return None
+
+
 def _load():
     global _DATA
     try:
-        if not os.path.exists(MUTE_FILE):
-            _DATA = {}
-            return
-        with open(MUTE_FILE, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-        if not isinstance(raw, dict):
+        raw = _read_mute_file()
+        if raw is None:
             _DATA = {}
             return
         now = _now_dt()
@@ -216,8 +247,18 @@ async def _persist():
                     if g:
                         snapshot[gid] = g
             tmp = MUTE_FILE + ".tmp"
+            # 先写临时文件并 flush/fsync，再原子替换；绝不让 active_mutes.json 出现空/半写状态
+            payload = json.dumps(snapshot, ensure_ascii=False, indent=2)
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(snapshot, f, ensure_ascii=False, indent=2)
+                f.write(payload)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except Exception:
+                    pass
+            # 替换前校验临时文件非空且可解析，避免把损坏内容覆盖上去
+            if not payload or not isinstance(json.loads(payload), dict):
+                raise ValueError("持久化快照为空或非法")
             os.replace(tmp, MUTE_FILE)
     except Exception as e:
         print(f"[禁言监控] ⚠️ 持久化失败: {type(e).__name__}: {e}")
@@ -324,11 +365,8 @@ async def _reload_from_file():
     """巡检前从 active_mutes.json 合并外部写入的记录，确保断点续传/定时任务记录可见。
     不删除内存已有但文件里没有的记录（保留巡检中的疑似/补刀状态）。"""
     try:
-        if not os.path.exists(MUTE_FILE):
-            return
-        with open(MUTE_FILE, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-        if not isinstance(raw, dict):
+        raw = _read_mute_file()
+        if raw is None:
             return
         now = _now_dt()
         with _LOCK:

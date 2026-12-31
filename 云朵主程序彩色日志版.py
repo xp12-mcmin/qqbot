@@ -20790,27 +20790,36 @@ async def official_bot_main(handler):
     # 注意：群聊与频道共用同一 gateway_url，通过参数显式传给两端会话，不使用全局 WS_URL
     print(f"[适配器] ✅ Gateway: {gateway_url}")
     
-    # ===== 5. 双 WebSocket 独立并发：群聊 + 频道 各自独立连接/心跳/重连，互不干扰 =====
+    # ===== 5. 官方 WebSocket 会话：群聊必连；频道默认关闭（开发中，4903）=====
     # 群聊连接：Intents 群聊+私聊(1<<25) | 群成员事件(1<<24)
     # 频道连接：Intents 频道消息 PUBLIC_GUILD_MESSAGES(1<<30)
     # INTERACTION(1<<26) 必须订阅，否则收不到按钮点击事件（防人机验证依赖）
     GROUP_INTENTS = (1 << 25) | (1 << 24) | (1 << 26)
     CHANNEL_INTENTS = (1 << 30) | (1 << 26)
-    print(f"🚨 群聊 Intents={GROUP_INTENTS} (bin {bin(GROUP_INTENTS)}), "
-          f"频道 Intents={CHANNEL_INTENTS} (bin {bin(CHANNEL_INTENTS)})")
-    print(f"🚨 群聊与频道共用同一网关: {gateway_url}")
+    print(f"🚨 群聊 Intents={GROUP_INTENTS} (bin {bin(GROUP_INTENTS)})")
+    print(f"🚨 网关: {gateway_url}")
+    # 频道（Guild）功能仍在开发中，且部分机器人无频道权限/未开通 PUBLIC_GUILD_MESSAGES，
+    # 连上后 IDENTIFY 会被官方以 4903 create session error 拒绝并无限重连刷屏。
+    # 默认不启动频道 WS；只有显式设置环境变量 QAI_ENABLE_CHANNEL_WS=1 才启用。
+    enable_channel_ws = str(os.environ.get("QAI_ENABLE_CHANNEL_WS", "") or "").strip().lower() in ("1", "true", "yes", "on")
+    if enable_channel_ws:
+        print(f"🚨 频道 Intents={CHANNEL_INTENTS} (bin {bin(CHANNEL_INTENTS)})，已启用频道 WS")
+    else:
+        print("[频道] ⏸️ 频道 WS 默认未启用（频道功能开发中；如需尝试请设 QAI_ENABLE_CHANNEL_WS=1）")
     # 日志由 logger.py 管理（RotatingFileHandler 自动轮转 10MB/备份5），无需额外定时任务
     try:
         from logger import 信息
         信息("logger 已就绪（RotatingFileHandler，10MB×5备份）")
     except Exception as e:
         print(f"[logger] ⚠️ 初始化提示失败: {e}")
-    # 用 gather 同时拉起两条独立协程，并把已获取的 gateway_url 显式传给两端：
-    # 群聊/频道共用同一网关地址，不必各自重复请求；也避免读取全局变量时拿到 None。
-    await asyncio.gather(
-        _official_ws_session(handler, openid_map, save_map, GROUP_INTENTS, "群聊", gateway_url),
-        _official_ws_session(handler, openid_map, save_map, CHANNEL_INTENTS, "频道", gateway_url),
-    )
+    # 把已获取的 gateway_url 显式传入，避免读取全局变量时拿到 None。
+    if enable_channel_ws:
+        await asyncio.gather(
+            _official_ws_session(handler, openid_map, save_map, GROUP_INTENTS, "群聊", gateway_url),
+            _official_ws_session(handler, openid_map, save_map, CHANNEL_INTENTS, "频道", gateway_url),
+        )
+    else:
+        await _official_ws_session(handler, openid_map, save_map, GROUP_INTENTS, "群聊", gateway_url)
 
 
 # ========== 官方 WebSocket 单连接会话（双端共用，独立并发） ==========
@@ -20823,6 +20832,8 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
         import time as _t
     except Exception:
         pass
+    _reconnect_backoff = 5          # 连续失败指数退避（5s→10s→20s→40s→60s 上限）
+    _session_4903_hits = 0
     while True:
         try:
             token = ensure_token()
@@ -20893,6 +20904,8 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                     ready_data = json.loads(raw)
                     if ready_data.get("t") == "READY":
                         print(f"[{label}] ✅ Identify 成功，准备接收消息")
+                        _reconnect_backoff = 5
+                        _session_4903_hits = 0
                 except asyncio.TimeoutError:
                     print(f"[{label}] ⚠️ Identify 响应超时")
                 
@@ -21416,13 +21429,29 @@ async def _official_ws_session(handler, openid_map, save_map, intents, label, ga
                                   f"连续超时{_idle_timeouts}次），判定连接失效，重连...")
                             break
                         continue
-                    except websockets.exceptions.ConnectionClosed:
-                        print(f"[{label}] 🔄 WebSocket 断开，重连...")
+                    except websockets.exceptions.ConnectionClosed as _cc:
+                        _cc_msg = str(_cc)
+                        if "4903" in _cc_msg or "create session error" in _cc_msg:
+                            _session_4903_hits += 1
+                            if _session_4903_hits == 1:
+                                print(f"[{label}] ⛔ 官方拒绝建立会话（4903 create session error）："
+                                      f"intents={intents} 未获授权或该功能未开放；后续将退避重试，不再高频刷屏")
+                        else:
+                            print(f"[{label}] 🔄 WebSocket 断开，重连...")
                         break
                         
         except Exception as e:
-            print(f"[{label}] ❌ 连接异常: {e}")
-            await asyncio.sleep(5)
+            _e_msg = str(e)
+            if "4903" in _e_msg or "create session error" in _e_msg:
+                _session_4903_hits += 1
+                if _session_4903_hits == 1:
+                    print(f"[{label}] ⛔ 官方拒绝建立会话（4903 create session error）："
+                          f"intents={intents} 未获授权或该功能未开放；后续将退避重试，不再高频刷屏")
+            else:
+                print(f"[{label}] ❌ 连接异常: {e}")
+            # 4903/连续失败 → 指数退避（5→10→20→40→60s）；成功 READY 后已重置
+            await asyncio.sleep(_reconnect_backoff)
+            _reconnect_backoff = min(_reconnect_backoff * 2, 60)
         finally:
             try:
                 _guard_stop["stop"] = True
