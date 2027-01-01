@@ -137,6 +137,57 @@ async def main():
                 '签到成功！', 1, datetime(2026, 12, 30),
                 {'next_holiday': '元旦（还有2天）'}), '普通日仍应显示倒计时'
             print('PASS 2027-01-01: 元旦标识 → 签到成功 → 公历/农历 → 祝福 → 无机械0天倒计时')
+
+            # 6. 模拟 AG 持续 500：重试耗尽 → 立刻回退本地祝福，签到仍成功
+            hb.CACHE_FILE = os.path.join(td, 'ag500.json')
+            hb._MEM_CACHE.clear()
+            err_body = '{"error":{"code":"get_channel_failed","message":"模型暂时不可用","type":"AgnesAI_error"}}'
+
+            class Resp500:
+                status = 500
+                def __init__(self, body):
+                    self._body = body
+                async def __aenter__(self):
+                    return self
+                async def __aexit__(self, *a):
+                    return False
+                async def text(self):
+                    return self._body
+
+            class Session500:
+                def __init__(self, *a, **kw):
+                    pass
+                async def __aenter__(self):
+                    return self
+                async def __aexit__(self, *a):
+                    return False
+                def post(self, url, json=None, headers=None):
+                    return Resp500(err_body)
+
+            buf = io.StringIO()
+            with patch.object(hb.aiohttp, 'ClientSession', Session500), \
+                    patch.object(hb.asyncio, 'sleep', __import__('verify_send_image').nosleep):
+                with redirect_stdout(buf):
+                    blessing, src = await hb.get_blessing('2027-01-01', '元旦', md='01-01', lunar='冬月廿四')
+            logs = buf.getvalue()
+            assert src == 'local' and blessing == hb.local_blessing('元旦', '01-01'), (src, blessing)
+            assert logs.count('HTTP 500') == 3 and err_body in logs, logs
+            out = ns['拼装签到文本']('签到成功！+1', 1, datetime(2027, 1, 1, 9, 0),
+                                    {'today_festival': '元旦', 'next_holiday': '元旦（就是今天）',
+                                     'lunar': '冬月廿四'},
+                                    祝福=blessing, 节日名='元旦')
+            assert '今天是【元旦】' in out and '签到成功' in out and f'☁️ {blessing}' in out, out
+            assert '就是今天' not in out and '距离下一个法定节假日' not in out, out
+            print('PASS AG 持续 HTTP 500 -> 重试2次并记录完整错误体 -> 本地祝福，签到文本仍完整成功')
+
+            # 7. 请求参数合法性检查
+            url, payload, headers = hb.build_request('元旦', '冬月廿四')
+            assert url.startswith('https://') and url.endswith('/chat/completions'), url
+            assert payload['model'] in hb.AG_MODELS and 'reasoning_effort' not in payload, payload
+            assert payload['messages'][0]['role'] == 'user' and payload['messages'][0]['content'].strip(), payload
+            assert 0 < payload['max_tokens'] <= 4096, payload
+            assert headers['Authorization'].startswith('Bearer sk-'), headers
+            print('PASS AG 请求参数合法: model/base_url/max_tokens/prompt 非空，无非法 reasoning_effort')
     finally:
         hb.CACHE_FILE = old_cache
     print('HOLIDAY BLESSING CHECKS PASSED')

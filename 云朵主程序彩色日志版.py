@@ -10711,6 +10711,8 @@ class MessageHandler:
                     print(f"[签到] 💌 节日祝福({_节日}, {_来源}): {_祝福[:60]}")
                 except Exception as _e_bless:
                     print(f"[签到] ⚠️ 节日祝福异常（按本地兜底）: {_异常详情(_e_bless)}")
+                    _祝福 = ""
+                if not _祝福:
                     _祝福 = holiday_blessing.local_blessing(_节日, _当天.strftime("%m-%d"))
             _文本 = 拼装签到文本(msg, int(bonus or 0), _当天, _日历,
                                 祝福=_祝福, 节日名=_节日)

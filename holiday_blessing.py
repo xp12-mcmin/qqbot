@@ -12,6 +12,9 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(ROOT, "config.json")
 CACHE_FILE = os.path.join(ROOT, "data", "holiday_blessing_cache.json")
 AG_TIMEOUT = 6.0          # AG 超时上限，绝不卡签到
+AG_RETRIES = 2            # AG 500/超时最多重试 2 次
+AG_RETRY_WAIT = 1.5       # 重试间隔 1.5 秒
+AG_MODELS = ("agnes-2.5-flash", "agnes-3.0-flash")  # 后者为同账户可用备用模型
 _lock = threading.Lock()
 _MEM_CACHE = {}            # 内存缓存 {date_key: blessing}，保证同一天全群只生成一次
 
@@ -52,9 +55,27 @@ def _load_config():
     key = str(cfg.get("api") or os.environ.get("AGNES_API_KEY") or cfg.get("zhipu_api") or "").strip()
     base = str(cfg.get("api_url") or os.environ.get("AGNES_BASE_URL")
                or "https://api.agnes-ai.cn/v1").strip().rstrip("/")
-    # 忽略可能未在当前分组开放的 XP12_VISION_MODEL，固定用已验证可用的文本模型
-    model = "agnes-2.5-flash"
-    return key, base, model
+    return key, base
+
+
+def build_request(festival: str, lunar: str = "") -> tuple:
+    """构造 AG chat/completions 请求 (url, payload, headers)，供调用与检查参数合法性。"""
+    key, base = _load_config()
+    prompt = (
+        f"今天是{festival}，请替QQ机器人「云朵」写一句给群友的节日祝福。\n"
+        f"要求：30~60个汉字，温柔又带一点俏皮，像朋友间轻轻打招呼；"
+        f"结合节日氛围{'（今日农历：' + lunar + '）' if lunar else ''}，"
+        f"只输出祝福正文一句，不要称呼、不要落款、不要引号、不要解释、不要换行、不要表情符号。"
+    ).strip()
+    # 请求参数：合法模型名 + 非空 prompt + 常规 max_tokens；不传 reasoning_effort（该模型不支持）
+    payload = {
+        "model": AG_MODELS[0],
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": 160,
+        "temperature": 0.8,
+    }
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    return f"{base}/chat/completions", payload, headers
 
 
 def local_blessing(festival: str, md: str = "") -> str:
@@ -90,37 +111,53 @@ def _write_cache(date_key: str, blessing: str):
 
 
 async def _ag_generate(festival: str, lunar: str = "") -> str:
-    """调用 AG 实时生成 30~60 字简短祝福；任何失败返回空串。"""
-    key, base, model = _load_config()
-    if not key:
+    """调用 AG 实时生成 30~60 字简短祝福；500/超时最多重试 2 次，失败返回空串。
+
+    每次非 200 都打印完整状态码 + 错误体到日志；任何异常都不抛出，绝不卡签到。
+    """
+    url, payload, headers = build_request(festival, lunar)
+    if not payload["messages"][0]["content"] or not headers["Authorization"].removeprefix("Bearer "):
+        print("[节日祝福] ⚠️ AG 请求参数不合法（prompt/key 为空），回退本地祝福")
         return ""
-    prompt = (
-        f"今天是{festival}，请替QQ机器人「云朵」写一句给群友的节日祝福。\n"
-        f"要求：30~60个汉字，温柔又带一点俏皮，像朋友间轻轻打招呼；"
-        f"结合节日氛围{'（今日农历：' + lunar + '）' if lunar else ''}，"
-        f"只输出祝福正文一句，不要称呼、不要落款、不要引号、不要解释、不要换行、不要表情符号。"
-    )
-    payload = {
-        "model": model,
-        "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": 160,
-        "temperature": 0.8,
-    }
-    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-    try:
-        timeout = aiohttp.ClientTimeout(total=AG_TIMEOUT, connect=3)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(f"{base}/chat/completions", json=payload, headers=headers) as resp:
-                if resp.status != 200:
-                    print(f"[节日祝福] ⚠️ AG HTTP {resp.status}")
-                    return ""
-                data = await resp.json()
-        text = str((((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "")).strip()
-        return text.replace("\r", "").replace("\n", " ").strip('"“”\' ')
-    except asyncio.TimeoutError:
-        print(f"[节日祝福] ⏱️ AG 超时（{AG_TIMEOUT}s），回退本地固定祝福")
-    except Exception as e:
-        print(f"[节日祝福] ⚠️ AG 异常[{type(e).__name__}]: {e}，回退本地固定祝福")
+
+    timeout = aiohttp.ClientTimeout(total=AG_TIMEOUT, connect=3)
+    # 总尝试次数 = 1 次首发 + 最多 AG_RETRIES 次重试；同模型重试一次，仍失败则换备用模型一次
+    attempts = [(payload["model"], 0), (payload["model"], AG_RETRY_WAIT),
+                 (AG_MODELS[1], AG_RETRY_WAIT)] if AG_RETRIES >= 2 else [
+                (payload["model"], 0), (payload["model"], AG_RETRY_WAIT)]
+    for idx, (model, wait) in enumerate(attempts, 1):
+        if wait:
+            try:
+                await asyncio.sleep(wait)
+            except asyncio.CancelledError:
+                raise
+        req = dict(payload, model=model)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(url, json=req, headers=headers) as resp:
+                    body = await resp.text()
+                    if resp.status != 200:
+                        print(f"[节日祝福] ❌ AG 失败（第{idx}/{len(attempts)}次）: "
+                              f"model={model} HTTP {resp.status} 完整响应体={body[:1500]}")
+                        continue
+                    try:
+                        data = json.loads(body)
+                    except Exception:
+                        print(f"[节日祝福] ❌ AG 200 但响应非 JSON（第{idx}/{len(attempts)}次）: "
+                              f"model={model} 完整响应体={body[:1500]}")
+                        continue
+            text = str((((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "")).strip()
+            if text:
+                print(f"[节日祝福] ✅ AG 生成成功（第{idx}次, model={model}）")
+                return text.replace("\r", "").replace("\n", " ").strip('"“”\' ')
+            print(f"[节日祝福] ⚠️ AG 200 但无正文（第{idx}/{len(attempts)}次）: "
+                  f"model={model} 完整响应体={body[:1500]}")
+        except asyncio.TimeoutError:
+            print(f"[节日祝福] ⏱️ AG 超时（第{idx}/{len(attempts)}次, {AG_TIMEOUT}s, model={model}）")
+        except Exception as e:
+            print(f"[节日祝福] ❌ AG 异常（第{idx}/{len(attempts)}次, model={model}）: "
+                  f"{type(e).__name__}: {e}")
+    print("[节日祝福] ⚠️ AG 重试耗尽，回退本地固定祝福")
     return ""
 
 
@@ -143,12 +180,17 @@ async def get_blessing(date_key: str, festival: str, md: str = "", lunar: str = 
         text = local_blessing(festival, md)
         _save_with_lock(date_key, text)
         return text, "local"
-    # 三、AG 实时生成（单次，超时/失败不卡签到）
+    # 三、AG 实时生成（含 500/超时重试，失败立即回退本地固定祝福）
     if safety_check is None:
         safety_check = lambda s: s
     try:
-        text = await asyncio.wait_for(_ag_generate(festival, lunar), timeout=AG_TIMEOUT + 1)
-    except (asyncio.TimeoutError, Exception):
+        text = await asyncio.wait_for(_ag_generate(festival, lunar),
+                                      timeout=(AG_TIMEOUT + AG_RETRY_WAIT) * (AG_RETRIES + 1) + 3)
+    except asyncio.TimeoutError:
+        print("[节日祝福] ⏱️ AG 总耗时超时，回退本地固定祝福")
+        text = ""
+    except Exception as _e:
+        print(f"[节日祝福] ⚠️ AG 调用异常[{type(_e).__name__}]: {_e}，回退本地固定祝福")
         text = ""
     text = str(safety_check(text) if text else "").strip()
     # 安全气囊拦截 / 长度不合格 → 本地固定祝福
