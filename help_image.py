@@ -173,6 +173,7 @@ class HelpImageGenerator:
             ("改名", "修改群名片"),
             ("点歌", "搜索、下载歌曲"),
             ("AI绘画", "关键词生成图片"),
+            ("AI视频", "!生成视频 生成短视频"),
         ]
 
         # 管理员专属分类（插在中间，普通用户看不到）
@@ -210,7 +211,7 @@ class HelpImageGenerator:
             y += 35
         
         draw.line((20, y+10, width-20, y+10), fill='#333333', width=1)
-        draw.text((20, y+30), "💡 示例: !帮助 14   查看AI绘画", fill='#aaaaaa', font=self.font_normal)
+        draw.text((20, y+30), "💡 示例: !帮助 14   查看AI绘画 / !帮助 15 查看AI视频", fill='#aaaaaa', font=self.font_normal)
         draw.text((20, y+55), "📝 发送「!帮助 全部」查看完整命令", fill='#aaaaaa', font=self.font_normal)
         draw.text((20, y+80), "📝反馈发到邮箱xp1234567890qwertyuiop@outlook.com", fill='#aaaaaa', font=self.font_normal)
         # ===== 推广页脚 =====
@@ -235,6 +236,22 @@ class HelpImageGenerator:
             ("⏱️ 生成约10-30秒", "请耐心等待"),
         ]
         return self.create_help_page("AI绘画", "【🎨 AI绘画】", commands, is_admin)
+
+    def create_video_help_page(self, is_admin: bool = False) -> Image.Image:
+        commands = [
+            ("!生成视频 <提示词>", "AI生成短视频（720P，4~12秒）"),
+            ("/生成视频 <提示词>", "同上（兼容 / 开头）"),
+            ("", ""),
+            ("--- 示例 ---", ""),
+            ("!生成视频 一只小猫在阳光下眨眼", "生成 4 秒短视频"),
+            ("!生成视频 雨后的未来城市街道", "电影感运镜"),
+            ("", ""),
+            ("--- 说明 ---", ""),
+            ("☁️ 基于 Agnes Video 2.5 Flash", "异步生成，完成后自动发视频"),
+            ("📅 普通用户每天最多3次", "超管不限，按天重置"),
+            ("⏱️ 生成约1~3分钟", "请耐心等待，不卡聊天"),
+        ]
+        return self.create_help_page("AI视频", "【🎬 AI视频生成】", commands, is_admin)
     
     def create_music_help_page(self, is_admin: bool = False) -> Image.Image:
         commands = [
@@ -360,6 +377,10 @@ class HelpImageGenerator:
             ("", ""),
             ("--- 网站 / 五子棋 ---", ""),
             ("/网站", "查询五子棋网页链接（未开启时提示未开启）"),
+            ("", ""),
+            ("--- AI视频生成 ---", ""),
+            ("!生成视频 <提示词>", "AI生成720P短视频（每天3次，超管不限）"),
+            ("/生成视频 <提示词>", "同上"),
         ]
         
         if is_admin:

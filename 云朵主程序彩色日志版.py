@@ -16014,6 +16014,7 @@ class MessageHandler:
             "AI性格系统", "阴阳库", "黑名单管理", "联网搜索",
             "抽签系统", "入群欢迎", "婚姻系统", "改名功能",
             "点歌功能", "AI绘画",
+            "AI视频",
         ]
         if is_admin:
             _cats.extend(["管理员命令", "其他功能"])
@@ -16412,6 +16413,29 @@ class MessageHandler:
             # ========== 14. AI绘画 ==========
             if category_str in ["14", "绘画", "ai绘画", "画图"]:
                 img = generator.create_draw_help_page(is_admin)
+                filepath = generator.save_to_temp(img)
+                if filepath:
+                    result = await self._send_help_image_async(message_type, user_id, group_id, filepath)
+                    if result:
+                        return result
+                    return None
+                return self._get_text_help(message_type, user_id, group_id)
+            return self._get_text_help(message_type, user_id, group_id)
+
+            # ========== 15. AI视频生成 ==========
+            if category_str in ["15", "视频生成", "ai视频", "生成视频"]:
+                commands = [
+                    ("!生成视频 <提示词>", "AI生成短视频（720P，4~12秒）"),
+                    ("/生成视频 <提示词>", "同上"),
+                    ("", ""),
+                    ("--- 示例 ---", ""),
+                    ("!生成视频 一只小猫在阳光下眨眼", "生成短视频"),
+                    ("", ""),
+                    ("--- 说明 ---", ""),
+                    ("☁️ Agnes Video 2.5 Flash", "异步生成，完成后自动发视频"),
+                    ("📅 普通用户每天最多3次", "超管不限，按天重置"),
+                ]
+                img = generator.create_help_page("AI视频", "【🎬 AI视频生成】", commands, is_admin)
                 filepath = generator.save_to_temp(img)
                 if filepath:
                     result = await self._send_help_image_async(message_type, user_id, group_id, filepath)

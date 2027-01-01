@@ -64,7 +64,7 @@ def test_number_routing_reaches_website():
     # 与 create_main_menu 的 items 顺序保持一致（普通用户）
     names = ["基础功能", "打卡", "防撤回", "好感度", "性格", "阴阳库", "黑名单", "联网搜索",
              "抽签", "入群欢迎", "婚姻", "改名", "点歌", "AI绘画",
-             "B站视频", "B站解析", "网站", "AI培养"]
+             "AI视频", "B站视频", "B站解析", "网站", "AI培养"]
     mapping = {str(i): n for i, n in enumerate(names, 1)}
     nums = [k for k, v in mapping.items() if v == "网站"]
     assert nums, "主菜单编号里应有「网站」"
