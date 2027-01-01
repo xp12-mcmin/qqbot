@@ -1999,6 +1999,20 @@ def _store_message(onebot: dict, pending_only: bool = False):
         _quoted = onebot.get("_quoted")
         if not isinstance(_quoted, dict):
             _quoted = {}
+        if _quoted:
+            # 引用图片 URL -> 本地缓存路径写入映射；临时 URL 失效时前端回退本地缓存
+            try:
+                _q_imgs = [str(u or "") for u in (_quoted.get("images") or [])]
+                _q_lpaths = [str(p or "") for p in (_quoted.get("local_paths") or [])]
+                for _qi, _qu in enumerate(_q_imgs[:6]):
+                    if not _qu:
+                        continue
+                    _ql = _q_lpaths[_qi] if _qi < len(_q_lpaths) and len(_q_lpaths) == len(_q_imgs) else ""
+                    if _ql:
+                        _save_image_url_mapping(_qu, _ql)
+                        _quoted.setdefault("image_local_paths", {})[_qu] = _ql
+            except Exception:
+                pass
         if not forwards and not _quoted:
             try:
                 if (str(_mt) == "103" or (isinstance(_me, list) and _me)
@@ -5038,6 +5052,7 @@ var muteInfo={}, muteTicker=null, muteGroupOpenid='';
 var DEFAULT_AVATAR='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 // 图片加载失败时的占位图（内联 SVG，避免空白裂图）
 var DEFAULT_PLACEHOLDER_IMG='data:image/svg+xml;charset=utf-8,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100"><rect width="160" height="100" rx="8" fill="#1c2129"/><text x="80" y="48" font-size="12" text-anchor="middle" fill="#8b949e">图片无法显示</text><text x="80" y="66" font-size="10" text-anchor="middle" fill="#6e7681">加载失败</text></svg>');
+var QUOTE_IMG_UNAVAILABLE='data:image/svg+xml;charset=utf-8,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="90"><rect width="120" height="90" rx="6" fill="#1c2129"/><text x="60" y="50" font-size="11" text-anchor="middle" fill="#8b949e">图片不可用</text></svg>');
 // 群默认头像：预编码 SVG data URI（不用 btoa，避免在脚本加载期因非 Latin1 字符抛错卡住登录页）
 var GROUP_AVATAR='data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI0NCIgaGVpZ2h0PSI0NCI+PHJlY3Qgd2lkdGg9IjQ0IiBoZWlnaHQ9IjQ0IiByeD0iMjIiIGZpbGw9IiMxYzIxMjkiLz48dGV4dCB4PSIyMiIgeT0iMzAiIGZvbnQtc2l6ZT0iMjIiIHRleHQtYW5jaG9yPSJtaWRkbGUiIGZpbGw9IiM1OGE2ZmYiPvCfkaU8L3RleHQ+PC9zdmc+';
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
@@ -5054,6 +5069,7 @@ var imageUrlMap={};     // 图像URL -> 本地路径（后端 image_urls.json �
 var openidAvatarMap={}; // member_openid -> 头像URL/本地路径（供历史消息头像渲染）
 var renderedMessageSig={}; // msg_id -> 可变的提及/撤回渲染指纹
 var messagesById={};      // msg_id -> 消息对象，供引用块按 ref_msg_idx/msgid 匹配原文
+var renderedQuoteSig={};  // msg_id -> 引用块渲染指纹：引用内容/缓存映射未变则绝不重建，已加载缩略图保留
 // 从 /api/messages 返回的条目中同步昵称映射
 // 重启/刷新后恢复"已撤回"按钮状态：向 /api/recall_status 批量查询当前消息的撤回状态
 // （数据来自 recalled.json，重启后仍存在），命中即本地标记 recalled，下一轮 load() 重渲染按钮。
@@ -5097,7 +5113,7 @@ function applyMessageState(box, m){
   if(!el) return;
   // 挂数据引用，撤回成功后 recall() 可直接改 el._msg，下一轮 load() 局部更新时保持一致
   el._msg=m;
-  // 撤回/提及/媒体等状态变化时重渲染该消息节点
+  // 只更新变化的消息：指纹未变则保留 DOM（引用图片节点不重建、不闪烁）
   const sig=JSON.stringify([m.recalled, m.recalled_at||'', m.mentioned_openids||[], m.text||'', m.images||[]]);
   if(renderedMessageSig[m.msg_id]!==sig){
     el.outerHTML=renderMsg(m);
@@ -5500,6 +5516,7 @@ async function load(){
   const needFull=(_groupKey!==lastFilterGroup || Object.keys(renderedIds).length===0);
   if(needFull){
     renderedIds={};
+    renderedQuoteSig={};
     if(!rev.length){ box.innerHTML='<div class="empty">该群暂无消息</div>'; }
     else box.innerHTML=rev.map(renderMsg).join('');
     for(let i=0;i<rev.length;i++){ if(rev[i].msg_id) renderedIds[rev[i].msg_id]=true; }
@@ -5558,6 +5575,19 @@ function imgFail(el){
   // 已到终态 → 显示占位图，不再循环
   if(el.dataset.f==='dead'){ el.onerror=null; return; }
   var fb=el.dataset.fb||'';
+  // 引用图片：优先切换本地缓存路径（临时 URL 失效），再退代理/终态占位，绝不反复闪
+  if(el.dataset.qimg==='1'){
+    el.dataset.f='local';
+    var localFb=el.dataset.local||'';
+    if(localFb && failedSrc!==localFb){
+      el.onerror=null;
+      el.src=localFb;
+      return;
+    }
+    el.dataset.f='dead'; el.onerror=null;
+    el.src=el.dataset.dead||QUOTE_IMG_UNAVAILABLE;
+    return;
+  }
   // 1) 当前是 /api/image 本地路径失败 → 回退原始远端 URL（若可用）走代理
   if(!el.dataset.f && failedSrc.indexOf('/api/image?')===0){
     el.dataset.f='remote';
@@ -5710,6 +5740,7 @@ function renderQuoteBlock(m){
   var txt='';
   var imgs=[], files=[], voices=[], videos=[];
   var atts=null;
+  var imageLocalPaths={};  // 引用图片 URL -> 本地缓存路径（临时 URL 失效时回退）
   if(src){
     txt=cleanDisplayText(src.text||'')||'';
     imgs=(src.images||[]).slice(0,4);
@@ -5717,6 +5748,7 @@ function renderQuoteBlock(m){
     voices=(src.voices||[]).slice(0,2);
     videos=(src.videos||[]).slice(0,2);
     atts=src.attachments||null;
+    (src.local_paths||[]).forEach(function(p,i){ if(p && src.images && src.images[i]) imageLocalPaths[src.images[i]]=p; });
   }else{
     txt=cleanDisplayText(q.text||'')||'';
     imgs=(q.images||[]).slice(0,4);
@@ -5725,7 +5757,16 @@ function renderQuoteBlock(m){
     videos=(q.videos||[]).slice(0,2);
     atts=q.attachments||null;
     if(q.sender) srcLabel='引用 '+esc(String(q.sender));
+    (q.local_paths||[]).forEach(function(p,i){ if(p && q.images && q.images[i]) imageLocalPaths[q.images[i]]=p; });
+    var qmap=q.image_local_paths||{};
+    Object.keys(qmap).forEach(function(u){ if(qmap[u]) imageLocalPaths[u]=qmap[u]; });
   }
+  // 后端 image_urls.json 的 URL→本地路径映射也作为兜底（临时签名 URL 过期时）
+  imgs.forEach(function(u){ if(u && !imageLocalPaths[u] && imageUrlMap[u]) imageLocalPaths[u]=imageUrlMap[u]; });
+  // 稳定指纹：只有引用内容变化才重建引用块；普通 0.3s 轮询保留已加载缩略图 DOM
+  var qsig=JSON.stringify([txt, imgs.slice(0,4), files, voices, videos, atts, src?msgSenderLabel(src):(q.sender||''), imageLocalPaths]);
+  if(renderedQuoteSig[m.msg_id]===qsig) return '';
+  renderedQuoteSig[m.msg_id]=qsig;
   var hasAny=!!(txt||imgs.length||files.length||voices.length||videos.length||(atts&&atts.length));
   // 不显示原始 ref=REFIDX_... 长串；内部关联键只保留在数据里（必要时可在详情查看）
   var head='<div class="quote-head">🔗 '+ (hasAny? srcLabel : '引用消息') +'</div>';
@@ -5736,10 +5777,18 @@ function renderQuoteBlock(m){
   var html='';
   if(txt) html+='<div class="quote-text">'+esc(renderAtText(txt))+'</div>';
   var attsHtml='';
-  // 引用图片：本地路径走 /api/image，远端直连；加载失败显示占位不裂图
+  // 引用图片：按类型渲染缩略图；优先本地缓存路径，临时 URL 失效切本地再退"图片不可用"占位
+  function quoteImgHtml(u){
+    var loc=imageLocalPaths[u]||'';
+    var localSrc=loc?imgSrc(u,loc):'';
+    var first=localSrc||imgSrc(u);
+    var dead=QUOTE_IMG_UNAVAILABLE;
+    return '<img class="quote-img" data-qimg="1" src="'+esc(first)+'"'+
+      (loc?(' data-local="'+esc(localSrc)+'"'):'')+
+      ' data-dead="'+esc(dead)+'" data-fb="'+esc(u)+'" loading="lazy" onerror="imgFail(this)" onclick="openLightbox(null,0,this)" style="cursor:zoom-in">';
+  }
   imgs.forEach(function(u,i){
-    var sp=imgSrc(u,(q.local_paths||[])[i]);
-    attsHtml+='<img class="quote-img" src="'+esc(sp)+'" data-fb="'+esc(u)+'" loading="lazy" onerror="imgFail(this)" onclick="openLightbox(null,0,this)" style="cursor:zoom-in">';
+    attsHtml+=quoteImgHtml(u);
   });
   videos.forEach(function(v){
     var label='🎬 [视频]'+((v&&(v.title||v.file))?(' '+esc(String(v.title||v.file))):'');
@@ -5755,7 +5804,7 @@ function renderQuoteBlock(m){
   if((!imgs.length&&!files.length&&!voices.length&&!videos.length) && atts && atts.length){
     atts.forEach(function(a){
       var k=String(a.type||'');
-      if(k==='image'||k==='图片'){ attsHtml+='<img class="quote-img" src="'+esc(imgSrc(a.url||''))+'" data-fb="'+esc(a.url||'')+'" loading="lazy" onerror="imgFail(this)" onclick="openLightbox(null,0,this)" style="cursor:zoom-in">'; }
+      if(k==='image'||k==='图片'){ attsHtml+=quoteImgHtml(a.url||''); }
       else if(k==='voice'||k==='语音'){ attsHtml+=voiceHtml(a,{compact:true}); }
       else if(k==='video'||k==='视频'){ attsHtml+='<span class="quote-chip">🎬 [视频]</span>'; }
       else { attsHtml+='<span class="quote-chip">📎 [文件] '+esc(String(a.file||a.name||''))+'</span>'; }
@@ -5831,6 +5880,23 @@ function renderMsg(m){
   // 统一渲染指纹：撤回状态/时间/操作者、提及、文本、媒体（含语音缓存状态），任何一项变化都要重渲染
   try{ m.__rendered=true; }catch(e){}
   renderedMessageSig[m.msg_id]=JSON.stringify([m.recalled, m.recalled_at||'', m.mentioned_openids||[], m.text||'', m.images||[], m.voices||[], m.type||'']);
+  // 引用块稳定指纹与 renderQuoteBlock 对齐（撤回/文本/媒体状态变化时允许重建引用块）
+  try{
+    var _q=m.quoted||{}, _qsrc=messagesById[_q.msgid||_q.ref_msg_idx||'']||null;
+    var _qtxt=_qsrc?(_qsrc.text||''):(_q.text||'');
+    var _qimgs=_qsrc?(_qsrc.images||[]):(_q.images||[]);
+    var _qlp={};
+    ((_qsrc&&_qsrc.local_paths)||(_q.local_paths)||[]).forEach(function(p,i){ if(p&&_qimgs[i]) _qlp[_qimgs[i]]=p; });
+    Object.keys(_q.image_local_paths||{}).forEach(function(u){ if(_q.image_local_paths[u]) _qlp[u]=_q.image_local_paths[u]; });
+    _qimgs.slice(0,4).forEach(function(u){ if(u&&!_qlp[u]&&imageUrlMap[u]) _qlp[u]=imageUrlMap[u]; });
+    // 与 renderQuoteBlock 共用同一套 URL→本地路径兜底，且路径保持原样（不经 imgSrc 二次编码）
+    _qimgs.slice(0,4).forEach(function(u){
+      if(u && !_qlp[u] && imageUrlMap[u]) _qlp[u]=imageUrlMap[u];
+    });
+    renderedQuoteSig[m.msg_id]=JSON.stringify([_qtxt, _qimgs.slice(0,4), _q.files||[], _q.voices||[],
+      _q.videos||[], _qsrc?(_qsrc.attachments||null):(_q.attachments||null),
+      _qsrc?msgSenderLabel(_qsrc):(_q.sender||'')]);
+  }catch(e){}
   const hasAtTag=String(m.text||'').indexOf('<@')>=0||String(m.text||'').indexOf('<qqbot-at-user')>=0
     ||String(m.text||'').indexOf('[CQ:at')>=0||String(m.text||'').indexOf('@')>=0;
   // 提及横幅：正文里没有 @ 标记时，用 mentions 兜底显示被 @ 的人；
