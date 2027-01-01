@@ -14,7 +14,20 @@ CACHE_FILE = os.path.join(ROOT, "data", "holiday_blessing_cache.json")
 AG_TIMEOUT = 6.0          # AG 超时上限，绝不卡签到
 AG_RETRIES = 2            # AG 500/超时最多重试 2 次
 AG_RETRY_WAIT = 1.5       # 重试间隔 1.5 秒
-AG_MODELS = ("agnes-2.5-flash", "agnes-3.0-flash")  # 后者为同账户可用备用模型
+
+
+def _resolve_ag_models() -> tuple:
+    """节日祝福模型：主模型 MODEL_AI、备用模型 MODEL_AI_FALLBACK；缺失回退默认并打印 warning。"""
+    try:
+        import model_config as _mc
+        primary = _mc.获取模型名("chat")
+        fallback = _mc.获取模型名("chat_fallback")
+        return (primary, fallback) if fallback and fallback != primary else (primary,)
+    except Exception:
+        return ("agnes-3.0-flash",)
+
+
+AG_MODELS = _resolve_ag_models()  # 主模型 + 备用模型（同账户）
 _lock = threading.Lock()
 _MEM_CACHE = {}            # 内存缓存 {date_key: blessing}，保证同一天全群只生成一次
 
@@ -69,7 +82,7 @@ def build_request(festival: str, lunar: str = "") -> tuple:
     ).strip()
     # 请求参数：合法模型名 + 非空 prompt + 常规 max_tokens；不传 reasoning_effort（该模型不支持）
     payload = {
-        "model": AG_MODELS[0],
+        "model": _resolve_ag_models()[0],
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": 160,
         "temperature": 0.8,
@@ -122,9 +135,10 @@ async def _ag_generate(festival: str, lunar: str = "") -> str:
 
     timeout = aiohttp.ClientTimeout(total=AG_TIMEOUT, connect=3)
     # 总尝试次数 = 1 次首发 + 最多 AG_RETRIES 次重试；同模型重试一次，仍失败则换备用模型一次
-    attempts = [(payload["model"], 0), (payload["model"], AG_RETRY_WAIT),
-                 (AG_MODELS[1], AG_RETRY_WAIT)] if AG_RETRIES >= 2 else [
-                (payload["model"], 0), (payload["model"], AG_RETRY_WAIT)]
+    primary = payload["model"]
+    secondary = _resolve_ag_models()[1] if len(_resolve_ag_models()) > 1 else primary
+    attempts = [(primary, 0), (primary, AG_RETRY_WAIT), (secondary, AG_RETRY_WAIT)] if AG_RETRIES >= 2 else \
+               [(primary, 0), (primary, AG_RETRY_WAIT)]
     for idx, (model, wait) in enumerate(attempts, 1):
         if wait:
             try:

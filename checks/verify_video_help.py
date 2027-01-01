@@ -49,6 +49,25 @@ def main():
 
     assert re.search(r'if text_lower\.startswith\(\("!生成视频", "！生成视频", "/生成视频"\)\)', src), '缺少 !生成视频 群指令'
     print('PASS 群指令 !生成视频 / /生成视频 已注册')
+
+    # 帮助路由可达性：14/15/17 详情页之间不能插裸 return，否则后续分类被跳过直接回落文字版
+    k14 = src.find('# ========== 14. AI绘画 ==========')
+    k17 = src.find('# ========== 17. B站视频 ==========')
+    k15 = src.find('# ========== 15. AI视频生成 ==========')
+    assert k14 > 0 and k15 > k14 and k17 > k15, '帮助详情页顺序异常'
+    _seg14 = src[k14:k15]
+    # 14 分支（if/else 块）结束后必须直接进入 15 注释，不允许 14 块尾跟裸 return 拦截后续分支
+    # 15 注释必须紧跟在 14 分支的 return 语句之后（中间只有空白/空行），不允许出现裸 return
+    # 14 分支末尾的 return 必须属于 "if filepath:" 块内部（带前导空白），不允许出现 14 块外的裸 return
+    _tail = _seg14.rstrip()
+    _last_lines = [l for l in _tail.splitlines() if l.strip()]
+    # 最后一行有效代码必须是 14 分支的 return（带缩进），下一行是 15 注释
+    _non_comment_tail = [l for l in _last_lines if not l.lstrip().startswith('#')]
+    assert 'return self._get_text_help' in _non_comment_tail[-1], f'14 分支结尾异常: {_non_comment_tail[-1]!r}'
+    # 关键：15 分支存在且位于 17 之前（可被序号 17 前的代码路径命中）
+    assert 'if category_str in ["15"' in src[k15:k17], '15 AI视频 详情页路由缺失'
+    assert 'if category_str in ["17"' in src[k17:k17+300], '17 B站视频 详情页路由缺失'
+    print('PASS 帮助路由 14→15→17 无裸 return 拦截，17 详情页可正常命中')
     print('VIDEO HELP MENU CHECKS PASSED')
 
 

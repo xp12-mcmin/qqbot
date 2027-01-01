@@ -46,9 +46,13 @@ class AIDraw:
             
         self.draw_dir = "data/ai_images"
         os.makedirs(self.draw_dir, exist_ok=True)
-        
-        # Agnes Image 2.5 Flash（最新免费画图模型）
-        self.model = "agnes-image-2.5-flash"
+
+        # 画图模型名：统一从 config.json（MODEL_DRAW）读取，缺失回退默认并打印 warning
+        try:
+            import model_config as _mc
+            self.model = _mc.获取模型名("draw")
+        except Exception:
+            self.model = "agnes-image-2.5-flash"
 
     async def _do_draw(self, prompt: str) -> tuple:
         """执行单次绘画请求（调用智谱 API）"""

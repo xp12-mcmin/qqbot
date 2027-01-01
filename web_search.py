@@ -107,8 +107,14 @@ class WebSearch:
             "Authorization": f"Bearer {self.agnes_key}",
             "Content-Type": "application/json"
         }
+        # 文本模型名：统一从 config.json（MODEL_AI）读取，缺失回退默认并打印 warning
+        try:
+            import model_config as _mc
+            _model = _mc.获取模型名("chat")
+        except Exception:
+            _model = "agnes-3.0-flash"
         payload = {
-            "model": "agnes-2.5-flash",
+            "model": _model,
             "messages": [{"role": "user", "content": prompt}],
             "stream": False,
             "temperature": 0.3

@@ -4405,13 +4405,15 @@ def get_ollama_config():
 
     # 2. 模型优先级配置
     # 因为你要用 Agnes，这里默认填 Agnes 的模型
-    text_models_priority = [
-        "agnes-2.5-flash",
-        "agnes-3.0-flash"
-    ]
-    
-    # 图像识别专用的模型
-    image_model = "agnes-2.5-flash"
+    # 模型名统一从 config.json 读取（MODEL_AI / MODEL_AI_FALLBACK / MODEL_DRAW / MODEL_AUDIT 等），
+    # 缺失/为空时由 model_config 回退默认值并打印 warning，绝不崩溃。
+    try:
+        import model_config as _mc
+        text_models_priority = _mc.模型优先级("chat")  # 主模型 -> 备用模型
+        image_model = _mc.获取模型名("audit")
+    except Exception:
+        text_models_priority = ["agnes-3.0-flash"]
+        image_model = "agnes-3.0-flash"
 
     # 3. 返回配置字典
     return {
@@ -4422,6 +4424,24 @@ def get_ollama_config():
         "timeout": 120,
         "max_tokens": 500
     }
+
+
+def _vision_model_name() -> str:
+    """图片视觉审核模型名：MODEL_AUDIT（兼容 AI_MODERATION_MODEL / XP12_VISION_MODEL），缺失回退默认。"""
+    try:
+        import model_config as _mc
+        return _mc.获取模型名("audit")
+    except Exception:
+        return "agnes-3.0-flash"
+
+
+def _default_text_model() -> str:
+    """默认文本模型名：MODEL_AI，缺失回退默认。"""
+    try:
+        import model_config as _mc
+        return _mc.获取模型名("chat")
+    except Exception:
+        return "agnes-3.0-flash"
 
 def strip_cloud_suffix(model_name: str, is_cloud: bool) -> str:
     """
@@ -4618,7 +4638,7 @@ class OllamaAI:
         # ========== 正常文本聊天 ==========
         print(f"[AI] 当前模式: ☁️ API 云端 | 模型: {self.current_model}")
         
-        # 遍历我们设置好的模型列表（agnes-2.5-flash -> agnes-3.0-flash）
+        # 遍历模型优先级列表（MODEL_AI -> MODEL_AI_FALLBACK，缺失回退默认）
         for attempt in range(len(self.text_models_priority)):
             result = await self._chat_with_model(
                 message_str, self.current_model, use_personality, group_id, user_id, favor
@@ -5924,7 +5944,7 @@ class MessageHandler:
         self._image_vision_config = {
             "api_key": CONFIG.get("XP12_VISION_API_KEY", ""),
             "base_url": CONFIG.get("XP12_VISION_BASE_URL", "https://api.openai.com/v1"),
-            "model": CONFIG.get("XP12_VISION_MODEL", "gpt-4o"),
+            "model": _vision_model_name(),
             "enabled": bool(CONFIG.get("AI_MODERATION_ENABLED", False)) and bool(CONFIG.get("XP12_VISION_API_KEY", "")),
         }
         if self._image_vision_config["enabled"]:
@@ -5938,7 +5958,7 @@ class MessageHandler:
             "enabled": bool(CONFIG.get("AI_MODERATION_ENABLED", False)),   # 手动开关，默认 False
             "api_key": CONFIG.get("api", _ai_cfg.get("api_key", "")),
             "base_url": CONFIG.get("api_url", _ai_cfg.get("base_url", "https://api.agnes-ai.cn/v1")),
-            "model": CONFIG.get("AI_MODERATION_MODEL", _ai_cfg.get("image_model", "agnes-2.5-flash")),
+            "model": _vision_model_name(),
             "debounce_seconds": int(CONFIG.get("AI_MODERATION_DEBOUNCE", 1)),  # 同用户冷却秒数（默认1s，防刷 AI 接口）
             "enabled_groups": CONFIG.get("AI_MODERATION_ENABLED_GROUPS", []),  # 群白名单；空列表=所有启用违禁词检测的群
             "timeout": int(CONFIG.get("AI_MODERATION_TIMEOUT", 30)),
@@ -8257,7 +8277,7 @@ class MessageHandler:
             f"回复内容：【{文本[:2000]}】"
         )
         payload = {
-            "model": cfg.get("model", "agnes-2.5-flash"),
+            "model": cfg.get("model", _default_text_model()),
             "messages": [{"role": "user", "content": prompt}],
             "max_tokens": 10,
             "temperature": 0,
@@ -8394,7 +8414,7 @@ class MessageHandler:
         )
 
         payload = {
-            "model": cfg.get("model", "agnes-2.5-flash"),
+            "model": cfg.get("model", _default_text_model()),
             "messages": [{"role": "user", "content": prompt}],
             "max_tokens": 10,
             "temperature": 0,
@@ -9710,7 +9730,7 @@ class MessageHandler:
             try:
                 if message_type == "group":
                     import re as _re_all
-                    _at_all_raw = str(data.get("message") or "") + " " + str(raw_message_data or "")
+                    _at_all_raw = str(data.get("message") or "")
                     _at_all_text = str(text or "")
                     _is_at_all = bool(
                         _re_all.search(r'\[CQ:at,qq=(?:all|0)\b', _at_all_raw, _re_all.IGNORECASE)
@@ -11128,7 +11148,7 @@ class MessageHandler:
                 cfg = getattr(self, "_ai_moderation_config", {}) or {}
                 img_cfg = getattr(self, "_image_vision_config", {}) or {}
                 _st = "开启" if (cfg.get("enabled") and img_cfg.get("enabled")) else "关闭"
-                _model = cfg.get("model", "agnes-2.5-flash")
+                _model = cfg.get("model", _default_text_model())
                 _debounce = cfg.get("debounce_seconds", 10)
                 return self._create_reply(message_type, user_id, group_id,
                     f"📝 【AI 审核】\n"
@@ -11692,7 +11712,7 @@ class MessageHandler:
                 img_cfg = getattr(self, "_image_vision_config", {}) or {}
                 if len(parts) < 3:
                     _st = "开启" if (self._ai_moderation_config.get("enabled") and img_cfg.get("enabled")) else "关闭"
-                    _model = self._ai_moderation_config.get("model", "agnes-2.5-flash")
+                    _model = self._ai_moderation_config.get("model", _default_text_model())
                     _debounce = self._ai_moderation_config.get("debounce_seconds", 10)
                     return self._create_reply(message_type, user_id, group_id,
                         f"📝 【AI 审核】\n"
@@ -16422,7 +16442,6 @@ class MessageHandler:
                         return result
                     return None
                 return self._get_text_help(message_type, user_id, group_id)
-            return self._get_text_help(message_type, user_id, group_id)
 
             # ========== 15. AI视频生成 ==========
             if category_str in ["15", "视频生成", "ai视频", "生成视频"]:
@@ -18840,7 +18859,7 @@ async def _安全气囊AI复核(文本: str) -> bool:
             return False
         _api_key = CONFIG.get("api") or CONFIG.get("XP12_VISION_API_KEY") or ""
         _base_url = CONFIG.get("api_url") or "https://api.agnes-ai.cn/v1"
-        _model = CONFIG.get("XP12_VISION_MODEL") or "agnes-2.5-flash"
+        _model = _vision_model_name()
         if not _api_key:
             return False
         import re as _re2
@@ -22472,6 +22491,13 @@ def main():
     # ===== 读取 config.json（若不存在则为空） =====
     if not CONFIG:
         load_config()
+
+    # ===== 打印当前生效的模型配置（统一从 config.json 读取，缺失回退默认）=====
+    try:
+        import model_config as _mc_boot
+        _mc_boot.打印生效模型配置(CONFIG)
+    except Exception as _e_mc:
+        print(f"[模型配置] ⚠️ 打印模型配置异常: {_e_mc}")
 
     # ===== 【权限防呆】启动最开始：未配置自己的管理员时，红色提示并阻塞 10 秒 =====
     try:

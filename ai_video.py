@@ -19,7 +19,12 @@ import time
 
 import aiohttp
 
-MODEL_NAME = "agnes-video-2.5-flash"
+# 视频生成模型名：统一从 config.json（MODEL_VIDEO）读取，缺失回退默认并打印 warning
+try:
+    import model_config as _mc
+    MODEL_NAME = _mc.获取模型名("video")
+except Exception:
+    MODEL_NAME = "agnes-video-2.5-flash"
 QUOTA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "video_quota.json")
 DAILY_LIMIT = 3
 POLL_INTERVAL = 1.5
