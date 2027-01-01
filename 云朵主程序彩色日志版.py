@@ -9731,7 +9731,7 @@ class MessageHandler:
                 if message_type == "group":
                     import re as _re_all
                     _at_all_raw = str(data.get("message") or "")
-                    _at_all_text = str(text or "")
+                    _at_all_text = str(self._extract_pure_text(data) or "")
                     _is_at_all = bool(
                         _re_all.search(r'\[CQ:at,qq=(?:all|0)\b', _at_all_raw, _re_all.IGNORECASE)
                         or _re_all.search(r'<@(?:all|everyone)\b', _at_all_raw, _re_all.IGNORECASE)
