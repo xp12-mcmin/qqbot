@@ -68,6 +68,17 @@ def main():
     assert 'if category_str in ["15"' in src[k15:k17], '15 AI视频 详情页路由缺失'
     assert 'if category_str in ["17"' in src[k17:k17+300], '17 B站视频 详情页路由缺失'
     print('PASS 帮助路由 14→15→17 无裸 return 拦截，17 详情页可正常命中')
+
+    # 图片主菜单每个分类（含序号 15 AI视频）都必须能命中详情页，不能回落文字版主菜单
+    i_help = src.find('async def _get_help_reply')
+    j_help = src.find('async def _handle_ai_chat', i_help)
+    body = src[i_help:j_help]
+    route_tokens = ['基础', '打卡', '防撤回', '好感度', '性格', '阴阳库', '黑名单',
+                    '联网搜索', '抽签', '入群欢迎', '婚姻', '改名', '点歌',
+                    'ai绘画', 'ai视频', '管理', '其他', 'b站视频', 'b站解析', '网站', '培养']
+    for token in route_tokens:
+        assert token in body.lower(), f'主菜单分类「{token}」详情页路由缺失'
+    print('PASS 主菜单全部分类名（含 AI视频 序号15）均有详情页路由')
     print('VIDEO HELP MENU CHECKS PASSED')
 
 

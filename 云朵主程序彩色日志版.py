@@ -16035,8 +16035,7 @@ class MessageHandler:
             "基础功能", "打卡系统", "防撤回系统", "好感度系统",
             "AI性格系统", "阴阳库", "黑名单管理", "联网搜索",
             "抽签系统", "入群欢迎", "婚姻系统", "改名功能",
-            "点歌功能", "AI绘画",
-            "AI视频",
+            "点歌功能", "AI绘画", "AI视频",
         ]
         if is_admin:
             _cats.extend(["管理员命令", "其他功能"])
@@ -16544,8 +16543,8 @@ class MessageHandler:
                     return None
                 return self._get_text_help(message_type, user_id, group_id)
 
-            # ========== 15. 管理员命令 ==========
-            if category_str in ["15", "管理", "管理员"] and is_admin:
+            # ========== 16. 管理员命令 ==========
+            if category_str in ["16", "管理", "管理员"] and is_admin:
                 commands = [
                     ("--- 管理员申请 ---", ""),
                     ("!批准申请 <QQ>", "批准管理员申请"),
@@ -16643,9 +16642,8 @@ class MessageHandler:
                     return None
                 return self._get_text_help(message_type, user_id, group_id)
             
-            # ========== 16. 其他功能 ==========
-            # 15. 其他功能
-            if category_str in ["16", "其他"]:
+            # ========== 17. 其他功能 ==========
+            if category_str in ["17", "其他"]:
                 commands = [
                     ("--- 绿茶反击 ---", ""),
                     ("!绿茶开关 开/关", "全局开关"),
